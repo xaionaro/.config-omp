@@ -39,8 +39,10 @@ function register(send: MatrixSender): Tool {
   return tool;
 }
 
+const CTX = { sessionManager: { getSessionId: () => "sess-42" } };
+
 async function textFor(result: MatrixSendResult): Promise<ToolResult> {
-  return register(async () => result).execute("id", { to: "void", message: "x" });
+  return register(async () => result).execute("id", { to: "void", message: "x" }, undefined, undefined, CTX);
 }
 
 test("declares matrix_send with only the void/vickey alias and a message", () => {
@@ -96,8 +98,9 @@ test("reports Matrix acceptance with event and room, not delivery", async () => 
     calls.push([to, message]);
     return { status: "sent", room_id: "!r:x", event_id: "$e", recipient_membership: "join" };
   });
-  const res = await tool.execute("id", { to: "void", message: "hi" });
-  assert.deepEqual(calls, [["void", "hi"]]);
+  const res = await tool.execute("id", { to: "void", message: "hi" }, undefined, undefined, CTX);
+  // The sending session is tagged by omp, not by the caller, and the caller's text is kept.
+  assert.deepEqual(calls, [["void", "[omp session sess-42] hi"]]);
   assert.equal(res.isError, false);
   assert.match(res.content[0].text, /\$e.*!r:x/);
   assert.match(res.content[0].text, /not a delivery or read receipt/);

@@ -191,8 +191,10 @@ export function matrixNotify(pi: ExtensionAPI, send: MatrixSender): void {
       to: z.enum(ALIASES),
       message: z.string().min(1),
     }),
-    async execute(_toolCallId, params, signal) {
-      const result = await send(params.to, params.message, signal);
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      // omp supplies the tag, not the caller, so every message names its sending session.
+      const message = `[omp session ${ctx.sessionManager.getSessionId()}] ${params.message}`;
+      const result = await send(params.to, message, signal);
       const { text, isError } = describe(params.to, result);
       return { content: [{ type: "text", text }], details: result, isError };
     },
