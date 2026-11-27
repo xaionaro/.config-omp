@@ -88,7 +88,7 @@ advisors:
       | owned-command | ~/.omp/agent/skills/owned-command/SKILL.md | ECI row |
       | context-ledger | ~/.omp/agent/skills/context-ledger/SKILL.md | ECI row |
       | writing-status-reports | ~/.omp/agent/skills/writing-status-reports/SKILL.md | ECI row |
-      | coding-style-admission | ~/.omp/agent/skills/references/workflow-runtime/coding-style-admission.md | ECI or Code row |
+      | coding-policy-enforcement | ~/.omp/agent/skills/references/workflow-runtime/coding-policy-enforcement.md | ECI or Code row |
       | policy-pressure-tests | ~/.omp/agent/skills/references/workflow-runtime/policy-pressure-tests.md | ECI or Harness row |
       | binding contract | ~/.omp/agent/eci-binding-contract.md | Any row |
       | RULES | ~/.omp/agent/RULES.md | Any row |

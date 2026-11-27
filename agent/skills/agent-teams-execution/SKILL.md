@@ -19,17 +19,17 @@ Start only when the user explicitly asks to use ATE or `agent-teams-execution`, 
 
 ## Module routing
 
-Coordinator/lead routes begin with [coordinator runtime](../references/workflow-runtime/coordinator-runtime.md). Use [coding-policy enforcement](../references/workflow-runtime/coding-style-admission.md) only for governed writing/admission, [review policy](../references/workflow-runtime/review-policy.md) only for review/impact routing, [pause-all-work](../references/workflow-runtime/pause-all-work.md) only for its exact direct-user predicate, [stop recovery](../references/workflow-runtime/stop-recovery.md) only for recognized Stop diagnostics, and [policy pressure tests](../references/workflow-runtime/policy-pressure-tests.md) only for workflow-policy changes.
+Coordinator/lead routes begin with [coordinator runtime](../references/workflow-runtime/coordinator-runtime.md). Use [coding-policy enforcement](../references/workflow-runtime/coding-policy-enforcement.md) only for governed writing/admission, [review policy](../references/workflow-runtime/review-policy.md) only for review/impact routing, [pause-all-work](../references/workflow-runtime/pause-all-work.md) only for its exact direct-user predicate, [stop recovery](../references/workflow-runtime/stop-recovery.md) only for recognized Stop diagnostics, and [policy pressure tests](../references/workflow-runtime/policy-pressure-tests.md) only for workflow-policy changes.
 
 | Role | Required module | Conditional module/predicate |
 | --- | --- | --- |
 | Coordinator, Lead | [orchestration](references/orchestration.md), [coordinator runtime](../references/workflow-runtime/coordinator-runtime.md), [review policy](../references/workflow-runtime/review-policy.md) | [pause-all-work](../references/workflow-runtime/pause-all-work.md), [stop recovery](../references/workflow-runtime/stop-recovery.md), and [policy pressure tests](../references/workflow-runtime/policy-pressure-tests.md) only by predicates; [stuck-work-resolution](../stuck-work-resolution/SKILL.md) only after normal handling fails |
 | Snitch | [snitch](references/snitch.md) | — |
-| Explorer/researcher | [research](references/research.md) | [coding-policy enforcement](../references/workflow-runtime/coding-style-admission.md) only for assigned source discovery |
-| Designer, Design Reviewer, FDR | [design](references/design.md) | [coding-policy enforcement](../references/workflow-runtime/coding-style-admission.md) only for design/admission scope |
-| `Executor` | [execution](references/execution.md) | [debugging-discipline](../debugging-discipline/SKILL.md) only for assigned bug, build-failure, flake, or performance-regression work; [coding-policy enforcement](../references/workflow-runtime/coding-style-admission.md) only for a governed scope |
-| Execution Reviewer A/B/C | [review](references/review.md) | [coding-policy enforcement](../references/workflow-runtime/coding-style-admission.md) only for reviewed governed scope; E2E only for code |
-| Test Designer/Executor/Reviewer, Verifier, QA | [testing and QA](references/testing-and-qa.md) | [coding-policy enforcement](../references/workflow-runtime/coding-style-admission.md) only for governed test/non-code scope |
+| Explorer/researcher | [research](references/research.md) | [coding-policy enforcement](../references/workflow-runtime/coding-policy-enforcement.md) only for assigned source discovery |
+| Designer, Design Reviewer, FDR | [design](references/design.md) | [coding-policy enforcement](../references/workflow-runtime/coding-policy-enforcement.md) only for design/admission scope |
+| `Executor` | [execution](references/execution.md) | [debugging-discipline](../debugging-discipline/SKILL.md) only for assigned bug, build-failure, flake, or performance-regression work; [coding-policy enforcement](../references/workflow-runtime/coding-policy-enforcement.md) only for a governed scope |
+| Execution Reviewer A/B/C | [review](references/review.md) | [coding-policy enforcement](../references/workflow-runtime/coding-policy-enforcement.md) only for reviewed governed scope; E2E only for code |
+| Test Designer/Executor/Reviewer, Verifier, QA | [testing and QA](references/testing-and-qa.md) | [coding-policy enforcement](../references/workflow-runtime/coding-policy-enforcement.md) only for prod code the test work touches, including test tooling that is the requested outcome's prod code |
 
 ## Phase handoffs
 

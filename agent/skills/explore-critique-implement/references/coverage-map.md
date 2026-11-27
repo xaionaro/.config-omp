@@ -14,7 +14,7 @@ This map is an audit index, not an admission inventory. Source versions, hashes,
 | concurrent Fast owner, shared-tree priority, evidence feedback, retained-hunk review, closure | fast-path + owning role pointers | independent policy scenarios/review |
 | coordinator lifecycle and teardown | coordinator runtime + ECI coordinator | independent policy review |
 | direct-user pause behavior | pause-all-work | independent policy review |
-| style guidance | coding-style-admission | review + formatter/linter where applicable |
+| coding-policy enforcement | coding-policy-enforcement | review + formatter/linter where applicable |
 | last-resort escalation | ECI coordinator + stuck-work-resolution | independent policy review |
 | exploration and design choice | ECI explore + critique | independent review |
 | bounded implementation and proof | ECI implement | target-appropriate checks |
