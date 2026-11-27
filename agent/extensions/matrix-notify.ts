@@ -186,7 +186,7 @@ export function matrixNotify(pi: ExtensionAPI, send: MatrixSender): void {
     description:
       "Send an end-to-end encrypted Matrix DM from Hermes's Matrix account to 'void' or 'vickey'. " +
       "Use it to notify them outside this session, e.g. a result, decision or blocker. " +
-      "The message is sent as literal text. Success means Matrix accepted the event, not that it was read.",
+      "The message is sent as literal text after a tag naming this omp session. Success means Matrix accepted the event, not that it was read.",
     parameters: z.object({
       to: z.enum(ALIASES),
       message: z.string().min(1),
