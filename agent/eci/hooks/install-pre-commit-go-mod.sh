@@ -18,13 +18,23 @@ usage() {
     'invoke the installer with no arguments or --repair-hardlink followed by a peer repository'
 }
 
-repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+# Worktrees share the common Git directory's hooks, so every worktree must run
+# the main worktree's checker; a worktree based before the checker was
+# committed has no hooks/pre-commit-go-mod.sh of its own.
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
   go_installer_deny "GO_HOOK_REPOSITORY_REQUIRED" "go-hook-install" \
     "cwd=$(eci_diagnostic_value "$PWD")" \
     'go.mod hook installer: run from a Git repository' \
     'run the installer from the target Git repository, then retry'
   exit 2
 }
+common_dir=$(cd "$common_dir" && pwd -P)
+repo_root=$(git config --file "$common_dir/config" --get core.worktree 2>/dev/null || true)
+if [[ -z $repo_root ]]; then
+  repo_root=$(dirname "$common_dir")
+elif [[ $repo_root != /* ]]; then
+  repo_root=$common_dir/$repo_root
+fi
 repo_root=$(cd "$repo_root" && pwd -P)
 checker=$repo_root/hooks/pre-commit-go-mod.sh
 if [[ ! -f $checker || ! -x $checker ]]; then
@@ -70,18 +80,7 @@ fi
 
 configured_hooks_path=$(git config --get core.hooksPath 2>/dev/null || true)
 
-git_dir=$(git rev-parse --git-dir 2>/dev/null) || {
-  go_installer_deny "GO_HOOK_GIT_DIR_UNRESOLVED" "go-hook-install" \
-    "repo=$(eci_diagnostic_value "$repo_root")" \
-    'go.mod hook installer: unable to resolve the Git directory' \
-    'repair the repository Git metadata, then retry'
-  exit 2
-}
-if [[ $git_dir != /* ]]; then
-  git_dir=$repo_root/$git_dir
-fi
-git_dir=$(cd "$git_dir" && pwd -P)
-hooks_dir=$git_dir/hooks
+hooks_dir=$common_dir/hooks
 if [[ -n $configured_hooks_path ]]; then
   configured_path=$configured_hooks_path
   if [[ $configured_path != /* ]]; then
@@ -145,8 +144,14 @@ cat >"$wrapper_tmp" <<'EOF'
 
 set -euo pipefail
 
-repo_root=$(git rev-parse --show-toplevel)
-exec "$repo_root/hooks/pre-commit-go-mod.sh"
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+main_root=$(git config --file "$common_dir/config" --get core.worktree || true)
+if [[ -z $main_root ]]; then
+  main_root=$(dirname "$common_dir")
+elif [[ $main_root != /* ]]; then
+  main_root=$common_dir/$main_root
+fi
+exec "$main_root/hooks/pre-commit-go-mod.sh"
 EOF
 chmod 755 "$wrapper_tmp"
 trap 'rm -f -- "$wrapper_tmp"' EXIT HUP INT TERM
@@ -158,6 +163,11 @@ if [[ -e $destination && ! -f $destination ]]; then
     "go.mod hook installer: refusing non-regular existing hook $destination" \
     'replace the destination with a regular managed hook, then retry'
   exit 2
+fi
+# The previous wrapper ran the current worktree's checker; replace it.
+legacy_wrapper=$'#!/usr/bin/env bash\n\nset -euo pipefail\n\nrepo_root=$(git rev-parse --show-toplevel)\nexec "$repo_root/hooks/pre-commit-go-mod.sh"'
+if [[ -f $destination && $(<"$destination") == "$legacy_wrapper" ]]; then
+  rm -f -- "$destination"
 fi
 if [[ -f $destination ]]; then
   if ! cmp -s "$wrapper_tmp" "$destination"; then
