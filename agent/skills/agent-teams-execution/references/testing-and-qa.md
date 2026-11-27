@@ -4,7 +4,7 @@ Test Designer, Test Executor, Test Reviewer, Verifier, and QA use this guide. Te
 
 ## Test/spec admission
 
-Test Designer or Test Executor proposes the style record from source discovery. Test Reviewer independently checks it; Verifier does so when assigned. Keep test admission separate from production-code admission. Unit tests stay with code; integration tests exercise real cross-task interfaces; E2E exercises complete user workflows and UI interaction where applicable.
+Test Designer or Test Executor proposes the coding-policy record from source discovery. Test Reviewer independently checks it; Verifier does so when assigned. Keep test admission separate from production-code admission. Unit tests stay with code; integration tests exercise real cross-task interfaces; E2E exercises complete user workflows and UI interaction where applicable.
 
 ## Evidence and defect handoff
 

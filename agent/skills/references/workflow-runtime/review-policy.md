@@ -46,7 +46,7 @@ For code contributions, prod or test-only, use fresh blind Critic A (coding requ
 
 ECI E2E triggers: [Configuration E2E contract](../../explore-critique-implement/SKILL.md#configuration-e2e-contract) and [Runtime E2E policy](../../explore-critique-implement/SKILL.md#runtime-e2e-policy).
 
-All report only. A/B/C independently classify findings and state impact. Critic A checks applicable coding requirements and never lets style downgrade a hard contract. Critic B guards concrete behavior, accidental-harm boundaries, interfaces, tests/proof, and fidelity. Critic C checks long-term health, architecture, actual scope/guidance reconciliation, and final-state clarity. Withhold each iteration gate until its required reports and focused proof arrive; apply E2E only at the cadence the ECI router specifies.
+All report only. A/B/C independently classify findings and state impact. Critic A checks applicable coding requirements and never lets a discretionary preference downgrade a hard contract. Critic B guards concrete behavior, accidental-harm boundaries, interfaces, tests/proof, and fidelity. Critic C checks long-term health, architecture, actual scope/guidance reconciliation, and final-state clarity. Withhold each iteration gate until its required reports and focused proof arrive; apply E2E only at the cadence the ECI router specifies.
 
 ## Review packet and finding contract
 

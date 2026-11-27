@@ -45,7 +45,7 @@ Use either path's available results once independently verified and the next act
 - Choose each Helper's model and reasoning effort under [Model selection](../SKILL.md#model-selection) for its assigned activity, independently of the Fast Producer's profile.
 - Personally advance other bounded work and validate the provisional Fast result with focused checks, with or without Helpers. Run an early E2E only for a concrete failure or integration uncertainty under the [central ECI E2E policy](../SKILL.md#e2e-cadence-scope-and-timing). Iterate without waiting for main ECI Steps 1–4.
 - Analysis-only requests authorize analysis and evidence only. Preserve secret-handling, destructive-action, external-mutation, unrelated-dirty-work, and target-reread safeguards. Speed grants no broader or irreversible authority.
-- Defer the main path's design/style/TDD/review sequence for provisional fast work. Run useful focused checks under the [test-efficiency rules](../SKILL.md#test-efficiency); do not run routine E2E between iterations. Any early E2E follows the central policy's shortest-faithful-scope and timing rules. If an early E2E is needed but unavailable, report the missing resource and attempted evidence; never equate proxy checks with E2E.
+- Defer the main path's design/coding-policy/TDD/review sequence for provisional fast work. Run useful focused checks under the [test-efficiency rules](../SKILL.md#test-efficiency); do not run routine E2E between iterations. Any early E2E follows the central policy's shortest-faithful-scope and timing rules. If an early E2E is needed but unavailable, report the missing resource and attempted evidence; never equate proxy checks with E2E.
 - Promptly send actionable discoveries, failed assumptions, observed behavior, tradeoffs, touched targets, and verification limits to the task's current Job owner under the [task-orchestrator handoff rules](task-orchestrator.md#publication-transfer-and-report-drain), for Explorer and Step 2.
 
 Fast Producer E2E follows the [central ECI policy](../SKILL.md#e2e-cadence-scope-and-timing), including per-run timestamps and comparable-run timing.
@@ -62,7 +62,7 @@ Fast Producer E2E follows the [central ECI policy](../SKILL.md#e2e-cadence-scope
 
 Main ECI establishes design and quality from original requirements and applicable standards. Treat existing Fast work as a candidate implementation, never as acceptance or an authoritative design premise. Its presence, checkpoint, sunk cost, deadline pressure, or passing tests alone does not settle quality or restrict exploration to polishing it.
 
-Evaluate viable alternatives within authorized scope for correctness, maintainability, architecture, and applicable style. Explorer develops options; Step 2 independently selects the winner; implementation meets it; Step 4 applies the same quality scrutiny to retained Fast work and main-path changes.
+Evaluate viable alternatives within authorized scope for correctness, maintainability, architecture, and applicable coding policy. Explorer develops options; Step 2 independently selects the winner; implementation meets it; Step 4 applies the same quality scrutiny to retained Fast work and main-path changes.
 
 Apply the ordered [engineering priorities](../../../eci-binding-contract.md#engineering-priorities) when comparing improvements; retain impact-first delivery and security follow-ups.
 

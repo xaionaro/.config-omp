@@ -9,9 +9,9 @@ Apply [main ECI quality responsibility](fast-path.md#main-eci-quality-responsibi
 Follow the normative [post-Fast completion sequence](fast-path.md#post-fast-completion).
 For post-Fast completion, begin a new exploration after Fast has finished and its write-capable tools have stopped. Reread final shared scoped code and relevant context; an earlier exploration does not satisfy this assignment.
 
-The packet must supply the current iteration, exact problem, original requirements, validated lane/assignment/full chain, related paths, prior attempts/gate findings, governed-scope style-source facts, and a bounded word cap. Reject an untraceable material option presented as current scope; reconcile missing lineage alongside known work.
+The packet must supply the current iteration, exact problem, original requirements, validated lane/assignment/full chain, related paths, prior attempts/gate findings, governed-scope coding-policy source facts, and a bounded word cap. Reject an untraceable material option presented as current scope; reconcile missing lineage alongside known work.
 
-Return ranked options. Each states what changes, why, where, cost, tradeoffs, relevant facts with T1–T5 tags, and the needed Style Brief/Tool route/No-source proposal for any governed scope. Each option's cost includes a full execution-time forecast built under [Work estimates](../../../eci-binding-contract.md#work-estimates), covering implementation through acceptance. Do not make admission or author authoritative design.
+Return ranked options. Each states what changes, why, where, cost, tradeoffs, relevant facts with T1–T5 tags, and the needed Coding-policy Brief/Tool route/No-source proposal for any governed scope. Each option's cost includes a full execution-time forecast built under [Work estimates](../../../eci-binding-contract.md#work-estimates), covering implementation through acceptance. Do not make admission or author authoritative design.
 
 For an unproven core mechanism, attach a minimal isolated PoC that exercises one real input and reports observable behavior. Strip production polish and do not reuse the PoC before final-scope admission. A known/codebase-shipped/documented mechanism may instead state its evidence.
 
@@ -33,9 +33,9 @@ Apply [clean system and repair](../../../eci-binding-contract.md#clean-system-an
 
 Include owner changes needed to meet or prove the requested outcome within its bounded scope. Exclude unrelated cleanup.
 
-## Style-source proposal
+## Coding-policy source proposal
 
-For every governed coding scope, resolve applicable governing source facts and propose only the needed Style Brief, Tool route, and/or No-source verdict. The explorer may gather exact clauses/config anchors/skill matches/exclusions, but does not admit the scope. The later independent critic re-resolves and either admits, corrects, or rejects it. A disposable PoC/repro is evidence only; after final-scope admission reuse is limited to what that admission permits.
+For every governed coding scope, resolve applicable governing source facts and propose only the needed Coding-policy Brief, Tool route, and/or No-source verdict. The explorer may gather exact clauses/config anchors/skill matches/exclusions, but does not admit the scope. The later independent critic re-resolves and either admits, corrects, or rejects it. A disposable PoC/repro is evidence only; after final-scope admission reuse is limited to what that admission permits.
 
 ## PoC validation
 

@@ -1,6 +1,6 @@
 ---
 name: coding-common
-description: Use when writing, modifying, or reviewing prod code in any language, including prod code diffs and pull requests.
+description: Use when writing, modifying, designing, investigating, reviewing, coordinating, or accepting prod code, code designs, or code ideas in any language, including prod code diffs and pull requests.
 ---
 
 # Coding: Common

@@ -11,7 +11,7 @@ Apply [main ECI quality responsibility](fast-path.md#main-eci-quality-responsibi
 Follow the normative [post-Fast completion sequence](fast-path.md#post-fast-completion).
 For post-Fast completion, independently assess final current sources and the new Explorer options before deciding exactly one canonical disposition for each in-scope inventory item in [fast-path.md#post-fast-completion](fast-path.md#post-fast-completion).
 
-Read the target state, original requirements, available lineage context, candidate options, and relevant style sources. Independently check applicable coding requirements. Audit citations, claim tags, duplication, PoCs, scope, mechanism wording, and boundary counterexamples. Fetch and quote load-bearing T1/T2 sources where available; flag unavailable material and its effect on the choice.
+Read the target state, original requirements, available lineage context, candidate options, and relevant coding-policy sources. Independently check applicable coding requirements. Audit citations, claim tags, duplication, PoCs, scope, mechanism wording, and boundary counterexamples. Fetch and quote load-bearing T1/T2 sources where available; flag unavailable material and its effect on the choice.
 
 Records, hashes, receipts, and packet shape are review context, not admission criteria. A missing label or coordination detail is a question to clarify, not a reason to halt a bounded option. A load-bearing claim still needs evidence before it can support a selected design.
 
@@ -25,7 +25,7 @@ If one option has zero remaining material REJECTs, select the highest-ranked sur
 
 ## Independent baseline and source discipline
 
-Before reading explorer output, read the current target/code/prior art and write a 3–5 bullet independent baseline. Assume every suggestion is wrong until evidence supports it. Verify alleged duplication, current behavior, source citations, and style applicability from primary source/code. Fetch each load-bearing T1/T2 URL when available, quote the supporting passage, and mark unavailable material `unverified — could not fetch` with whether the dependent claim is load-bearing. Sample T3/T4 rather than blindly trusting it. A fabricated/misquoted URL or training recall dressed as T1 rejects the dependent option.
+Before reading explorer output, read the current target/code/prior art and write a 3–5 bullet independent baseline. Assume every suggestion is wrong until evidence supports it. Verify alleged duplication, current behavior, source citations, and coding-policy applicability from primary source/code. Fetch each load-bearing T1/T2 URL when available, quote the supporting passage, and mark unavailable material `unverified — could not fetch` with whether the dependent claim is load-bearing. Sample T3/T4 rather than blindly trusting it. A fabricated/misquoted URL or training recall dressed as T1 rejects the dependent option.
 
 For interface or responsibility choices, include independently recovered [interface boundary evidence](../../references/review-investigation.md#interface-boundary-evidence) in the existing baseline and selection; an explorer or approved design is not its source.
 
@@ -35,7 +35,7 @@ Independently validate each applicable [ownership argument](explore.md#ownership
 
 ## Admission and treatment
 
-Independently re-resolve applicable style sources before sending work to Step 3 and apply [coding-policy enforcement](../../references/workflow-runtime/coding-style-admission.md). Reject options that violate applicable requirements; reserve NIT for discretionary preferences. Do not accept skill invocation, producer conclusion, or a bare no-match as proof of actual quality. Hand the requirements and necessary corrections to implementation; hard non-style failures retain their own consequence.
+Independently re-resolve applicable coding-policy sources before sending work to Step 3 and apply [coding-policy enforcement](../../references/workflow-runtime/coding-style-admission.md). Reject options that violate applicable requirements; reserve NIT for discretionary preferences. Do not accept skill invocation, producer conclusion, or a bare no-match as proof of actual quality. Hand the requirements and necessary corrections to implementation; other hard failures retain their own consequence.
 
 Make the [finding decisions](../SKILL.md#step-handoffs) for every finding and inventory item the current Job owner sends you, including between conflicting remedies, under [impact-proportional routing](../../references/workflow-runtime/review-policy.md#impact-proportional-routing) and [gate evaluation](../../references/workflow-runtime/review-policy.md#gate-evaluation). Verify each finding's evidence independently. Decide each `now` finding's batch under [gate evaluation](../../references/workflow-runtime/review-policy.md#gate-evaluation). Decide every decision your role owns, selecting an authorized remedy that meets every original criterion whenever one exists. Give each finding whose decision your role cannot own the `open decision` treatment, never labeling that decision the user's. State each authorized remedy you ruled out and why.
 

@@ -4,7 +4,7 @@ Explorer/researcher-only. Reread assigned sources independently and distinguish 
 
 ## Fact handoff
 
-Return tagged facts with source anchors, confidence, risks, and unresolved questions. Include requirement facts, current behavior, alternatives, related paths, applicable style sources/configuration/skills/exclusions, dependencies, and evidence limits. A shipped or documented mechanism cites its source; an unproven mechanism proposes only a minimal disposable PoC.
+Return tagged facts with source anchors, confidence, risks, and unresolved questions. Include requirement facts, current behavior, alternatives, related paths, applicable coding-policy sources/configuration/skills/exclusions, dependencies, and evidence limits. A shipped or documented mechanism cites its source; an unproven mechanism proposes only a minimal disposable PoC.
 
 ## Quality and boundaries
 

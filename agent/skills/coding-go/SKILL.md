@@ -1,6 +1,6 @@
 ---
 name: coding-go
-description: Use when writing, reviewing, or modifying Go prod code (*.go, go.mod, go.sum files) or reviewing diffs/PRs containing Go prod code changes — ensures code quality and adherence to the established Go conventions for naming, error handling, concurrency, types, logging, and code organization
+description: Use when writing, modifying, designing, investigating, reviewing, coordinating, or accepting Go prod code (*.go, go.mod, go.sum files), Go code designs, or Go code ideas, including diffs/PRs containing Go prod code changes — ensures code quality and adherence to the established Go conventions for naming, error handling, concurrency, types, logging, and code organization
 ---
 
 # Coding: Go

@@ -1,6 +1,6 @@
 ---
 name: coding-python
-description: Use when writing, reviewing, or modifying Python prod code (*.py, pyproject.toml, setup.cfg files) or reviewing diffs/PRs containing Python prod code changes — ensures code quality and adherence to established Python conventions for naming, error handling, concurrency, typing, logging, and code organization
+description: Use when writing, modifying, designing, investigating, reviewing, coordinating, or accepting Python prod code (*.py, pyproject.toml, setup.cfg files), Python code designs, or Python code ideas, including diffs/PRs containing Python prod code changes — ensures code quality and adherence to established Python conventions for naming, error handling, concurrency, typing, logging, and code organization
 ---
 
 # Coding: Python

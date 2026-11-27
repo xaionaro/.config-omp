@@ -1,6 +1,6 @@
 # ATE Execution
 
-Executor-only. Receive owned files, relevant design/contracts/shared concerns, validated lane/assignment, admitted style record, and test inputs. Reread targets before writing and keep one independent slice per lane.
+Executor-only. Receive owned files, relevant design/contracts/shared concerns, validated lane/assignment, admitted coding-policy record, and test inputs. Reread targets before writing and keep one independent slice per lane.
 
 ## Owned slice and contracts
 
