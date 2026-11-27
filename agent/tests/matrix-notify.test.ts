@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -39,7 +39,7 @@ function register(send: MatrixSender): Tool {
   return tool;
 }
 
-const CTX = { sessionManager: { getSessionId: () => "sess-42" } };
+const CTX = { cwd: join(homedir(), "work", "repo"), agent: { id: "Main" }, sessionManager: { getSessionName: () => "Fix tags" } };
 
 async function textFor(result: MatrixSendResult): Promise<ToolResult> {
   return register(async () => result).execute("id", { to: "void", message: "x" }, undefined, undefined, CTX);
@@ -99,13 +99,37 @@ test("reports Matrix acceptance with event and room, not delivery", async () => 
     return { status: "sent", room_id: "!r:x", event_id: "$e", recipient_membership: "join" };
   });
   const res = await tool.execute("id", { to: "void", message: "hi" }, undefined, undefined, CTX);
-  // The sending session is tagged by omp, not by the caller, and the caller's text is kept.
-  assert.deepEqual(calls, [["void", "[omp session sess-42] hi"]]);
+  // omp tags the session by title, agent and ~-shortened cwd; the caller's text is kept.
+  assert.deepEqual(calls, [["void", '[omp "Fix tags" · Main · ~/work/repo] hi']]);
   assert.equal(res.isError, false);
   assert.match(res.content[0].text, /\$e.*!r:x/);
   assert.match(res.content[0].text, /not a delivery or read receipt/);
   // T7: no runbook pointer on a clean success.
   assert.ok(!res.content[0].text.includes(RUNBOOK));
+});
+
+test("an untitled session outside home is tagged untitled with its full cwd", async () => {
+  const calls: string[] = [];
+  const tool = register(async (_to, message) => {
+    calls.push(message);
+    return { status: "sent", room_id: "!r:x", event_id: "$e", recipient_membership: "join" };
+  });
+  // A sibling of home sharing its prefix must not be shortened to ~.
+  const ctx = { cwd: `${homedir()}-other/repo`, agent: { id: "Orch.Child" }, sessionManager: { getSessionName: () => undefined } };
+  await tool.execute("id", { to: "void", message: "hi" }, undefined, undefined, ctx);
+  assert.deepEqual(calls, [`[omp untitled · Orch.Child · ${homedir()}-other/repo] hi`]);
+});
+
+test("a blank message is rejected as an input error and not sent", async () => {
+  let called = false;
+  const tool = register(async () => {
+    called = true;
+    return { status: "sent", room_id: "!r:x", event_id: "$e", recipient_membership: "join" };
+  });
+  const res = await tool.execute("id", { to: "void", message: " \n" }, undefined, undefined, CTX);
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /NOT sent to void: error category: input/);
+  assert.equal(called, false);
 });
 
 // T1 (TS side): a cleanup failure after an accepted send stays a success with a warning.

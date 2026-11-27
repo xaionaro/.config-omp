@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 // Runs the prebuilt Go sender from agent/cmd/matrix-notify. It reads Hermes's Matrix credentials in place and sends
@@ -178,6 +178,14 @@ function describe(to: Alias, r: MatrixSendResult): { text: string; isError: bool
   }
 }
 
+// Names the sending session the way the user knows it: title, agent and working directory.
+// A path under home is shown as ~/…, matched on a separator so /home/userx stays whole.
+function sessionTag(title: string | undefined, agentId: string, cwd: string): string {
+  const home = homedir();
+  const path = cwd === home || cwd.startsWith(home + sep) ? "~" + cwd.slice(home.length) : cwd;
+  return `[omp ${title ? `"${title}"` : "untitled"} · ${agentId} · ${path}]`;
+}
+
 export function matrixNotify(pi: ExtensionAPI, send: MatrixSender): void {
   const z = pi.zod;
   pi.registerTool({
@@ -192,8 +200,15 @@ export function matrixNotify(pi: ExtensionAPI, send: MatrixSender): void {
       message: z.string().min(1),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      // The tag makes any body non-blank and would hide a blank message from the sender's empty-message check.
+      if (params.message.trim() === "") {
+        const blank: MatrixSendResult = { status: "error", error: "input" };
+        const { text, isError } = describe(params.to, blank);
+        return { content: [{ type: "text", text }], details: blank, isError };
+      }
       // omp supplies the tag, not the caller, so every message names its sending session.
-      const message = `[omp session ${ctx.sessionManager.getSessionId()}] ${params.message}`;
+      const tag = sessionTag(ctx.sessionManager.getSessionName(), ctx.agent.id, ctx.cwd);
+      const message = `${tag} ${params.message}`;
       const result = await send(params.to, message, signal);
       const { text, isError } = describe(params.to, result);
       return { content: [{ type: "text", text }], details: result, isError };
