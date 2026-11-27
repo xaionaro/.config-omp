@@ -5,8 +5,9 @@ import { join, sep } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 // Runs the prebuilt Go sender from agent/cmd/matrix-notify. It reads Hermes's Matrix credentials in place and sends
-// as its own device; no secret passes through omp. The Go sender owns the alias→Matrix ID table, input validation,
-// and the runbook (its main.go package doc).
+// as its own device; no secret passes through omp. The Go sender owns the alias→Matrix ID table, input validation of
+// the body it receives, and the runbook (its main.go package doc). The blank-caller-message check lives here, because
+// the session tag added here makes every body non-blank before the sender sees it.
 // The sender's module directory under the home directory; the binary, the runbook and the build command derive from it.
 const SENDER_DIR_IN_HOME = ".omp/agent/cmd/matrix-notify";
 const SENDER_BINARY_NAME = "matrix-notify";
@@ -200,16 +201,17 @@ export function matrixNotify(pi: ExtensionAPI, send: MatrixSender): void {
       message: z.string().min(1),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      // The tag makes any body non-blank and would hide a blank message from the sender's empty-message check.
-      if (params.message.trim() === "") {
-        const blank: MatrixSendResult = { status: "error", error: "input" };
-        const { text, isError } = describe(params.to, blank);
-        return { content: [{ type: "text", text }], details: blank, isError };
-      }
-      // omp supplies the tag, not the caller, so every message names its sending session.
-      const tag = sessionTag(ctx.sessionManager.getSessionName(), ctx.agent.id, ctx.cwd);
-      const message = `${tag} ${params.message}`;
-      const result = await send(params.to, message, signal);
+      // Mirrors validMessage in agent/cmd/matrix-notify/deliver.go, which this path can no longer reach because the tag
+      // makes every body non-blank. JS trim() and Go TrimSpace differ on U+0085 (Go: blank) and U+FEFF (JS: blank).
+      const result: MatrixSendResult =
+        params.message.trim() === ""
+          ? { status: "error", error: "input" }
+          : // omp supplies the tag, not the caller, so every message names its sending session.
+            await send(
+              params.to,
+              `${sessionTag(ctx.sessionManager.getSessionName(), ctx.agent.id, ctx.cwd)} ${params.message}`,
+              signal,
+            );
       const { text, isError } = describe(params.to, result);
       return { content: [{ type: "text", text }], details: result, isError };
     },
