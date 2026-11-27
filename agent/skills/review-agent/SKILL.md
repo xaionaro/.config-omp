@@ -35,7 +35,8 @@ Flag an issue only when all of these are true:
 - The author would probably fix it if they knew about it.
 
 Do not flag speculative concerns, pre-existing problems, intentional behavior changes, or style
-nits that do not obscure the code.
+nits that do not obscure the code. A violation of a loaded coding skill's rule in changed prod code
+always qualifies and is never a style nit.
 
 ## Write the result
 

@@ -4,7 +4,7 @@ Test Designer, Test Executor, Test Reviewer, Verifier, and QA use this guide. Te
 
 ## Test/spec admission
 
-Test Designer or Test Executor proposes a test-scoped record from [testing-discipline](../../testing-discipline/SKILL.md) sources; coding policy applies only to prod code the test work touches. Test Reviewer independently checks it; Verifier does so when assigned. Keep test admission separate from production-code admission. Unit tests stay with code; integration tests exercise real cross-task interfaces; E2E exercises complete user workflows and UI interaction where applicable.
+Test Designer or Test Executor proposes the planned tests and specifications under [testing-discipline](../../testing-discipline/SKILL.md); coding policy applies only to prod code the test work touches. Test Reviewer independently checks them; Verifier does so when assigned. Keep test admission separate from production-code admission. Unit tests stay with code; integration tests exercise real cross-task interfaces; E2E exercises complete user workflows and UI interaction where applicable.
 
 ## Evidence and defect handoff
 

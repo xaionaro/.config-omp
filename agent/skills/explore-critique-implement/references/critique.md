@@ -41,7 +41,7 @@ Make the [finding decisions](../SKILL.md#step-handoffs) for every finding and in
 
 ## Selection loop and output
 
-Each issue attaches to one option and may carry the orthogonal `DUPLICATE-of-#N` marker. A single option gets the same adversarial treatment. If any survivor has zero remaining material REJECTs, select the highest-ranked survivor and return concrete winner text verbatim, necessary corrections, relevant guidance, and NITs. The critic emits issues and each item's disposition and treatment; it does not rewrite options or implement. If every option rejects, return verbatim REJECTs with `reroute: explorer-revision` in round one or `reroute: all-REJECT` in round two. Stop after the decision. Zero survivors is valid.
+Each issue attaches to one option and may carry the orthogonal `DUPLICATE-of-#N` marker. A single option gets the same adversarial treatment. If any survivor has zero remaining material REJECTs, select the highest-ranked survivor and return concrete winner text verbatim, necessary corrections, relevant coding requirements, and NITs. The critic emits issues and each item's disposition and treatment; it does not rewrite options or implement. If every option rejects, return verbatim REJECTs with `reroute: explorer-revision` in round one or `reroute: all-REJECT` in round two. Stop after the decision. Zero survivors is valid.
 
 ## Critic red flags
 
