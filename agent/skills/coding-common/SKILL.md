@@ -5,7 +5,7 @@ description: Use when writing, modifying, or reviewing prod code in any language
 
 # Coding: Common
 
-Apply these requirements alongside the language-specific coding skill. Language-specific rules govern language syntax, APIs, and explicit policy differences. Apply type-system requirements where the language supports them. These skills govern prod code only ([Prod-code focus](../../eci-binding-contract.md#prod-code-focus)), instructions included; test-only code follows [testing-discipline](../testing-discipline/SKILL.md).
+Apply these requirements alongside the language-specific coding skill. Every rule in this skill is a binding requirement under its stated conditions, never style or a guideline; a prod-code violation is never a `NIT`. Language-specific rules govern language syntax, APIs, and explicit policy differences. Apply type-system requirements where the language supports them. These skills govern prod code only ([Prod-code focus](../../eci-binding-contract.md#prod-code-focus)), instructions included; test-only code follows [testing-discipline](../testing-discipline/SKILL.md).
 
 ## Strict rules
 

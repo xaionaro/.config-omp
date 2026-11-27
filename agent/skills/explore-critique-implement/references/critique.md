@@ -11,7 +11,7 @@ Apply [main ECI quality responsibility](fast-path.md#main-eci-quality-responsibi
 Follow the normative [post-Fast completion sequence](fast-path.md#post-fast-completion).
 For post-Fast completion, independently assess final current sources and the new Explorer options before deciding exactly one canonical disposition for each in-scope inventory item in [fast-path.md#post-fast-completion](fast-path.md#post-fast-completion).
 
-Read the target state, original requirements, available lineage context, candidate options, and relevant style sources. Independently check applicable style guidance. Audit citations, claim tags, duplication, PoCs, scope, mechanism wording, and boundary counterexamples. Fetch and quote load-bearing T1/T2 sources where available; flag unavailable material and its effect on the choice.
+Read the target state, original requirements, available lineage context, candidate options, and relevant style sources. Independently check applicable coding requirements. Audit citations, claim tags, duplication, PoCs, scope, mechanism wording, and boundary counterexamples. Fetch and quote load-bearing T1/T2 sources where available; flag unavailable material and its effect on the choice.
 
 Records, hashes, receipts, and packet shape are review context, not admission criteria. A missing label or coordination detail is a question to clarify, not a reason to halt a bounded option. A load-bearing claim still needs evidence before it can support a selected design.
 
@@ -21,7 +21,7 @@ For every material option, verify `exact user source → faithful requested outc
 
 Classify every in-scope option issue before a design is selected: REJECT means wrong-shaped or unfixable without re-exploration; CONDITIONAL is a viable one-or-two-line concrete correction; NIT is optional. Grade findings on the selected design with the [review-policy codes](../../references/workflow-runtime/review-policy.md#evidence-and-severity) and route them only by the [redesign test](../../references/workflow-runtime/review-policy.md#gate-evaluation). Do not rewrite options. Decide scope, debt/defer, and treatment under [Admission and treatment](#admission-and-treatment).
 
-If one option has zero remaining material REJECTs, select the highest-ranked survivor and emit its concrete text, necessary corrections, relevant style guidance, and NITs. If all options reject, return verbatim issues with `reroute: explorer-revision`. Stop after the decision. Unsupported load-bearing claims and missing required PoCs reject only the dependent design conclusion.
+If one option has zero remaining material REJECTs, select the highest-ranked survivor and emit its concrete text, necessary corrections, relevant coding requirements, and NITs. If all options reject, return verbatim issues with `reroute: explorer-revision`. Stop after the decision. Unsupported load-bearing claims and missing required PoCs reject only the dependent design conclusion.
 
 ## Independent baseline and source discipline
 
@@ -46,7 +46,7 @@ Each issue attaches to one option and may carry the orthogonal `DUPLICATE-of-#N`
 ## Critic red flags
 
 - Choosing a winner without independent baseline/current-source reread or concrete text.
-- Passing an unsupported load-bearing fact, unproven mechanism without PoC, or unjustified material style deviation.
+- Passing an unsupported load-bearing fact, unproven mechanism without PoC, or a coding-requirement violation without a source-defined exception.
 - Selecting a design whose execution-time forecast is missing, malformed, or noncompliant.
 - Leaving a finding without a decided treatment and its evidence, or applying acceptance gates that the Supervisor enforces.
 - Rewriting an option, implementing a fix, or using a producer/old critic identity.

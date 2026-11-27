@@ -4,7 +4,7 @@ Design, execution, test, and verifier reviewers report only. Independently rerea
 
 ## Independent lenses
 
-Critic A checks material style and quality. Critic B checks correctness, fidelity, security, interfaces, tests, proof, and ownership claims. Critic C checks coupling, architecture, maintainability, and final-state clarity. Critic C may return `reconstructed intention:` followed by 2–4 bullets and stop. For code, the E2E reviewer exercises the affected real path and cites output, state, or screenshots.
+Critic A checks coding requirements and quality. Critic B checks correctness, fidelity, security, interfaces, tests, proof, and ownership claims. Critic C checks coupling, architecture, maintainability, and final-state clarity. Critic C may return `reconstructed intention:` followed by 2–4 bullets and stop. For code, the E2E reviewer exercises the affected real path and cites output, state, or screenshots.
 
 ## Review quality
 
