@@ -79,6 +79,7 @@ advisors:
       | critique | ~/.omp/agent/skills/explore-critique-implement/references/critique.md | ECI row |
       | implement | ~/.omp/agent/skills/explore-critique-implement/references/implement.md | ECI row |
       | review | ~/.omp/agent/skills/explore-critique-implement/references/review.md | ECI row |
+      | violation-re-read-escalation | ~/.omp/agent/skills/explore-critique-implement/references/violation-re-read-escalation.md | ECI row |
       | coordinator-runtime | ~/.omp/agent/skills/references/workflow-runtime/coordinator-runtime.md | ECI row |
       | review-policy | ~/.omp/agent/skills/references/workflow-runtime/review-policy.md | ECI row |
       | pause-all-work | ~/.omp/agent/skills/references/workflow-runtime/pause-all-work.md | ECI row |
