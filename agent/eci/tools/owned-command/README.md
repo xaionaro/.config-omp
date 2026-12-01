@@ -159,9 +159,13 @@ units run outside the enclosing command's cap, `Memory.Peak` and custody, as
 does any other migration out of `command`. The workload runs as the same user
 and can rewrite its own `command` controls; the guard then reports a guard error
 instead of the limit.
-If the guard crashes or is SIGKILLed, nothing retires the command subtree; it
-continues under its memory and swap limits until it exits, when systemd can
-collect the scope.
+
+On Linux, an independent custodian watches the exact guard lifetime and uses
+the already-open private `command/cgroup.kill` if the guard exits without
+disarming it. This covers guard crashes and SIGKILL, not loss of the custodian
+itself or workloads that left the subtree. Abrupt guard death does not produce
+a settlement receipt. Pending uninterruptible members remain charged until the
+command cgroup disappears; a KILL request does not prove settlement.
 
 For Linux launches, pass `-memory-max BYTES`. Start with a cap of at most
 512 MiB (536870912 bytes) unless the evidence below justifies a higher cap.

@@ -339,15 +339,15 @@ func TestCgroupNativeRootStatusIsConsumedOnce(t *testing.T) {
 	g.rootUnreaped = true
 	g.appliedStage = retirementTERM
 	kernel.waits = []driverWait{{result: nativeResult{PID: 4101, Status: syscall.WaitStatus((int(syscall.SIGSTOP) << 8) | 0x7f)}}, {result: nativeResult{PID: 4101, Status: syscall.WaitStatus(0xffff)}}, {result: nativeResult{PID: 0}}}
-	if g.drainCgroupCommand(4101) != commandChildrenRunning || g.rootDone || !g.rootUnreaped || g.receipt.CommandExit != -1 {
+	if g.drainCgroupCommand(4101, nil) != commandChildrenRunning || g.rootDone || !g.rootUnreaped || g.receipt.CommandExit != -1 {
 		t.Fatalf("nonterminal root status consumed its native pin: %+v", g.receipt)
 	}
 	kernel.waits = []driverWait{{result: nativeResult{PID: 4101, Status: syscall.WaitStatus(7 << 8)}}, {result: nativeResult{Error: unix.ECHILD}}}
-	if g.drainCgroupCommand(4101) != commandChildrenAbsent || !g.rootDone || g.rootUnreaped || g.receipt.CommandExit != 7 {
+	if g.drainCgroupCommand(4101, nil) != commandChildrenAbsent || !g.rootDone || g.rootUnreaped || g.receipt.CommandExit != 7 {
 		t.Fatalf("native root result lost: %+v", g.receipt)
 	}
 	kernel.waits = []driverWait{{result: nativeResult{PID: 4101, Status: syscall.WaitStatus(9 << 8)}}, {result: nativeResult{Error: unix.ECHILD}}}
-	if g.drainCgroupCommand(4101) != commandChildrenAbsent || g.receipt.CommandExit != 7 {
+	if g.drainCgroupCommand(4101, nil) != commandChildrenAbsent || g.receipt.CommandExit != 7 {
 		t.Fatalf("later lifetime replaced root status: %+v", g.receipt)
 	}
 }
@@ -816,7 +816,7 @@ func TestCgroupMemoryLimitCancellationRejected(t *testing.T) {
 func TestCgroupMemoryLimitTopologyAndInterrupt(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "receipt.json")
-	cmd := exec.Command("/bin/sh", "-c", `umask 077; exec "$@"`, "guard-with-private-umask", os.Getenv("GUARD_TEST_BINARY"), "-deadline", "15s", "-memory-max", testMemoryLimit, "-receipt", path, "--", "/bin/sh", "-c", "cat /proc/self/cgroup; read x")
+	cmd := exec.Command("/bin/sh", "-c", `umask 077; exec "$@"`, "guard-with-private-umask", os.Getenv("GUARD_TEST_BINARY"), "-deadline", "15s", "-memory-max", testMemoryLimit, "-receipt", path, "--", "/bin/sh", "-c", `IFS= read -r group </proc/self/cgroup; printf '%s %s\n' "$$" "$group"; read x`)
 	stdin, err := cmd.StdinPipe()
 	require.NoError(t, err)
 	stdout, err := cmd.StdoutPipe()
@@ -825,7 +825,9 @@ func TestCgroupMemoryLimitTopologyAndInterrupt(t *testing.T) {
 	stopGuardOnCleanup(t, cmd)
 	line, err := bufio.NewReader(stdout).ReadString('\n')
 	require.NoError(t, err, "command did not report membership")
-	relative := strings.TrimPrefix(strings.TrimSpace(line), cgroupV2Prefix)
+	commandPID, membership, ok := strings.Cut(strings.TrimSpace(line), " ")
+	require.True(t, ok, line)
+	relative := strings.TrimPrefix(membership, cgroupV2Prefix)
 	require.True(t, strings.HasSuffix(relative, "/"+commandLeaf), line)
 	command := filepath.Join(cgroupRoot, relative)
 	parent := filepath.Dir(command)
@@ -851,7 +853,12 @@ func TestCgroupMemoryLimitTopologyAndInterrupt(t *testing.T) {
 	}
 	members, err := os.ReadFile(filepath.Join(guard, cgroupProcsFile))
 	require.NoError(t, err)
-	require.Equal(t, strconv.Itoa(cmd.Process.Pid), strings.TrimSpace(string(members)))
+	require.Contains(t, strings.Fields(string(members)), strconv.Itoa(cmd.Process.Pid))
+	require.NotContains(t, strings.Fields(string(members)), commandPID)
+	members, err = os.ReadFile(filepath.Join(command, cgroupProcsFile))
+	require.NoError(t, err)
+	require.Contains(t, strings.Fields(string(members)), commandPID)
+	require.NotContains(t, strings.Fields(string(members)), strconv.Itoa(cmd.Process.Pid))
 	value := make([]byte, 16)
 	n, err := unix.Getxattr(guard, oomdOmitXattr, value)
 	require.NoError(t, err, "read guard omit")

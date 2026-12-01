@@ -1603,6 +1603,13 @@ func supervise(
 //
 // Example: receipt and unexpected diagnostic-write errors return 125.
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == crashCustodyArg {
+		if err := runCrashCustodian(); err != nil {
+			os.Exit(guardFailure)
+		}
+		return
+	}
+
 	deadline := flag.Duration("deadline", 3*time.Second, "maximum command runtime before retirement; with -cancel-pid, time from guard start until retirement starts, even if family discovery is incomplete")
 	grace := flag.Duration("grace", 250*time.Millisecond, "TERM grace and subsequent KILL settlement bound")
 	receipt := flag.String("receipt", "", "JSON receipt path")

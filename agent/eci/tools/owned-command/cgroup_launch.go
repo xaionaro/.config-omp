@@ -726,7 +726,10 @@ const (
 // drainCgroupCommand is the launch lifecycle's sole bounded WNOHANG native reaper.
 //
 // Example: SIGCHLD wakes this drain; no goroutine remains waiting in Wait4 at expiry.
-func (g *guard) drainCgroupCommand(rootPID int) commandDrain {
+func (g *guard) drainCgroupCommand(
+	rootPID int,
+	custodian *crashCustodian,
+) commandDrain {
 	for count := 0; count < drainBudget; count++ {
 		g.consumeNotices()
 		result := g.kernel.Wait()
@@ -744,6 +747,13 @@ func (g *guard) drainCgroupCommand(rootPID int) commandDrain {
 		case pid < 0:
 			g.fail("native command wait", errors.New("negative PID without native error"))
 			return commandChildrenRunning
+		}
+		if custodian != nil && pid == custodian.PID && (status.Exited() || status.Signaled()) {
+			// A reaped PID can be assigned to a later command descendant.
+			custodian.PID = 0
+			if !custodian.Disarmed || !status.Exited() || status.ExitStatus() != 0 {
+				g.fail("crash custodian exited unexpectedly", fmt.Errorf("wait status %#x", status))
+			}
 		}
 		if g.rootUnreaped && pid == rootPID && (status.Exited() || status.Signaled()) {
 			g.rootDone, g.rootUnreaped = true, false
@@ -948,6 +958,27 @@ func (g *guard) runCgroupCommand(
 		g.fail("command launch setup canceled", err)
 		return
 	}
+	custodian, err := startCrashCustodian(ctx, group.Kill)
+	if err != nil {
+		g.fail("arm crash custody", err)
+		return
+	}
+	// Closing the socket is not disarm: incomplete retirement retains custody until guard death.
+	//
+	// Example: a final unsettled receipt leaves the custodian armed.
+	defer func() {
+		if err := custodian.Control.Close(); err != nil {
+			g.fail("close crash custody socket", err)
+		}
+	}()
+	g.consumeNotices()
+	if g.interrupted {
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		g.fail("command launch setup canceled", err)
+		return
+	}
 	pid, err := syscall.ForkExec(path, args, &syscall.ProcAttr{Env: commandEnvironment, Files: []uintptr{os.Stdin.Fd(), os.Stdout.Fd(), os.Stderr.Fd()}, Sys: &syscall.SysProcAttr{PidFD: &fd, UseCgroupFD: true, CgroupFD: int(group.Directory.Fd())}})
 	if err != nil {
 		g.fail("start failed in command cgroup", err)
@@ -996,16 +1027,23 @@ func (g *guard) runCgroupCommand(
 			g.appliedStage = retirementKILL
 			timer.Reset(max(time.Until(g.retirement.Add(2*g.grace)), 0))
 		}
-		drained := g.drainCgroupCommand(pid)
+		drained := g.drainCgroupCommand(pid, custodian)
 		reaped = drained == commandChildrenAbsent
-		if reaped && g.rootDone {
+		if g.rootDone && (reaped || custodian.PID != 0 && !custodian.Disarmed) {
 			populated, err := group.Populated()
 			if err != nil {
 				g.fail("verify command cgroup settlement", err)
 			}
 			if err == nil && !populated {
-				g.receipt.HostChildrenSettled = true
-				return
+				if reaped {
+					g.receipt.HostChildrenSettled = true
+					return
+				}
+				if !custodian.Disarmed {
+					if err := custodian.disarm(); err != nil {
+						g.fail("disarm crash custody", err)
+					}
+				}
 			}
 		}
 		if g.stage() >= retirementFinal {
@@ -1045,11 +1083,7 @@ func (g *guard) runCgroupCommand(
 //
 // Example: ordinary TERM cutoff returns directly to this already-due bulk operation.
 func (g *guard) killCommandCgroup(group *commandCgroup) {
-	count, err := group.Kill.Write([]byte("1"))
-	if err == nil && count != 1 {
-		err = fmt.Errorf("short command cgroup kill write: %d", count)
-	}
-	g.record(ProcessIdentity{}, "cgroup killed", err)
+	g.record(ProcessIdentity{}, "cgroup killed", writeCgroupKill(int(group.Kill.Fd())))
 }
 
 // cgroupTraversalResult distinguishes a complete traversal from ordinary lifecycle cutoff.
