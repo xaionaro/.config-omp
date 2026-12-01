@@ -27,6 +27,11 @@ const (
 	scanBudget          = 256
 	drainBudget         = 64
 	observationInterval = 10 * time.Millisecond
+
+	// finalRetirementGracePeriods governs Linux's final stage and the manager stop budget.
+	//
+	// Example: TERM at retirement and KILL one grace later each get one grace interval.
+	finalRetirementGracePeriods = 2
 )
 
 // ProcessIdentity is metadata; Birth zero means unavailable, never cancellation authority.
@@ -675,11 +680,6 @@ func (g *guard) consumeNotices() {
 		}
 	}
 }
-
-// finalRetirementGracePeriods governs Linux's final stage and the manager stop budget.
-//
-// Example: TERM at retirement and KILL one grace later each get one grace interval.
-const finalRetirementGracePeriods = 2
 
 // finalRetirementTime adds grace intervals separately to avoid duration overflow.
 //
