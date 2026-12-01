@@ -246,6 +246,8 @@ Successful settlement requires the root's native terminal status, private subtre
 cleanup. Zero PID, EINTR and a batch yield are incomplete drains. Stopped or
 continued status does not complete the root. Observation is armed before checking
 predicates; its observer is stopped and joined before descriptors close.
+After the command subtree is empty, the guard gives its custodian up to half
+the setup budget to exit, independently of `-grace`.
 Only owned empty subgroup directories are removed. Cleanup failure can preserve
 independently proven physical `HostChildrenSettled` while still returning 125.
 The enclosing scope containing the receipt writer is never stopped or killed;
@@ -265,9 +267,9 @@ the group is settled or a fixed settlement cap of 2 s has passed. The cap is a c
 it does not depend on `-deadline` or `-grace`. A run therefore ends at most twice
 `-grace` plus 2 s after retirement begins, plus scheduling and native-call latency. The
 group is settled only when the command has been reaped and `kill(-pgid, 0)` reports
-ESRCH. The Linux cgroup backend has no such extension: it makes its final settlement
-attempt at retirement plus twice `-grace` and returns 125 if the command subtree is then
-still populated or not yet drained.
+ESRCH. The Linux cgroup backend does not extend workload retirement beyond
+twice `-grace`; a populated subtree or an incomplete native drain after
+custodian release returns 125.
 
 Every receipt's `Guarantee` field states the guarantee verbatim:
 

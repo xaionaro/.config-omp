@@ -29,16 +29,10 @@ const (
 	// Example: a missing manager cannot consume an unbounded prelaunch wait.
 	cgroupSetupTimeout = 5 * time.Second
 
-	// scopeRuntimeSlack leaves room for manager and supervisor scheduling around setup.
+	// scopeRuntimeSlack leaves room for final custody release and receipt writing.
 	//
 	// Example: the manager's coarse limit does not replace the exact workload deadline.
 	scopeRuntimeSlack = cgroupSetupTimeout
-
-	// custodianReleaseBudget bounds helper exit after the workload is already empty.
-	// It leaves part of the scope slack available for the guard to finish and write its receipt.
-	//
-	// Example: a 1 ms workload grace does not constrain custodian scheduling.
-	custodianReleaseBudget = scopeRuntimeSlack / 2
 
 	// memoryGuardLeaf names the guard sibling outside the command's memory cap.
 	//
@@ -821,7 +815,7 @@ func (g *guard) settleCgroupCommand(
 		return drained
 	}
 	if drained != commandChildrenAbsent {
-		if err := custodian.release(custodianReleaseBudget); err != nil {
+		if err := custodian.release(); err != nil {
 			g.fail("release crash custody", err)
 		}
 		drained = g.drainCgroupCommand(rootPID, custodian)
@@ -849,7 +843,7 @@ func scopeLimits(
 	grace time.Duration,
 ) commandScopeLimits {
 	// Sum in microseconds so valid CLI durations cannot overflow time.Duration.
-	stop := 2*roundedScopeUSec(grace) + roundedScopeUSec(scopeRuntimeSlack)
+	stop := finalRetirementGracePeriods*roundedScopeUSec(grace) + roundedScopeUSec(scopeRuntimeSlack)
 	return commandScopeLimits{
 		RuntimeUSec: roundedScopeUSec(2*cgroupSetupTimeout) + roundedScopeUSec(memoryWait) + roundedScopeUSec(deadline) + stop,
 		StopUSec:    stop,
@@ -1050,11 +1044,11 @@ func (g *guard) runCgroupCommand(
 		defer
 		// Once published, closing the socket alone preserves custody on unsettled retirement.
 		//
-		// Example: a failed ForkExec has no workload and takes the exact-child abort path.
+		// Example: a failed ForkExec has no workload and takes the exact-child release path.
 		func() {
 			if g.receipt.CommandPID == 0 {
-				if err := custodian.release(g.grace); err != nil {
-					g.fail("abort crash custody", err)
+				if err := custodian.release(); err != nil {
+					g.fail("release unpublished crash custody", err)
 				}
 			}
 			if err := custodian.Control.Close(); err != nil {
@@ -1124,7 +1118,7 @@ func (g *guard) runCgroupCommand(
 			g.killCommandCgroup(group)
 			killed = true
 			g.appliedStage = retirementKILL
-			timer.Reset(max(time.Until(g.retirement.Add(2*g.grace)), 0))
+			timer.Reset(max(time.Until(g.finalRetirementTime()), 0))
 		}
 		drained := g.settleCgroupCommand(group, custodian, g.drainCgroupCommand(pid, custodian), pid)
 		if g.receipt.HostChildrenSettled {

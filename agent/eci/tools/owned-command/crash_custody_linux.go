@@ -45,6 +45,12 @@ const (
 	crashDisarm crashControlMessage = 'D'
 )
 
+// custodianReleaseBudget bounds custodian exit when no workload remains.
+// It leaves part of the scope slack for the guard to finish and write its receipt.
+//
+// Example: a 1 ms workload grace does not constrain custodian scheduling.
+const custodianReleaseBudget = scopeRuntimeSlack / 2
+
 // crashCustodian owns the live guard's control endpoint and its child's reaping identity.
 //
 // Example: a command wait cannot confuse the custodian's exit with the command's status.
@@ -174,14 +180,14 @@ func (c *crashCustodian) reaped(status syscall.WaitStatus) error {
 
 // release disarms and reaps only the exact custodian, never a workload child.
 //
-// Example: an empty subtree can settle even when workload grace is shorter than helper exit latency.
-func (c *crashCustodian) release(budget time.Duration) error {
+// Example: an empty subtree can settle even when workload grace is shorter than custodian exit latency.
+func (c *crashCustodian) release() error {
 	disarmErr := c.disarm()
 	if errors.Is(disarmErr, unix.EPIPE) {
 		// An exited peer cannot act on custody. Still require pidfd readiness and reap.
 		disarmErr = nil
 	}
-	until := time.Now().Add(budget)
+	until := time.Now().Add(custodianReleaseBudget)
 	fds := [1]unix.PollFd{{Fd: int32(c.PIDFD), Events: unix.POLLIN}}
 	for {
 		remaining := unix.NsecToTimespec(max(time.Until(until), 0).Nanoseconds())
@@ -197,7 +203,7 @@ func (c *crashCustodian) release(budget time.Duration) error {
 			return errors.Join(disarmErr, err)
 		}
 		if state != processExited {
-			return errors.Join(disarmErr, fmt.Errorf("crash custodian did not exit within %s", budget))
+			return errors.Join(disarmErr, fmt.Errorf("crash custodian did not exit within %s", custodianReleaseBudget))
 		}
 		break
 	}

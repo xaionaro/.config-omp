@@ -676,6 +676,22 @@ func (g *guard) consumeNotices() {
 	}
 }
 
+// finalRetirementGracePeriods governs Linux's final stage and the manager stop budget.
+//
+// Example: TERM at retirement and KILL one grace later each get one grace interval.
+const finalRetirementGracePeriods = 2
+
+// finalRetirementTime adds grace intervals separately to avoid duration overflow.
+//
+// Example: two valid maximum grace intervals still make a future deadline.
+func (g *guard) finalRetirementTime() time.Time {
+	end := g.retirement
+	for range finalRetirementGracePeriods {
+		end = end.Add(g.grace)
+	}
+	return end
+}
+
 // stage computes the due common-clock retirement stage.
 //
 // Example: KILL becomes due at the original retirement plus grace.
@@ -683,11 +699,11 @@ func (g *guard) stage() retirementStage {
 	if g.retirement.IsZero() {
 		return retirementNone
 	}
-	elapsed := g.clock.Now().Sub(g.retirement)
+	now := g.clock.Now()
 	switch {
-	case elapsed >= 2*g.grace:
+	case !now.Before(g.finalRetirementTime()):
 		return retirementFinal
-	case elapsed >= g.grace:
+	case !now.Before(g.retirement.Add(g.grace)):
 		return retirementKILL
 	default:
 		return retirementTERM
