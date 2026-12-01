@@ -51,35 +51,59 @@ func TestMemoryQueueProjectsAllBounds(t *testing.T) {
 			var refusal *memoryAdmissionRefusal
 			require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 10*4096, tc.request*4096), &refusal)
 			if tc.eligible {
-				require.Equal(t, topology.Claims, refusal.SufficientClaims)
+				require.Equal(t, topology.Claims, refusal.WaitClaims)
 				return
 			}
-			require.Empty(t, refusal.SufficientClaims)
+			require.Empty(t, refusal.WaitClaims)
 		})
 	}
 }
 
-func TestMemoryQueueArmsEveryIndividuallySufficientClaim(t *testing.T) {
+func TestMemoryQueueRechecksAfterEachInsufficientDeparture(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	large := "/large.scope/command"
-	small := "/small.scope/command"
-	for _, path := range []string{large, small} {
+	const page = 4096
+	const ancestor = "/target.slice"
+	host := "/proc/meminfo"
+	limit := ancestor + "/memory.max"
+	writeMemorySample(t, root, host, "MemAvailable: 480 kB\n")
+	writeMemorySample(t, root, "/proc/zoneinfo", "Node 0, zone Normal\n        low 0\n")
+	writeMemorySample(t, root, limit, strconv.Itoa(130*page))
+	writeMemorySample(t, root, ancestor+"/memory.high", "max\n")
+	writeMemorySample(t, root, ancestor+"/memory.current", strconv.Itoa(10*page))
+	writeMemorySample(t, root, ancestor+"/memory.stat", memoryFixtureStat(10, 0))
+	topology := memoryTopology{Ancestors: []string{ancestor}}
+	for _, scope := range []string{"first.scope", "second.scope", "third.scope"} {
+		path := ancestor + "/" + scope + "/command"
+		topology.Claims = append(topology.Claims, memoryClaim{Path: path, Cap: 35 * page})
 		writeMemorySample(t, root, path+"/memory.current", "0\n")
 		writeMemorySample(t, root, path+"/memory.stat", memoryFixtureStat(0, 0))
 	}
-	writeMemorySample(t, root, "/proc/meminfo", "MemAvailable: 520 kB\n")
-	writeMemorySample(t, root, "/proc/zoneinfo", "Node 0, zone Normal\n        low 0\n")
 	view := memoryHostView{Source: os.DirFS(root)}
-	topology := memoryTopology{Claims: []memoryClaim{
-		{Path: large, Cap: 100 * 4096},
-		{Path: small, Cap: 60 * 4096},
-	}}
-	var refusal *memoryAdmissionRefusal
-	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 30*4096), &refusal)
-	require.ElementsMatch(t, topology.Claims, refusal.SufficientClaims)
-	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 31*4096), &refusal)
-	require.Equal(t, topology.Claims[:1], refusal.SufficientClaims)
+	check := func(request MemoryBytes) error {
+		return checkCommandMemory(t.Context(), view, topology, "", 0, request)
+	}
+	requireQueueable := func() {
+		t.Helper()
+		var refusal *memoryAdmissionRefusal
+		require.ErrorAs(t, check(64*page), &refusal)
+		require.ElementsMatch(t, topology.Claims, refusal.WaitClaims)
+	}
+
+	var impossible *memoryAdmissionRefusal
+	require.ErrorAs(t, check(121*page), &impossible)
+	require.Empty(t, impossible.WaitClaims)
+	requireQueueable()
+	topology.Claims = topology.Claims[1:]
+	requireQueueable()
+	topology.Claims = topology.Claims[1:]
+	writeMemorySample(t, root, host, "MemAvailable: 360 kB\n")
+	requireQueueable()
+	writeMemorySample(t, root, host, "MemAvailable: 480 kB\n")
+	writeMemorySample(t, root, limit, strconv.Itoa(100*page))
+	requireQueueable()
+	topology.Claims = nil
+	require.NoError(t, check(64*page))
 }
 
 func TestMemoryQueueExcludesOriginClaim(t *testing.T) {
@@ -100,12 +124,15 @@ func TestMemoryQueueExcludesOriginClaim(t *testing.T) {
 		var refusal *memoryAdmissionRefusal
 		require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, origin, 0, 70*page), &refusal)
 		if origin == enclosing+"-other" {
-			require.Equal(t, topology.Claims, refusal.SufficientClaims, origin)
+			require.Equal(t, topology.Claims, refusal.WaitClaims, origin)
 		} else {
-			require.Equal(t, topology.Claims[1:], refusal.SufficientClaims, origin)
+			require.Equal(t, topology.Claims[1:], refusal.WaitClaims, origin)
 		}
 		require.Equal(t, MemoryBytes(120*page), refusal.Bound.(hostMemoryBound).Held)
 	}
+	var refusal *memoryAdmissionRefusal
+	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, enclosing+"/worker", 0, 71*page), &refusal)
+	require.Empty(t, refusal.WaitClaims)
 }
 
 func TestMemoryQueueDoesNotWaitForRemovedClaim(t *testing.T) {
@@ -158,9 +185,9 @@ func TestMemoryQueueAnonymousRelease(t *testing.T) {
 		var refusal *memoryAdmissionRefusal
 		require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 50*page), &refusal)
 		if tc.eligible {
-			require.Equal(t, topology.Claims, refusal.SufficientClaims)
+			require.Equal(t, topology.Claims, refusal.WaitClaims)
 		} else {
-			require.Empty(t, refusal.SufficientClaims)
+			require.Empty(t, refusal.WaitClaims)
 		}
 	}
 }
@@ -180,10 +207,10 @@ func TestMemoryQueueNestedRelease(t *testing.T) {
 	view := memoryHostView{Source: os.DirFS(root)}
 	topology := memoryTopology{Claims: []memoryClaim{{Path: outer, Cap: 40 * page}, {Path: inner, Cap: 20 * page}}}
 	var refusal *memoryAdmissionRefusal
-	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 25*page), &refusal)
-	require.ElementsMatch(t, topology.Claims, refusal.SufficientClaims)
 	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 30*page), &refusal)
-	require.Equal(t, topology.Claims[:1], refusal.SufficientClaims)
+	require.ElementsMatch(t, topology.Claims, refusal.WaitClaims)
+	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 66*page), &refusal)
+	require.Empty(t, refusal.WaitClaims)
 }
 
 func TestMemoryQueueErrorClassification(t *testing.T) {
@@ -224,9 +251,9 @@ func TestMemoryQueueProtectedDeparture(t *testing.T) {
 	}
 	var refusal *memoryAdmissionRefusal
 	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 80*page), &refusal)
-	require.Equal(t, topology.Claims, refusal.SufficientClaims)
+	require.Equal(t, topology.Claims, refusal.WaitClaims)
 	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 85*page), &refusal)
-	require.Empty(t, refusal.SufficientClaims)
+	require.Empty(t, refusal.WaitClaims)
 }
 
 func TestMemoryQueueIgnoresSiblingAndCancelsArmedWait(t *testing.T) {

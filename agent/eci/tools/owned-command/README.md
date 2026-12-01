@@ -101,13 +101,15 @@ and the binding budget in `Errors`. By default it does not wait.
 
 On Linux, add `-memory-wait DURATION` to a capped launch to wait on a capacity
 refusal. A positive duration opts in; zero disables waiting. The guard waits
-only if the disappearance of an existing memory claim is estimated to make the
-new cap fit within the host and every finite ancestor budget. This includes
-claims whose command has exited but whose leaf remains. The guard removes its
-tentative claim and releases the admission lock before watching all sufficient
-claims. When one disappears, the guard reruns ordinary admission before starting
-the command. Without a sufficient claim it refuses immediately. Waiting neither
-reserves memory nor establishes FIFO ordering.
+when one or more existing claims could release enough capacity for the new cap
+to fit within the host and every finite ancestor budget. A claim can still
+count after its command has exited if its leaf remains. The guard removes its
+tentative claim and releases the admission lock before watching claim removals.
+After each wake, ordinary admission samples all budgets again. If the cap
+still does not fit, the guard may wait for another removal within the original
+wait budget. If no eligible releases are estimated to make the cap fit, it
+refuses without waiting. Waiting neither reserves memory nor establishes FIFO
+ordering.
 
 A nested launch does not wait on a claim that contains its original cgroup:
 that claim cannot finish independently of the nested launch. This exclusion

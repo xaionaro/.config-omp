@@ -168,23 +168,87 @@ func checkCommandMemory(
 		return err
 	}
 	sampled := newSampledMemoryBounds(host, ancestors, low, claims, topology.Protected, protected)
-	bound := sampled.check(requested, "")
+	bound := sampled.check(requested, nil, sampledMemoryCheck)
 	if bound == nil {
 		return nil
 	}
 	refusal := &memoryAdmissionRefusal{Bound: bound, Requested: requested}
-	for _, peer := range topology.Claims {
+	refusal.WaitClaims, err = sampled.waitClaims(ctx, requested, topology.Claims, origin)
+	if err != nil {
+		return err
+	}
+	return refusal
+}
+
+// memoryClaimDepartures records hypothesized departures and their sampled anon release.
+//
+// Example: a departed nested claim drops its held growth without counting its anon twice.
+type memoryClaimDepartures map[string]MemoryBytes
+
+// releasedWithin sums nonoverlapping anon release strictly inside the given bound.
+//
+// Example: a claim in a sibling slice releases host memory but not memory in this slice.
+func (s *sampledMemoryBounds) releasedWithin(
+	departures memoryClaimDepartures,
+	path string,
+) MemoryBytes {
+	var release MemoryBytes
+	for claim, bytes := range departures {
+		if isStrictMemoryDescendant(claim, path) && strictMemoryAncestor(s.claims, claim, path, nil) == "" {
+			release = release.saturatingAdd(bytes)
+		}
+	}
+	return release
+}
+
+// memoryCheckMode distinguishes sampled accounting from a queue-only reachability ceiling.
+//
+// Example: a queue can wait on a plausible subset, but cannot admit from its ceiling.
+type memoryCheckMode int
+
+const (
+	// sampledMemoryCheck accounts for the projected reattribution of protected cache.
+	//
+	// Example: the ordinary admission path uses this mode with no departures.
+	sampledMemoryCheck memoryCheckMode = iota
+	// ceilingMemoryCheck ignores uncertain cache losses to bound possible future headroom.
+	//
+	// Example: an extra departure can increase host protected-cache deductions.
+	ceilingMemoryCheck
+)
+
+// waitClaims finds independent departures that together could make a refused request fit.
+// Projection never admits a command; every wake gets a pristine sample.
+//
+// Example: two small claims can jointly justify waiting even when neither suffices alone.
+func (s *sampledMemoryBounds) waitClaims(
+	ctx context.Context,
+	requested MemoryBytes,
+	peers []memoryClaim,
+	origin string,
+) ([]memoryClaim, error) {
+	var candidates []memoryClaim
+	departures := make(memoryClaimDepartures)
+	for _, peer := range peers {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if peer.Path == origin || isStrictMemoryDescendant(origin, peer.Path) {
 			continue // An enclosing claim cannot finish independently of this launch.
 		}
-		if sampled.check(requested, peer.Path) == nil {
-			refusal.SufficientClaims = append(refusal.SufficientClaims, peer)
-		}
+		departures[peer.Path] = s.claims[peer.Path].Release
+		candidates = append(candidates, peer)
 	}
-	return refusal
+	if len(candidates) == 0 || s.check(requested, departures, sampledMemoryCheck) == nil {
+		return candidates, nil
+	}
+	// All departures need not dominate every subset: removing a claim can
+	// expose protected cache. If there are subsets to consider, reject only
+	// when even their ceiling fails a bound. This never permits real admission.
+	if len(candidates) > 1 && s.check(requested, departures, ceilingMemoryCheck) == nil {
+		return candidates, nil
+	}
+	return nil, nil
 }
 
 // sampledMemoryBounds owns the bracketed inputs for both admission and departure checks.
@@ -217,7 +281,7 @@ func newSampledMemoryBounds(
 		baseline: make([]cgroupMemoryBound, len(ancestors)),
 	}
 	for i := range s.ancestors {
-		s.baseline[i] = s.ancestorBound(&s.ancestors[i], "", 0)
+		s.baseline[i] = s.ancestorBound(&s.ancestors[i], nil)
 	}
 	return s
 }
@@ -227,26 +291,29 @@ func newSampledMemoryBounds(
 // Example: a peer outside a binding slice cannot make the request fit there.
 func (s *sampledMemoryBounds) check(
 	requested MemoryBytes,
-	departure string,
+	departures memoryClaimDepartures,
+	mode memoryCheckMode,
 ) memoryBound {
-	var release MemoryBytes
-	if departure != "" && strictMemoryAncestor(s.claims, departure, "/", "") == "" {
-		release = s.claims[departure].Release
-	}
 	host := s.host
-	held, excluded := s.accountBoundClaims(hostMemoryBoundID, departure)
+	held, excluded := s.accountBoundClaims(hostMemoryBoundID, departures)
 	host.Held = held
-	host.Protected = excluded.File.saturatingAdd(excluded.Slab)
-	host.Available = host.Available.saturatingAdd(release)
+	if mode == sampledMemoryCheck {
+		host.Protected = excluded.File.saturatingAdd(excluded.Slab)
+	}
+	host.Available = host.Available.saturatingAdd(s.releasedWithin(departures, "/"))
 	if !host.fits(requested) {
 		return host
 	}
 	for i := range s.ancestors {
 		ancestor := &s.ancestors[i]
 		bound := s.baseline[i]
-		if departure != "" && isStrictMemoryDescendant(departure, bound.Path) {
-			projected := s.ancestorBound(ancestor, departure, release)
-			projected.Credit = min(bound.Credit, projected.Credit)
+		if len(departures) != 0 {
+			projected := s.ancestorBound(ancestor, departures)
+			if mode == sampledMemoryCheck {
+				projected.Credit = min(bound.Credit, projected.Credit)
+			} else {
+				projected.Credit = bound.Credit
+			}
 			bound = projected
 		}
 		if !bound.fits(requested) {
@@ -261,14 +328,13 @@ func (s *sampledMemoryBounds) check(
 // Example: a departed claim's anon reduces charges but cannot add reclaim credit.
 func (s *sampledMemoryBounds) ancestorBound(
 	ancestor *memoryAncestorSample,
-	departure string,
-	release MemoryBytes,
+	departures memoryClaimDepartures,
 ) cgroupMemoryBound {
 	bound := ancestor.Bound
-	held, excluded := s.accountBoundClaims(cgroupMemoryBoundID(bound.Path), departure)
+	held, excluded := s.accountBoundClaims(cgroupMemoryBoundID(bound.Path), departures)
 	bound.Held = held
 	bound.Credit = ancestor.Stat.reclaimCredit(excluded, s.low)
-	bound.Current -= min(bound.Current, release)
+	bound.Current -= min(bound.Current, s.releasedWithin(departures, bound.Path))
 	return bound
 }
 
@@ -277,7 +343,7 @@ func (s *sampledMemoryBounds) ancestorBound(
 // Example: count nested cap growth independently, but exclude cache only through an outer claim.
 func (s *sampledMemoryBounds) accountBoundClaims(
 	bound memoryBoundID,
-	departure string,
+	departures memoryClaimDepartures,
 ) (MemoryBytes, memoryCacheSample) {
 	atHost := bound.kind == hostMemoryKind
 	stop := bound.path
@@ -287,7 +353,7 @@ func (s *sampledMemoryBounds) accountBoundClaims(
 	protectedRoots := s.protectedRoots[bound]
 	remainders := make(map[string]memoryCacheSample, len(protectedRoots))
 	for _, root := range protectedRoots {
-		if strictMemoryAncestor(s.claims, root, stop, departure) == "" {
+		if strictMemoryAncestor(s.claims, root, stop, departures) == "" {
 			remainders[root] = s.protected[root]
 		}
 	}
@@ -295,8 +361,9 @@ func (s *sampledMemoryBounds) accountBoundClaims(
 	var held MemoryBytes
 	var excluded memoryCacheSample
 	for path, claim := range s.claims {
+		_, departed := departures[path]
 		switch {
-		case path == departure:
+		case departed:
 			continue
 		case atHost:
 			held = held.saturatingAdd(claim.HostGrowth)
@@ -308,10 +375,10 @@ func (s *sampledMemoryBounds) accountBoundClaims(
 		if atHost && len(remainders) == 0 {
 			continue
 		}
-		if strictMemoryAncestor(s.claims, path, stop, departure) != "" {
+		if strictMemoryAncestor(s.claims, path, stop, departures) != "" {
 			continue
 		}
-		if owner := strictMemoryAncestor(remainders, path, stop, ""); owner != "" {
+		if owner := strictMemoryAncestor(remainders, path, stop, nil); owner != "" {
 			remainders[owner] = remainders[owner].subtract(claim.CacheMin)
 		}
 		if atHost {
@@ -337,13 +404,14 @@ func strictMemoryAncestor[T any](
 	index map[string]T,
 	path string,
 	stop string,
-	omitted string,
+	departures memoryClaimDepartures,
 ) string {
 	if len(index) == 0 {
 		return ""
 	}
 	for dir := filepath.Dir(path); dir != stop && dir != "/"; dir = filepath.Dir(dir) {
-		if _, found := index[dir]; found && dir != omitted {
+		_, departed := departures[dir]
+		if _, found := index[dir]; found && !departed {
 			return dir
 		}
 	}

@@ -11,7 +11,7 @@ const (
 	// memoryWaitHelp describes the claim lifetime observed by waiting.
 	//
 	// Example: a command may have exited while retaining a memory claim.
-	memoryWaitHelp = "maximum wait for a sufficient existing memory claim to disappear, even after its command exits; requires -memory-max"
+	memoryWaitHelp = "maximum wait for existing memory claims to disappear and allow admission; requires -memory-max"
 )
 
 // MemoryBytes identifies a workload memory quantity in bytes.

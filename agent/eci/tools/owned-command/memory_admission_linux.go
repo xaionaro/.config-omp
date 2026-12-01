@@ -356,7 +356,7 @@ func (w memoryClaimWatch) poll(
 	}
 }
 
-// waitForMemoryClaims waits until any sufficient claim disappears.
+// waitForMemoryClaims waits until any watched claim disappears.
 //
 // Example: a claim removed before watch installation lets admission retry immediately.
 func waitForMemoryClaims(

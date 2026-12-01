@@ -780,9 +780,9 @@ func memoryClaimWaitError(
 	case interrupted:
 		return waitErr
 	case errors.Is(waitErr, context.DeadlineExceeded):
-		return errors.Join(refusal, fmt.Errorf("memory admission wait on %d claims: %w", len(refusal.SufficientClaims), waitErr))
+		return errors.Join(refusal, fmt.Errorf("memory admission wait on %d claims: %w", len(refusal.WaitClaims), waitErr))
 	default:
-		return fmt.Errorf("memory admission wait on %d claims: %w", len(refusal.SufficientClaims), waitErr)
+		return fmt.Errorf("memory admission wait on %d claims: %w", len(refusal.WaitClaims), waitErr)
 	}
 }
 
@@ -802,7 +802,7 @@ func acquireQueuedCommandCgroup(
 	for {
 		group, err := acquireCommandCgroup(ctx, relative, origin, memoryMax)
 		var refusal *memoryAdmissionRefusal
-		if memoryWait == 0 || !errors.As(err, &refusal) || len(refusal.SufficientClaims) == 0 || ctx.Err() != nil {
+		if memoryWait == 0 || !errors.As(err, &refusal) || len(refusal.WaitClaims) == 0 || ctx.Err() != nil {
 			return group, ctx, cancel, err
 		}
 		if queueCtx == nil {
@@ -811,7 +811,7 @@ func acquireQueuedCommandCgroup(
 			defer stopQueue()
 		}
 		cancel()
-		if waitErr := waitForMemoryClaims(queueCtx, refusal.SufficientClaims); waitErr != nil {
+		if waitErr := waitForMemoryClaims(queueCtx, refusal.WaitClaims); waitErr != nil {
 			return nil, ctx, cancel, memoryClaimWaitError(refusal, waitErr, setupNotices.Err() != nil)
 		}
 		ctx, cancel = startCommandSetupBudget(setupNotices)
