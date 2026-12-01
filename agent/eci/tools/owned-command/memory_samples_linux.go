@@ -211,7 +211,7 @@ const (
 	//
 	// Example: the ordinary admission path uses this mode with no departures.
 	sampledMemoryCheck memoryCheckMode = iota
-	// ceilingMemoryCheck ignores uncertain cache losses to bound possible future headroom.
+	// ceilingMemoryCheck keeps baseline cache accounting to bound possible future headroom.
 	//
 	// Example: an extra departure can increase host protected-cache deductions.
 	ceilingMemoryCheck
@@ -242,9 +242,11 @@ func (s *sampledMemoryBounds) waitClaims(
 	if len(candidates) == 0 || s.check(requested, departures, sampledMemoryCheck) == nil {
 		return candidates, nil
 	}
-	// All departures need not dominate every subset: removing a claim can
-	// expose protected cache. If there are subsets to consider, reject only
-	// when even their ceiling fails a bound. This never permits real admission.
+	// Removing every candidate can expose more protected cache than removing
+	// a subset. A nested claim's cgroup must disappear before its enclosing
+	// claim can disappear, so a retained claim cannot lose an enclosing claim
+	// or change its protected-root owner. Host protection can therefore only
+	// grow; keep its no-departure deduction in the queue-only ceiling.
 	if len(candidates) > 1 && s.check(requested, departures, ceilingMemoryCheck) == nil {
 		return candidates, nil
 	}
@@ -280,6 +282,9 @@ func newSampledMemoryBounds(
 		claims: claims, protectedRoots: protectedRoots, protected: protected,
 		baseline: make([]cgroupMemoryBound, len(ancestors)),
 	}
+	held, excluded := s.accountBoundClaims(hostMemoryBoundID, nil)
+	s.host.Held = held
+	s.host.Protected = excluded.File.saturatingAdd(excluded.Slab)
 	for i := range s.ancestors {
 		s.baseline[i] = s.ancestorBound(&s.ancestors[i], nil)
 	}
@@ -295,12 +300,14 @@ func (s *sampledMemoryBounds) check(
 	mode memoryCheckMode,
 ) memoryBound {
 	host := s.host
-	held, excluded := s.accountBoundClaims(hostMemoryBoundID, departures)
-	host.Held = held
-	if mode == sampledMemoryCheck {
-		host.Protected = excluded.File.saturatingAdd(excluded.Slab)
+	if len(departures) != 0 {
+		held, excluded := s.accountBoundClaims(hostMemoryBoundID, departures)
+		host.Held = held
+		if mode == sampledMemoryCheck {
+			host.Protected = excluded.File.saturatingAdd(excluded.Slab)
+		}
+		host.Available = host.Available.saturatingAdd(s.releasedWithin(departures, "/"))
 	}
-	host.Available = host.Available.saturatingAdd(s.releasedWithin(departures, "/"))
 	if !host.fits(requested) {
 		return host
 	}

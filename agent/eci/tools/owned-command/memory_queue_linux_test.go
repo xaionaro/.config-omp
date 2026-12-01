@@ -256,6 +256,60 @@ func TestMemoryQueueProtectedDeparture(t *testing.T) {
 	require.Empty(t, refusal.WaitClaims)
 }
 
+func TestMemoryQueueProtectedCacheCeiling(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		firstParent string
+		queueable   bool
+	}{
+		{name: "both departures leave insufficient capacity"},
+		{name: "only a proper subset fits", firstParent: "/protected.slice", queueable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			const protected = "/protected.slice"
+			const page = 4096
+			const request = 45 * page
+			first := tc.firstParent + "/first.scope/command"
+			second := "/second.scope/command"
+			firstFile := 0
+			if tc.firstParent == protected {
+				// This snapshot has file cache temporarily charged above the claim's cap.
+				firstFile = 20
+			}
+			writeMemorySample(t, root, "/proc/meminfo", "MemAvailable: 400 kB\n")
+			writeMemorySample(t, root, "/proc/zoneinfo", "Node 0, zone Normal\n        low 0\n")
+			writeMemorySample(t, root, protected+"/memory.stat", memoryFixtureStat(10, 80))
+			writeMemorySample(t, root, first+"/memory.current", strconv.Itoa((10+firstFile)*page))
+			writeMemorySample(t, root, first+"/memory.stat", memoryFixtureStat(10, firstFile))
+			writeMemorySample(t, root, second+"/memory.current", strconv.Itoa(10*page))
+			writeMemorySample(t, root, second+"/memory.stat", memoryFixtureStat(10, 0))
+			view := memoryHostView{Source: os.DirFS(root)}
+			topology := memoryTopology{
+				Claims:    []memoryClaim{{Path: first, Cap: 10 * page}, {Path: second, Cap: 10 * page}},
+				Protected: map[memoryBoundID][]string{hostMemoryBoundID: {protected}},
+			}
+			var refusal *memoryAdmissionRefusal
+			require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, request), &refusal)
+			if !tc.queueable {
+				require.Empty(t, refusal.WaitClaims)
+				return
+			}
+			require.ElementsMatch(t, topology.Claims, refusal.WaitClaims)
+
+			// The sibling releases anon without exposing the first claim's protected cache.
+			topology.Claims = topology.Claims[:1]
+			writeMemorySample(t, root, "/proc/meminfo", "MemAvailable: 440 kB\n")
+			require.NoError(t, checkCommandMemory(t.Context(), view, topology, "", 0, request))
+			topology.Claims = nil
+			writeMemorySample(t, root, "/proc/meminfo", "MemAvailable: 480 kB\n")
+			require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, request), &refusal)
+		})
+	}
+}
+
 func TestMemoryQueueIgnoresSiblingAndCancelsArmedWait(t *testing.T) {
 	t.Parallel()
 	parent := t.TempDir()
