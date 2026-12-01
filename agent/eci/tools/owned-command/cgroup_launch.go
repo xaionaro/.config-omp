@@ -29,6 +29,11 @@ const (
 	// Example: a missing manager cannot consume an unbounded prelaunch wait.
 	cgroupSetupTimeout = 5 * time.Second
 
+	// scopeRuntimeSlack leaves room for manager and supervisor scheduling around setup.
+	//
+	// Example: the manager's coarse limit does not replace the exact workload deadline.
+	scopeRuntimeSlack = cgroupSetupTimeout
+
 	// memoryGuardLeaf names the guard sibling outside the command's memory cap.
 	//
 	// Example: controller delegation moves the supervisor into this leaf.
@@ -185,6 +190,7 @@ type commandCgroup struct {
 func prepareCommandScope(
 	ctx context.Context,
 	memoryMax MemoryBytes,
+	memoryWait, deadline, grace time.Duration,
 ) (string, error) {
 	address := userManagerBusAddress()
 	connection, err := systemddbus.NewConnection(
@@ -199,10 +205,18 @@ func prepareCommandScope(
 	defer connection.Close()
 	unit := ownedCommandScopeName(os.Getpid(), time.Now().UnixNano())
 	completed := make(chan string, 1)
+	// Sum in microseconds so valid CLI durations cannot overflow time.Duration.
+	//
+	// Example: even a sub-microsecond grace is positive on the manager's clock.
+	stopUSec := roundedScopeUSec(grace)
+	runtimeUSec := roundedScopeUSec(2*cgroupSetupTimeout+scopeRuntimeSlack) +
+		roundedScopeUSec(memoryWait) + roundedScopeUSec(deadline) + 2*stopUSec
 	properties := []systemddbus.Property{
 		systemddbus.PropPids(uint32(os.Getpid())),
 		{Name: "Delegate", Value: dbus.MakeVariant(true)},
 		{Name: "CollectMode", Value: dbus.MakeVariant("inactive-or-failed")},
+		{Name: "RuntimeMaxUSec", Value: dbus.MakeVariant(runtimeUSec)},
+		{Name: "TimeoutStopUSec", Value: dbus.MakeVariant(stopUSec)},
 	}
 	if _, err := connection.StartTransientUnitContext(ctx, unit, "fail", properties, completed); err != nil {
 		return "", fmt.Errorf("create delegated scope %s: %w", unit, err)
@@ -222,6 +236,12 @@ func prepareCommandScope(
 	delegated, ok := values["Delegate"].(bool)
 	if !ok || !delegated {
 		return "", fmt.Errorf("scope %s did not acquire cgroup delegation", unit)
+	}
+	if runtime, ok := values["RuntimeMaxUSec"].(uint64); !ok || runtime != runtimeUSec {
+		return "", fmt.Errorf("scope %s did not acquire runtime limit of %d µs", unit, runtimeUSec)
+	}
+	if stop, ok := values["TimeoutStopUSec"].(uint64); !ok || stop != stopUSec {
+		return "", fmt.Errorf("scope %s did not acquire stop timeout of %d µs", unit, stopUSec)
 	}
 	parent, ok := values["ControlGroup"].(string)
 	if !ok || parent == "" || !strings.HasPrefix(parent, "/") || filepath.Clean(parent) != parent {
@@ -243,6 +263,16 @@ func prepareCommandScope(
 		}
 	}
 	return parent + "/" + commandLeaf, nil
+}
+
+// roundedScopeUSec rounds up to the manager's microsecond resolution.
+//
+// Example: an optional zero memory wait adds no time to the scope limit.
+func roundedScopeUSec(duration time.Duration) uint64 {
+	if duration == 0 {
+		return 0
+	}
+	return uint64((duration-1)/time.Microsecond + 1)
 }
 
 // acquireCommandCgroup creates and opens the command leaf within a prepared scope.
@@ -865,7 +895,7 @@ func (g *guard) runCgroupCommand(
 		}
 	}
 	if err == nil {
-		relative, err = prepareCommandScope(ctx, memoryMax)
+		relative, err = prepareCommandScope(ctx, memoryMax, memoryWait, runtimeBudget, g.grace)
 	}
 	var group *commandCgroup
 	if err == nil {
@@ -959,24 +989,36 @@ func (g *guard) runCgroupCommand(
 		return
 	}
 	custodian, err := startCrashCustodian(ctx, group.Kill)
+	if custodian != nil {
+		defer g.closeSlot(&custodian.PIDFD, "close crash custodian pidfd")
+		// Once published, closing the socket alone preserves custody on unsettled retirement.
+		//
+		// Example: a failed ForkExec has no workload and takes the exact-child abort path.
+		defer func() {
+			if g.receipt.CommandPID == 0 {
+				if err := custodian.abort(g.grace); err != nil {
+					g.fail("abort crash custody", err)
+				}
+			}
+			if err := custodian.Control.Close(); err != nil {
+				g.fail("close crash custody socket", err)
+			}
+		}()
+	}
 	if err != nil {
 		g.fail("arm crash custody", err)
 		return
 	}
-	// Closing the socket is not disarm: incomplete retirement retains custody until guard death.
-	//
-	// Example: a final unsettled receipt leaves the custodian armed.
-	defer func() {
-		if err := custodian.Control.Close(); err != nil {
-			g.fail("close crash custody socket", err)
-		}
-	}()
 	g.consumeNotices()
 	if g.interrupted {
 		return
 	}
 	if err := ctx.Err(); err != nil {
 		g.fail("command launch setup canceled", err)
+		return
+	}
+	if err := custodian.verifyRunning(); err != nil {
+		g.fail("verify crash custody before launch", err)
 		return
 	}
 	pid, err := syscall.ForkExec(path, args, &syscall.ProcAttr{Env: commandEnvironment, Files: []uintptr{os.Stdin.Fd(), os.Stdout.Fd(), os.Stderr.Fd()}, Sys: &syscall.SysProcAttr{PidFD: &fd, UseCgroupFD: true, CgroupFD: int(group.Directory.Fd())}})

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -44,6 +45,7 @@ const (
 type crashCustodian struct {
 	Control  *os.File
 	PID      int
+	PIDFD    int
 	Disarmed bool
 }
 
@@ -53,7 +55,7 @@ type crashCustodian struct {
 func startCrashCustodian(
 	ctx context.Context,
 	kill *os.File,
-) (_ *crashCustodian, resultErr error) {
+) (custodian *crashCustodian, resultErr error) {
 	guardFD, err := unix.PidfdOpen(os.Getpid(), 0)
 	if err != nil {
 		return nil, fmt.Errorf("open watchdog pidfd: %w", err)
@@ -70,36 +72,103 @@ func startCrashCustodian(
 	}
 	control := os.NewFile(uintptr(sockets[0]), "crash custody socket")
 	defer
-	// Close the control endpoint on setup failure without granting disarm.
+	// A successful fork transfers cleanup to the caller, even if readiness fails.
 	//
-	// Example: a child surviving failed setup sees EOF and still waits on the pidfd.
+	// Example: interrupted setup still disarms and reaps the child.
 	func() {
-		if resultErr != nil {
+		if custodian == nil {
 			resultErr = errors.Join(resultErr, control.Close())
 		}
 	}()
 
 	// The custodian needs no stdio or caller environment. Command ForkExec is unchanged.
 	closed := ^uintptr(0)
+	pidfd := -1
 	pid, err := syscall.ForkExec("/proc/self/exe", []string{"owned-command", crashCustodyArg}, &syscall.ProcAttr{
 		Files: []uintptr{closed, closed, closed, uintptr(guardFD), kill.Fd(), uintptr(sockets[1])},
-		Sys:   &syscall.SysProcAttr{Setsid: true},
+		Sys:   &syscall.SysProcAttr{Setsid: true, PidFD: &pidfd},
 	})
-	if err := errors.Join(err, unix.Close(sockets[1])); err != nil {
-		return nil, fmt.Errorf("start crash custodian: %w", err)
+	closeErr := unix.Close(sockets[1])
+	if err != nil {
+		return nil, fmt.Errorf("start crash custodian: %w", errors.Join(err, closeErr))
 	}
+	custodian = &crashCustodian{Control: control, PID: pid, PIDFD: pidfd}
+	return custodian, errors.Join(closeErr, waitCrashReady(ctx, control))
+}
+
+// waitCrashReady reads the handshake until setup ends.
+//
+// Example: cancellation wakes an otherwise silent socket before its deadline.
+func waitCrashReady(ctx context.Context, control *os.File) error {
 	until, _ := ctx.Deadline()
 	if err := control.SetReadDeadline(until); err != nil {
-		return nil, fmt.Errorf("bound crash custody startup: %w", err)
+		return fmt.Errorf("bound crash custody startup: %w", err)
 	}
+	stop := context.AfterFunc(ctx, func() { _ = control.SetReadDeadline(time.Now()) })
+	defer stop()
 	var ready [1]byte
-	if _, err := io.ReadFull(control, ready[:]); err != nil {
-		return nil, fmt.Errorf("wait for crash custodian: %w", err)
+	_, err := io.ReadFull(control, ready[:])
+	if cause := ctx.Err(); cause != nil {
+		return cause
+	}
+	if err != nil {
+		return fmt.Errorf("wait for crash custodian: %w", err)
 	}
 	if ready[0] != crashReady {
-		return nil, fmt.Errorf("invalid crash custody handshake: %d", ready[0])
+		return fmt.Errorf("invalid crash custody handshake: %d", ready[0])
 	}
-	return &crashCustodian{Control: control, PID: pid}, nil
+	return nil
+}
+
+// verifyRunning checks exact lifetime without consuming the custodian's wait status.
+//
+// Example: a dead custodian cannot authorize command creation.
+func (c *crashCustodian) verifyRunning() error {
+	state, err := (linuxKernel{}).Poll(c.PIDFD)
+	if err != nil {
+		return err
+	}
+	if state != processRunning {
+		return errors.New("crash custodian exited before command launch")
+	}
+	return nil
+}
+
+// abort disarms custody of an unpublished command and reaps only the custodian.
+//
+// Example: a failed workload exec has no root for the normal settlement loop.
+func (c *crashCustodian) abort(grace time.Duration) error {
+	disarmErr := c.disarm()
+	if errors.Is(disarmErr, unix.EPIPE) {
+		// An exited peer cannot act on custody. Still require pidfd readiness and reap.
+		disarmErr = nil
+	}
+	until := time.Now().Add(grace)
+	fds := [1]unix.PollFd{{Fd: int32(c.PIDFD), Events: unix.POLLIN}}
+	for {
+		remaining := unix.NsecToTimespec(max(time.Until(until), 0).Nanoseconds())
+		_, err := unix.Ppoll(fds[:], &remaining, nil)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return errors.Join(disarmErr, err)
+		}
+		state, err := classifyReadiness(fds[0].Revents)
+		if err != nil {
+			return errors.Join(disarmErr, err)
+		}
+		if state != processExited {
+			return errors.Join(disarmErr, fmt.Errorf("crash custodian did not exit within %s", grace))
+		}
+		break
+	}
+	for {
+		_, err := unix.Wait4(c.PID, nil, 0, nil)
+		if !errors.Is(err, unix.EINTR) {
+			return errors.Join(disarmErr, err)
+		}
+	}
 }
 
 // disarm releases a custodian after the live watchdog has verified subtree emptiness.
