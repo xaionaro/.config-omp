@@ -6,20 +6,26 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
+// crashControlMessage is one byte on the private custody socket.
+//
+// Example: EOF is never a disarm message.
+type crashControlMessage byte
+
 const (
 	// crashCustodyArg selects the inherited-descriptor entry point, not a public CLI operation.
 	//
 	// Example: the guard execs itself with this argument before launching the workload.
 	crashCustodyArg = "--private-crash-custody"
-	// crashGuardFD binds the exact watchdog lifetime, not a recyclable PID.
+	// crashGuardFD binds the exact guard lifetime, not a recyclable PID.
 	//
-	// Example: pidfd readiness remains true after the watchdog is reaped.
+	// Example: pidfd readiness remains true after the guard is reaped.
 	crashGuardFD = 3
 	// crashKillFD addresses only the command subtree opened by the guard.
 	//
@@ -32,11 +38,11 @@ const (
 	// crashReady is the handshake after the custodian enters its independent session.
 	//
 	// Example: setup waits for this byte before command creation.
-	crashReady byte = 'R'
+	crashReady crashControlMessage = 'R'
 	// crashDisarm releases custody only after the guard observes an empty subtree.
 	//
 	// Example: a crash closes the control socket without sending this byte.
-	crashDisarm byte = 'D'
+	crashDisarm crashControlMessage = 'D'
 )
 
 // crashCustodian owns the live guard's control endpoint and its child's reaping identity.
@@ -51,19 +57,19 @@ type crashCustodian struct {
 
 // startCrashCustodian arms an independent child before any command enters the subtree.
 //
-// Example: a terminal signal to the watchdog's process group cannot also hit the custodian.
+// Example: a terminal signal to the guard's process group cannot also hit the custodian.
 func startCrashCustodian(
 	ctx context.Context,
 	kill *os.File,
 ) (custodian *crashCustodian, resultErr error) {
 	guardFD, err := unix.PidfdOpen(os.Getpid(), 0)
 	if err != nil {
-		return nil, fmt.Errorf("open watchdog pidfd: %w", err)
+		return nil, fmt.Errorf("open guard pidfd: %w", err)
 	}
 	defer
 	// Release the parent's duplicate even if arming fails.
 	//
-	// Example: only the child retains watchdog custody after setup.
+	// Example: only the child retains guard custody after setup.
 	func() { resultErr = errors.Join(resultErr, unix.Close(guardFD)) }()
 
 	sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
@@ -81,11 +87,12 @@ func startCrashCustodian(
 		}
 	}()
 
-	// The custodian needs no stdio or caller environment. Command ForkExec is unchanged.
+	// The custodian needs no stdio or caller environment.
 	closed := ^uintptr(0)
+	files := [...]uintptr{closed, closed, closed, crashGuardFD: uintptr(guardFD), crashKillFD: kill.Fd(), crashControlFD: uintptr(sockets[1])}
 	pidfd := -1
 	pid, err := syscall.ForkExec("/proc/self/exe", []string{"owned-command", crashCustodyArg}, &syscall.ProcAttr{
-		Files: []uintptr{closed, closed, closed, uintptr(guardFD), kill.Fd(), uintptr(sockets[1])},
+		Files: files[:],
 		Sys:   &syscall.SysProcAttr{Setsid: true, PidFD: &pidfd},
 	})
 	closeErr := unix.Close(sockets[1])
@@ -99,22 +106,35 @@ func startCrashCustodian(
 // waitCrashReady reads the handshake until setup ends.
 //
 // Example: cancellation wakes an otherwise silent socket before its deadline.
-func waitCrashReady(ctx context.Context, control *os.File) error {
+func waitCrashReady(
+	ctx context.Context,
+	control *os.File,
+) error {
 	until, _ := ctx.Deadline()
 	if err := control.SetReadDeadline(until); err != nil {
 		return fmt.Errorf("bound crash custody startup: %w", err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = control.SetReadDeadline(time.Now()) })
-	defer stop()
+	deadlineSet := make(chan error, 1)
+	stop := context.AfterFunc(ctx,
+		// Interrupt the blocked handshake when setup is canceled.
+		//
+		// Example: a silent custodian cannot hold up an interrupted setup.
+		func() { deadlineSet <- control.SetReadDeadline(time.Now()) },
+	)
 	var ready [1]byte
 	_, err := io.ReadFull(control, ready[:])
+	if !stop() {
+		if deadlineErr := <-deadlineSet; deadlineErr != nil {
+			return fmt.Errorf("interrupt crash custody handshake: %w", errors.Join(ctx.Err(), deadlineErr))
+		}
+	}
 	if cause := ctx.Err(); cause != nil {
 		return cause
 	}
 	if err != nil {
 		return fmt.Errorf("wait for crash custodian: %w", err)
 	}
-	if ready[0] != crashReady {
+	if crashControlMessage(ready[0]) != crashReady {
 		return fmt.Errorf("invalid crash custody handshake: %d", ready[0])
 	}
 	return nil
@@ -134,16 +154,34 @@ func (c *crashCustodian) verifyRunning() error {
 	return nil
 }
 
-// abort disarms custody of an unpublished command and reaps only the custodian.
+// armed reports whether a live child identity can still receive a disarm.
 //
-// Example: a failed workload exec has no root for the normal settlement loop.
-func (c *crashCustodian) abort(grace time.Duration) error {
+// Example: a reaped child's old PID cannot name a new descendant.
+func (c *crashCustodian) armed() bool {
+	return c.PID != 0 && !c.Disarmed
+}
+
+// reaped clears the child's identity and requires a successful disarmed exit.
+//
+// Example: reaping a SIGKILLed custodian detects lost custody.
+func (c *crashCustodian) reaped(status syscall.WaitStatus) error {
+	c.PID = 0
+	if !c.Disarmed || !status.Exited() || status.ExitStatus() != 0 {
+		return fmt.Errorf("unexpected crash custodian wait status %#x", status)
+	}
+	return nil
+}
+
+// release disarms and reaps only the exact custodian, never a workload child.
+//
+// Example: an empty subtree can settle even when workload grace is shorter than helper exit latency.
+func (c *crashCustodian) release(budget time.Duration) error {
 	disarmErr := c.disarm()
 	if errors.Is(disarmErr, unix.EPIPE) {
 		// An exited peer cannot act on custody. Still require pidfd readiness and reap.
 		disarmErr = nil
 	}
-	until := time.Now().Add(grace)
+	until := time.Now().Add(budget)
 	fds := [1]unix.PollFd{{Fd: int32(c.PIDFD), Events: unix.POLLIN}}
 	for {
 		remaining := unix.NsecToTimespec(max(time.Until(until), 0).Nanoseconds())
@@ -159,19 +197,24 @@ func (c *crashCustodian) abort(grace time.Duration) error {
 			return errors.Join(disarmErr, err)
 		}
 		if state != processExited {
-			return errors.Join(disarmErr, fmt.Errorf("crash custodian did not exit within %s", grace))
+			return errors.Join(disarmErr, fmt.Errorf("crash custodian did not exit within %s", budget))
 		}
 		break
 	}
 	for {
-		_, err := unix.Wait4(c.PID, nil, 0, nil)
-		if !errors.Is(err, unix.EINTR) {
+		var status unix.WaitStatus
+		_, err := unix.Wait4(c.PID, &status, 0, nil)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
 			return errors.Join(disarmErr, err)
 		}
+		return errors.Join(disarmErr, c.reaped(syscall.WaitStatus(status)))
 	}
 }
 
-// disarm releases a custodian after the live watchdog has verified subtree emptiness.
+// disarm releases a custodian when no published workload remains in its custody.
 //
 // Example: the existing native wait can then observe actual ECHILD.
 func (c *crashCustodian) disarm() error {
@@ -184,13 +227,13 @@ func (c *crashCustodian) disarm() error {
 
 // sendCrashControl writes one protocol byte without raising SIGPIPE on a closed peer.
 //
-// Example: premature custodian exit yields EPIPE for the still-running watchdog.
+// Example: premature custodian exit yields EPIPE for the still-running guard.
 func sendCrashControl(
 	fd int,
-	message byte,
+	message crashControlMessage,
 ) error {
 	for {
-		n, err := unix.SendmsgN(fd, []byte{message}, nil, nil, unix.MSG_NOSIGNAL)
+		n, err := unix.SendmsgN(fd, []byte{byte(message)}, nil, nil, unix.MSG_NOSIGNAL)
 		switch {
 		case errors.Is(err, unix.EINTR):
 			continue
@@ -204,12 +247,14 @@ func sendCrashControl(
 	}
 }
 
-// runCrashCustodian retires only the inherited command subtree after exact watchdog death.
+// runCrashCustodian retires only the inherited command subtree after exact guard death.
 //
-// Example: a watchdog killed during command launch cannot leave its inherited workload alive.
+// Example: a guard killed during command launch cannot leave its inherited workload alive.
 func runCrashCustodian() error {
+	// A manager stop signals the whole scope; custody stays armed until the guard settles or dies.
+	signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	fds := [2]unix.PollFd{{Fd: crashGuardFD, Events: unix.POLLIN}, {Fd: crashControlFD, Events: unix.POLLIN}}
-	// If the watchdog dies before the handshake, no command can have been launched.
+	// If the guard dies before the handshake, no command can have been launched.
 	if err := sendCrashControl(crashControlFD, crashReady); err != nil {
 		return err
 	}
@@ -240,7 +285,7 @@ func runCrashCustodian() error {
 		case n == 0:
 			// The guard may be between closing FDs and publishing pidfd exit readiness.
 			fds[1].Fd = -1
-		case request[0] == crashDisarm:
+		case crashControlMessage(request[0]) == crashDisarm:
 			return nil
 		default:
 			return fmt.Errorf("invalid crash custody request: %d", request[0])

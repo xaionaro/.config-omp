@@ -165,10 +165,11 @@ the already-open private `command/cgroup.kill` if the guard exits without
 disarming it. If both the guard and custodian are lost, the user systemd
 manager stops the scope at a coarse limit measured from scope activation:
 two setup budgets, the memory wait, the command deadline, two grace periods,
-and one setup budget of slack. The manager allows one grace period before
-forcibly killing remaining scope members. Neither mechanism covers workloads
-that left its custody. Abrupt guard death does not produce a settlement
-receipt. Pending uninterruptible members remain charged until the command
+and one setup budget of slack. On scope stop, the manager allows two grace
+periods plus that slack before forcibly killing remaining scope members, so
+a live guard can settle and write its receipt. Neither mechanism covers
+workloads that left its custody. Abrupt guard death does not produce a
+settlement receipt. Pending uninterruptible members remain charged until the command
 cgroup disappears; a KILL request does not prove settlement.
 
 For Linux launches, pass `-memory-max BYTES`. Start with a cap of at most

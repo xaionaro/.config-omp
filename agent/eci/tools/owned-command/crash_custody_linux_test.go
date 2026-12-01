@@ -59,7 +59,7 @@ func TestCrashAbortReapsExactCustodian(t *testing.T) {
 		_, _ = unix.Wait4(pid, nil, 0, nil)
 	}()
 	custodian := crashCustodian{Control: control, PID: pid, PIDFD: fd}
-	if err := custodian.abort(time.Second); err != nil {
+	if err := custodian.release(time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := unix.Wait4(pid, nil, unix.WNOHANG, nil); !errors.Is(err, unix.ECHILD) {
