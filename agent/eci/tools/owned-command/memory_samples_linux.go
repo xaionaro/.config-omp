@@ -168,7 +168,7 @@ func checkCommandMemory(
 		return err
 	}
 	sampled := newSampledMemoryBounds(host, ancestors, low, claims, topology.Protected, protected)
-	bound := sampled.check(requested, nil, sampledMemoryCheck)
+	bound := sampled.check(requested)
 	if bound == nil {
 		return nil
 	}
@@ -180,10 +180,10 @@ func checkCommandMemory(
 	return refusal
 }
 
-// memoryClaimDepartures records hypothesized departures and their sampled anon release.
+// memoryClaimDepartures is the set of claim paths hypothesized to disappear.
 //
 // Example: a departed nested claim drops its held growth without counting its anon twice.
-type memoryClaimDepartures map[string]MemoryBytes
+type memoryClaimDepartures map[string]struct{}
 
 // releasedWithin sums nonoverlapping anon release strictly inside the given bound.
 //
@@ -193,28 +193,28 @@ func (s *sampledMemoryBounds) releasedWithin(
 	path string,
 ) MemoryBytes {
 	var release MemoryBytes
-	for claim, bytes := range departures {
+	for claim := range departures {
 		if isStrictMemoryDescendant(claim, path) && strictMemoryAncestor(s.claims, claim, path, nil) == "" {
-			release = release.saturatingAdd(bytes)
+			release = release.saturatingAdd(s.claims[claim].Release)
 		}
 	}
 	return release
 }
 
-// memoryCheckMode distinguishes sampled accounting from a queue-only reachability ceiling.
+// memoryProjectionMode selects the cache assumptions for a queue projection.
 //
-// Example: a queue can wait on a plausible subset, but cannot admit from its ceiling.
-type memoryCheckMode int
+// Example: when every candidate's departure fails, the ceiling can still cover a proper subset.
+type memoryProjectionMode int
 
 const (
-	// sampledMemoryCheck accounts for the projected reattribution of protected cache.
+	// sampledMemoryProjection accounts for reattribution of protected cache after departures.
 	//
-	// Example: the ordinary admission path uses this mode with no departures.
-	sampledMemoryCheck memoryCheckMode = iota
-	// ceilingMemoryCheck keeps baseline cache accounting to bound possible future headroom.
+	// Example: a single candidate is worth watching only if its projected departure lets the request fit.
+	sampledMemoryProjection memoryProjectionMode = iota
+	// ceilingMemoryProjection keeps baseline cache accounting to bound possible future headroom.
 	//
 	// Example: an extra departure can increase host protected-cache deductions.
-	ceilingMemoryCheck
+	ceilingMemoryProjection
 )
 
 // waitClaims finds independent departures that together could make a refused request fit.
@@ -236,10 +236,10 @@ func (s *sampledMemoryBounds) waitClaims(
 		if peer.Path == origin || isStrictMemoryDescendant(origin, peer.Path) {
 			continue // An enclosing claim cannot finish independently of this launch.
 		}
-		departures[peer.Path] = s.claims[peer.Path].Release
+		departures[peer.Path] = struct{}{}
 		candidates = append(candidates, peer)
 	}
-	if len(candidates) == 0 || s.check(requested, departures, sampledMemoryCheck) == nil {
+	if len(candidates) == 0 || s.departuresCouldFit(requested, departures, sampledMemoryProjection) {
 		return candidates, nil
 	}
 	// Removing every candidate can expose more protected cache than removing
@@ -247,7 +247,7 @@ func (s *sampledMemoryBounds) waitClaims(
 	// claim can disappear, so a retained claim cannot lose an enclosing claim
 	// or change its protected-root owner. Host protection can therefore only
 	// grow; keep its no-departure deduction in the queue-only ceiling.
-	if len(candidates) > 1 && s.check(requested, departures, ceilingMemoryCheck) == nil {
+	if len(candidates) > 1 && s.departuresCouldFit(requested, departures, ceilingMemoryProjection) {
 		return candidates, nil
 	}
 	return nil, nil
@@ -291,43 +291,62 @@ func newSampledMemoryBounds(
 	return s
 }
 
-// check returns the first binding bound, or nil if the sampled request fits.
+// check returns the first binding sampled bound, or nil if ordinary admission fits.
 //
-// Example: a peer outside a binding slice cannot make the request fit there.
-func (s *sampledMemoryBounds) check(
-	requested MemoryBytes,
-	departures memoryClaimDepartures,
-	mode memoryCheckMode,
-) memoryBound {
-	host := s.host
-	if len(departures) != 0 {
-		held, excluded := s.accountBoundClaims(hostMemoryBoundID, departures)
-		host.Held = held
-		if mode == sampledMemoryCheck {
-			host.Protected = excluded.File.saturatingAdd(excluded.Slab)
-		}
-		host.Available = host.Available.saturatingAdd(s.releasedWithin(departures, "/"))
+// Example: retained claims hold growth until a fresh sample no longer sees them.
+func (s *sampledMemoryBounds) check(requested MemoryBytes) memoryBound {
+	if !s.host.fits(requested) {
+		return s.host
 	}
-	if !host.fits(requested) {
-		return host
-	}
-	for i := range s.ancestors {
-		ancestor := &s.ancestors[i]
-		bound := s.baseline[i]
-		if len(departures) != 0 {
-			projected := s.ancestorBound(ancestor, departures)
-			if mode == sampledMemoryCheck {
-				projected.Credit = min(bound.Credit, projected.Credit)
-			} else {
-				projected.Credit = bound.Credit
-			}
-			bound = projected
-		}
+	for _, bound := range s.baseline {
 		if !bound.fits(requested) {
 			return bound
 		}
 	}
 	return nil
+}
+
+// departuresCouldFit reports whether hypothesized departures make every bound fit
+// under the selected cache assumptions. Its result only guides waiting.
+//
+// Example: the ceiling can justify waiting but cannot supply an admission bound.
+func (s *sampledMemoryBounds) departuresCouldFit(
+	requested MemoryBytes,
+	departures memoryClaimDepartures,
+	mode memoryProjectionMode,
+) bool {
+	var reattributeCache bool
+	switch mode {
+	case sampledMemoryProjection:
+		reattributeCache = true
+	case ceilingMemoryProjection:
+		reattributeCache = false
+	default:
+		panic("unknown memory projection mode")
+	}
+
+	host := s.host
+	held, excluded := s.accountBoundClaims(hostMemoryBoundID, departures)
+	host.Held = held
+	if reattributeCache {
+		host.Protected = excluded.File.saturatingAdd(excluded.Slab)
+	}
+	host.Available = host.Available.saturatingAdd(s.releasedWithin(departures, "/"))
+	if !host.fits(requested) {
+		return false
+	}
+	for i := range s.ancestors {
+		bound := s.ancestorBound(&s.ancestors[i], departures)
+		credit := s.baseline[i].Credit
+		if reattributeCache {
+			credit = min(credit, bound.Credit)
+		}
+		bound.Credit = credit
+		if !bound.fits(requested) {
+			return false
+		}
+	}
+	return true
 }
 
 // ancestorBound derives held growth and cache credit from the same sampled inputs.
