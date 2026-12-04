@@ -276,12 +276,12 @@ func acquireCommandCgroup(
 	ctx context.Context,
 	relative string,
 	origin string,
-	memoryMax MemoryBytes,
+	demand memoryDemand,
 ) (*commandCgroup, error) {
 	path := filepath.Join(cgroupRoot, relative)
 	switch {
-	case memoryMax != 0:
-		if err := createClaimedCommandCgroup(ctx, path, origin, memoryMax); err != nil {
+	case demand.Cap != 0:
+		if err := createClaimedCommandCgroup(ctx, path, origin, demand); err != nil {
 			return nil, err
 		}
 	default:
@@ -885,19 +885,18 @@ func acquireQueuedCommandCgroup(
 	cancel context.CancelFunc,
 	relative string,
 	origin string,
-	memoryMax MemoryBytes,
-	memoryWait time.Duration,
+	memory commandMemoryRequest,
 ) (*commandCgroup, context.Context, context.CancelFunc, error) {
 	var queueCtx context.Context
 	for {
-		group, err := acquireCommandCgroup(ctx, relative, origin, memoryMax)
+		group, err := acquireCommandCgroup(ctx, relative, origin, memory.memoryDemand)
 		var refusal *memoryAdmissionRefusal
-		if memoryWait == 0 || !errors.As(err, &refusal) || len(refusal.WaitClaims) == 0 || ctx.Err() != nil {
+		if memory.Wait == 0 || !errors.As(err, &refusal) || len(refusal.WaitClaims) == 0 || ctx.Err() != nil {
 			return group, ctx, cancel, err
 		}
 		if queueCtx == nil {
 			var stopQueue context.CancelFunc
-			queueCtx, stopQueue = context.WithTimeout(setupNotices, memoryWait)
+			queueCtx, stopQueue = context.WithTimeout(setupNotices, memory.Wait)
 			defer stopQueue()
 		}
 		cancel()
@@ -914,8 +913,7 @@ func acquireQueuedCommandCgroup(
 // Example: an idle command waits for native exit, a notice or the command deadline.
 func (g *guard) runCgroupCommand(
 	args []string,
-	memoryMax MemoryBytes,
-	memoryWait time.Duration,
+	memory commandMemoryRequest,
 ) {
 	commandEnvironment := os.Environ()
 	g.receipt.Backend = "cgroup-v2"
@@ -938,18 +936,18 @@ func (g *guard) runCgroupCommand(
 	runtimeBudget := g.expires.Sub(g.started)
 	var origin, relative string
 	var err error
-	if memoryWait > 0 {
+	if memory.Wait > 0 {
 		origin, err = selfCgroupPath()
 		if err == nil {
 			origin = filepath.Join(cgroupRoot, origin)
 		}
 	}
 	if err == nil {
-		relative, err = prepareCommandScope(ctx, memoryMax, scopeLimits(memoryWait, runtimeBudget, g.grace))
+		relative, err = prepareCommandScope(ctx, memory.Cap, scopeLimits(memory.Wait, runtimeBudget, g.grace))
 	}
 	var group *commandCgroup
 	if err == nil {
-		group, ctx, cancel, err = acquireQueuedCommandCgroup(setupNotices, ctx, cancel, relative, origin, memoryMax, memoryWait)
+		group, ctx, cancel, err = acquireQueuedCommandCgroup(setupNotices, ctx, cancel, relative, origin, memory)
 	}
 	g.consumeNotices()
 	if setupNotices.Err() != nil {
@@ -976,7 +974,7 @@ func (g *guard) runCgroupCommand(
 			g.fail("close command cgroup", err)
 		}
 	}()
-	if memoryMax != 0 {
+	if memory.Cap != 0 {
 		defer
 		// Capture counters before the deferred command cgroup removal.
 		//
@@ -986,7 +984,7 @@ func (g *guard) runCgroupCommand(
 				return
 			}
 			var err error
-			g.receipt.Memory, err = readMemoryReceipt(group, memoryMax)
+			g.receipt.Memory, err = readMemoryReceipt(group, memory.Cap)
 			if err != nil {
 				g.fail("read command memory receipt", err)
 			}

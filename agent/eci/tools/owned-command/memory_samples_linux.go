@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -114,34 +115,52 @@ func checkCommandMemory(
 	topology memoryTopology,
 	origin string,
 	floor MemoryBytes,
-	requested MemoryBytes,
+	demand memoryDemand,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	page := MemoryBytes(os.Getpagesize())
+	strict := demand.strict()
 	peers := make([]memoryClaimSample, len(topology.Claims))
 	for i, claim := range topology.Claims {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		first, err := sampleMemoryClaim(view, claim)
+		first, err := sampleMemoryClaim(view, claim, strict)
 		if err != nil {
 			return err
 		}
 		peers[i] = first
 	}
 
-	host, low, err := sampleHostMemory(view, floor, page)
+	host, low, err := sampleHostMemory(view, floor, strict)
 	if err != nil {
 		return err
 	}
 	ancestors := make([]memoryAncestorSample, 0, len(topology.Ancestors))
-	for _, path := range topology.Ancestors {
+	var observed []memoryCeilingSample
+	if strict {
+		observed = make([]memoryCeilingSample, len(topology.Ancestors))
+	}
+	for i, path := range topology.Ancestors {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ancestor, finite, err := sampleMemoryAncestor(view, path)
+		var identity fs.FileInfo
+		if strict {
+			identity, err = view.memoryGroupInfo(path)
+			if err != nil {
+				return err
+			}
+		}
+		ceiling, err := view.readMemoryCeiling(path)
+		if err != nil {
+			return err
+		}
+		if strict {
+			observed[i] = memoryCeilingSample{Identity: identity, Ceiling: ceiling}
+		}
+		ancestor, finite, err := sampleMemoryAncestor(view, path, ceiling, strict)
 		if err != nil {
 			return err
 		}
@@ -149,7 +168,7 @@ func checkCommandMemory(
 			ancestors = append(ancestors, ancestor)
 		}
 	}
-	protected, err := sampleProtectedMemory(ctx, view, topology.Protected, ancestors)
+	protected, err := sampleProtectedMemory(ctx, view, topology.Protected, ancestors, strict)
 	if err != nil {
 		return err
 	}
@@ -158,21 +177,45 @@ func checkCommandMemory(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		second, err := sampleMemoryClaim(view, claim)
+		second, err := sampleMemoryClaim(view, claim, strict)
 		if err != nil {
 			return err
 		}
+		if strict {
+			gone, err := view.revalidateMemoryClaim(claim)
+			if err != nil {
+				return err
+			}
+			if gone {
+				second = memoryClaimSample{}
+			}
+		}
 		claims[claim.Path] = peers[i].bracket(second, claim.Cap)
+	}
+	for i, sample := range observed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := sample.revalidate(view, topology.Ancestors[i]); err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	sampled := newSampledMemoryBounds(host, ancestors, low, claims, topology.Protected, protected)
+	sampled := newSampledMemoryBounds(host, ancestors, low, claims, topology.Protected, protected, strict)
+	requested, representable := demand.total()
+	if !representable {
+		return &memoryAdmissionRefusal{Bound: sampled.host, Requested: demand.Cap, Reserve: demand.Reserve}
+	}
 	bound := sampled.check(requested)
 	if bound == nil {
 		return nil
 	}
-	refusal := &memoryAdmissionRefusal{Bound: bound, Requested: requested}
+	refusal := &memoryAdmissionRefusal{Bound: bound, Requested: demand.Cap, Reserve: demand.Reserve}
+	if strict {
+		return refusal
+	}
 	refusal.WaitClaims, err = sampled.waitClaims(ctx, requested, topology.Claims, origin)
 	if err != nil {
 		return err
@@ -264,6 +307,7 @@ type sampledMemoryBounds struct {
 	claims         map[string]memoryClaimBracket
 	protectedRoots map[memoryBoundID][]string
 	protected      map[string]memoryCacheSample
+	strict         bool
 }
 
 // newSampledMemoryBounds separates raw samples from their derived baseline bounds.
@@ -276,11 +320,12 @@ func newSampledMemoryBounds(
 	claims map[string]memoryClaimBracket,
 	protectedRoots map[memoryBoundID][]string,
 	protected map[string]memoryCacheSample,
+	strict bool,
 ) sampledMemoryBounds {
 	s := sampledMemoryBounds{
 		host: host, ancestors: ancestors, low: low,
 		claims: claims, protectedRoots: protectedRoots, protected: protected,
-		baseline: make([]cgroupMemoryBound, len(ancestors)),
+		baseline: make([]cgroupMemoryBound, len(ancestors)), strict: strict,
 	}
 	held, excluded := s.accountBoundClaims(hostMemoryBoundID, nil)
 	s.host.Held = held
@@ -359,7 +404,9 @@ func (s *sampledMemoryBounds) ancestorBound(
 	bound := ancestor.Bound
 	held, excluded := s.accountBoundClaims(cgroupMemoryBoundID(bound.Path), departures)
 	bound.Held = held
-	bound.Credit = ancestor.Stat.reclaimCredit(excluded, s.low)
+	if !s.strict {
+		bound.Credit = ancestor.Stat.reclaimCredit(excluded, s.low)
+	}
 	bound.Current -= min(bound.Current, s.releasedWithin(departures, bound.Path))
 	return bound
 }
@@ -396,6 +443,9 @@ func (s *sampledMemoryBounds) accountBoundClaims(
 		case isStrictMemoryDescendant(path, bound.path):
 			held = held.saturatingAdd(claim.AncestorGrowth)
 		default:
+			continue
+		}
+		if !atHost && s.strict {
 			continue
 		}
 		if atHost && len(remainders) == 0 {
@@ -452,13 +502,17 @@ func sampleProtectedMemory(
 	view memoryHostView,
 	protected map[memoryBoundID][]string,
 	ancestors []memoryAncestorSample,
+	strict bool,
 ) (map[string]memoryCacheSample, error) {
 	cache := make(map[string]memoryCacheSample)
-	if err := sampleProtectedCache(ctx, view, cache, protected[hostMemoryBoundID]); err != nil {
+	if err := sampleProtectedCache(ctx, view, cache, protected[hostMemoryBoundID], strict); err != nil {
 		return nil, err
 	}
+	if strict {
+		return cache, nil
+	}
 	for _, ancestor := range ancestors {
-		if err := sampleProtectedCache(ctx, view, cache, protected[cgroupMemoryBoundID(ancestor.Bound.Path)]); err != nil {
+		if err := sampleProtectedCache(ctx, view, cache, protected[cgroupMemoryBoundID(ancestor.Bound.Path)], false); err != nil {
 			return nil, err
 		}
 	}
@@ -473,6 +527,7 @@ func sampleProtectedCache(
 	view memoryHostView,
 	cache map[string]memoryCacheSample,
 	paths []string,
+	strict bool,
 ) error {
 	for _, path := range paths {
 		if _, exists := cache[path]; exists {
@@ -484,6 +539,9 @@ func sampleProtectedCache(
 		stat, err := sampleMemoryStat(view, path)
 		switch {
 		case isGoneMemoryCgroup(err):
+			if err := view.missingMemoryGroupInput(path, strict, err); err != nil {
+				return err
+			}
 			cache[path] = memoryCacheSample{}
 			continue
 		case err != nil:
@@ -500,18 +558,19 @@ func sampleProtectedCache(
 func sampleMemoryClaim(
 	view memoryHostView,
 	claim memoryClaim,
+	strict bool,
 ) (memoryClaimSample, error) {
 	current, _, err := view.readMemoryControl(claim.Path, memoryCurrentFile, memoryCounterControl)
 	switch {
 	case isGoneMemoryCgroup(err):
-		return memoryClaimSample{}, nil
+		return memoryClaimSample{}, view.missingMemoryGroupInput(claim.Path, strict, err)
 	case err != nil:
 		return memoryClaimSample{}, err
 	}
 	stat, err := sampleMemoryStat(view, claim.Path)
 	switch {
 	case isGoneMemoryCgroup(err):
-		return memoryClaimSample{}, nil
+		return memoryClaimSample{}, view.missingMemoryGroupInput(claim.Path, strict, err)
 	case err != nil:
 		return memoryClaimSample{}, err
 	}
@@ -529,26 +588,19 @@ func sampleMemoryClaim(
 func sampleMemoryAncestor(
 	view memoryHostView,
 	path string,
+	ceiling memoryCeiling,
+	strict bool,
 ) (sample memoryAncestorSample, finite bool, err error) {
-	limit, finiteMax, err := view.readMemoryControl(path, memoryMaxFile, memoryLimitControl)
-	if err != nil {
-		return memoryAncestorSample{}, false, err
-	}
-	high, finiteHigh, err := view.readMemoryControl(path, memoryHighFile, memoryLimitControl)
-	if err != nil {
-		return memoryAncestorSample{}, false, err
-	}
-	switch {
-	case !finiteMax && !finiteHigh:
+	limit, finite := ceiling.limit()
+	if !finite {
 		return memoryAncestorSample{}, false, nil
-	case !finiteMax:
-		limit = high
-	case finiteHigh:
-		limit = min(limit, high)
 	}
 	current, _, err := view.readMemoryControl(path, memoryCurrentFile, memoryCounterControl)
 	if err != nil {
 		return memoryAncestorSample{}, false, err
+	}
+	if strict {
+		return memoryAncestorSample{Bound: cgroupMemoryBound{Path: path, Limit: limit, Current: current}}, true, nil
 	}
 	stat, err := sampleMemoryStat(view, path)
 	if err != nil {
@@ -563,21 +615,25 @@ func sampleMemoryAncestor(
 func sampleHostMemory(
 	view memoryHostView,
 	floor MemoryBytes,
-	page MemoryBytes,
+	strict bool,
 ) (hostMemoryBound, MemoryBytes, error) {
 	available, err := view.meminfoBytes(meminfoAvailableKey)
 	if err != nil {
 		return hostMemoryBound{}, 0, err
 	}
+	host := hostMemoryBound{Available: available, Floor: floor}
+	if strict {
+		return host, 0, nil
+	}
 	data, err := view.readFile(zoneinfoFile)
 	if err != nil {
 		return hostMemoryBound{}, 0, err
 	}
-	low, err := parseMemoryZoneLow(string(data), page)
+	low, err := parseMemoryZoneLow(string(data), MemoryBytes(os.Getpagesize()))
 	if err != nil {
 		return hostMemoryBound{}, 0, fmt.Errorf("%s: %w", zoneinfoFile, err)
 	}
-	return hostMemoryBound{Available: available, Floor: floor}, low, nil
+	return host, low, nil
 }
 
 // sampleMemoryStat reads and parses a cgroup sample with contextual errors.

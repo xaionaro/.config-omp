@@ -30,16 +30,16 @@ func TestMemoryTopologyClaims(t *testing.T) {
 	}
 	noController := filepath.Join(root, "custom.slice", ownedCommandScopeName(456, 789), commandLeaf)
 	writeMemoryTopologyFixture(t, noController, cgroupProcsFile, "1234")
-	got, err := discoverMemoryTopology(context.Background(), view, root, candidate)
+	got, err := discoverMemoryTopology(context.Background(), view, root, candidate, false)
 	require.NoError(t, err)
 	require.Equal(t, []memoryClaim{{Path: peer, Cap: 4096}}, got.Claims)
 	require.Equal(t, []string{filepath.Dir(candidate), filepath.Dir(filepath.Dir(candidate))}, got.Ancestors)
 	require.NoError(t, os.RemoveAll(peer))
-	got, err = discoverMemoryTopology(context.Background(), view, root, candidate)
+	got, err = discoverMemoryTopology(context.Background(), view, root, candidate, false)
 	require.NoError(t, err)
 	require.Empty(t, got.Claims)
 	writeMemoryTopologyFixture(t, peer, "memory.max", "invalid")
-	got, err = discoverMemoryTopology(context.Background(), view, root, candidate)
+	got, err = discoverMemoryTopology(context.Background(), view, root, candidate, false)
 	require.Error(t, err)
 	require.Empty(t, got.Claims)
 }
@@ -56,7 +56,7 @@ func TestMemoryTopologyGone(t *testing.T) {
 		},
 		gone: "cg/owned-command-stale.scope",
 	}
-	got, err := discoverMemoryTopology(context.Background(), memoryHostView{Source: source}, "/cg", "/cg/new/command")
+	got, err := discoverMemoryTopology(context.Background(), memoryHostView{Source: source}, "/cg", "/cg/new/command", false)
 	require.NoError(t, err)
 	require.Equal(t, []memoryClaim{{Path: "/cg/owned-command-live.scope/command", Cap: 8192}}, got.Claims)
 }
@@ -113,7 +113,7 @@ func TestMemoryTopologyUnreadableSubtree(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read the permission-denied fixture")
 	}
-	got, err := discoverMemoryTopology(context.Background(), memoryHostView{Source: os.DirFS("/")}, root, candidate)
+	got, err := discoverMemoryTopology(context.Background(), memoryHostView{Source: os.DirFS("/")}, root, candidate, false)
 	require.ErrorIs(t, err, os.ErrPermission)
 	require.Empty(t, got.Claims)
 }
@@ -147,16 +147,16 @@ func TestMemoryTopologyProtection(t *testing.T) {
 	writeMemorySample(t, tree, nested+"/memory.low", "1")
 	view := memoryHostView{Source: os.DirFS(tree)}
 	ctx := context.Background()
-	got, err := discoverMemoryTopology(ctx, view, root, candidate)
+	got, err := discoverMemoryTopology(ctx, view, root, candidate, false)
 	require.NoError(t, err)
 	require.Equal(t, []string{p}, got.Protected[hostMemoryBoundID])
 	require.Equal(t, []string{p}, got.Protected[cgroupMemoryBoundID(r)])
 	require.Equal(t, []string{q}, got.Protected[cgroupMemoryBoundID(p)])
-	require.NoError(t, checkCommandMemory(ctx, view, got, "", 0, 3932160))
+	require.NoError(t, checkCommandMemory(ctx, view, got, "", 0, memoryDemand{Cap: 3932160}))
 	var refusal *memoryAdmissionRefusal
-	require.ErrorAs(t, checkCommandMemory(ctx, view, got, "", 0, 3932160+4096), &refusal)
+	require.ErrorAs(t, checkCommandMemory(ctx, view, got, "", 0, memoryDemand{Cap: 3932160 + 4096}), &refusal)
 	writeMemorySample(t, tree, q+"/memory.min", "invalid")
-	_, err = discoverMemoryTopology(context.Background(), view, root, candidate)
+	_, err = discoverMemoryTopology(context.Background(), view, root, candidate, false)
 	require.ErrorContains(t, err, "memory.min")
 }
 

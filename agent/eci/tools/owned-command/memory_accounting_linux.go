@@ -126,6 +126,7 @@ func (b cgroupMemoryBound) describe(requested MemoryBytes) string {
 type memoryAdmissionRefusal struct {
 	Bound      memoryBound
 	Requested  MemoryBytes
+	Reserve    MemoryBytes
 	WaitClaims []memoryClaim
 }
 
@@ -134,6 +135,10 @@ type memoryAdmissionRefusal struct {
 // Example: a slice refusal includes its finite limit, charges, reclaim credit, and held growth.
 func (r *memoryAdmissionRefusal) Error() string {
 	// TODO: List each claim's path and held growth if the total is not enough to attribute a refusal.
+	if r.Reserve != 0 {
+		return fmt.Sprintf("%s with %d additional reserve bytes (no ancestor reclaim credit) %s",
+			errMemoryCapacity, r.Reserve, r.Bound.describe(r.Requested))
+	}
 	return errMemoryCapacity.Error() + " " + r.Bound.describe(r.Requested)
 }
 

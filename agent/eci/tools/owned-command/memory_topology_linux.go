@@ -34,8 +34,9 @@ type memoryTopology struct {
 //
 // Example: keep holding Cap if Path disappears during a later sampling pass.
 type memoryClaim struct {
-	Path string
-	Cap  MemoryBytes
+	Path     string
+	Cap      MemoryBytes
+	Identity fs.FileInfo
 }
 
 // memoryTopologyWalker accumulates claims and protections in preorder.
@@ -48,6 +49,7 @@ type memoryTopologyWalker struct {
 	View     memoryHostView
 	root     string
 	command  string
+	strict   bool
 	topology memoryTopology
 }
 
@@ -60,6 +62,7 @@ func discoverMemoryTopology(
 	view memoryHostView,
 	root string,
 	command string,
+	strict bool,
 ) (memoryTopology, error) {
 	root, command = filepath.Clean(root), filepath.Clean(command)
 	if !filepath.IsAbs(root) || !isStrictMemoryDescendant(command, root) {
@@ -70,6 +73,7 @@ func discoverMemoryTopology(
 		View:     view,
 		root:     root,
 		command:  command,
+		strict:   strict,
 		topology: memoryTopology{Protected: make(map[memoryBoundID][]string)},
 	}
 	for dir := filepath.Dir(command); dir != root; dir = filepath.Dir(dir) {
@@ -126,7 +130,7 @@ func (w *memoryTopologyWalker) record(path string) error {
 		return err
 	}
 	if protected {
-		w.topology.recordProtection(path)
+		w.topology.recordProtection(path, w.strict)
 	}
 	return w.recordClaim(path, filepath.Base(path))
 }
@@ -141,12 +145,32 @@ func (w *memoryTopologyWalker) recordClaim(
 	if leaf != commandLeaf || !isOwnedCommandScope(filepath.Base(filepath.Dir(path))) {
 		return nil
 	}
+	var identity fs.FileInfo
+	if w.strict {
+		var err error
+		identity, err = w.View.memoryGroupInfo(path)
+		switch {
+		case isGoneMemoryCgroup(err):
+			return nil
+		case err != nil:
+			return err
+		}
+	}
 	limit, finite, err := w.View.readMemoryControl(path, memoryMaxFile, memoryLimitControl)
 	if isGoneMemoryCgroup(err) {
-		return nil
+		if !w.strict {
+			return nil
+		}
+		_, statErr := w.View.memoryGroupInfo(path)
+		if isGoneMemoryCgroup(statErr) {
+			return nil
+		}
+		if statErr != nil {
+			return statErr
+		}
 	}
 	if finite {
-		w.topology.Claims = append(w.topology.Claims, memoryClaim{Path: path, Cap: limit})
+		w.topology.Claims = append(w.topology.Claims, memoryClaim{Path: path, Cap: limit, Identity: identity})
 	}
 	return err
 }
@@ -173,8 +197,14 @@ func (w *memoryTopologyWalker) hasProtection(path string) (bool, error) {
 // recordProtection distributes a protected cgroup to the applicable bounds.
 //
 // Example: a protected ancestor contributes for the host but not itself.
-func (t *memoryTopology) recordProtection(path string) {
+func (t *memoryTopology) recordProtection(
+	path string,
+	hostOnly bool,
+) {
 	t.addProtection(hostMemoryBoundID, path)
+	if hostOnly {
+		return
+	}
 	for _, ancestor := range t.Ancestors {
 		if isStrictMemoryDescendant(path, ancestor) {
 			t.addProtection(cgroupMemoryBoundID(ancestor), path)

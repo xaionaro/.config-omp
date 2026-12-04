@@ -49,7 +49,7 @@ func TestMemoryQueueProjectsAllBounds(t *testing.T) {
 				Ancestors: []string{ancestor},
 			}
 			var refusal *memoryAdmissionRefusal
-			require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 10*4096, tc.request*4096), &refusal)
+			require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 10*4096, memoryDemand{Cap: tc.request * 4096}), &refusal)
 			if tc.eligible {
 				require.Equal(t, topology.Claims, refusal.WaitClaims)
 				return
@@ -81,7 +81,7 @@ func TestMemoryQueueRechecksAfterEachInsufficientDeparture(t *testing.T) {
 	}
 	view := memoryHostView{Source: os.DirFS(root)}
 	check := func(request MemoryBytes) error {
-		return checkCommandMemory(t.Context(), view, topology, "", 0, request)
+		return checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: request})
 	}
 	requireQueueable := func() {
 		t.Helper()
@@ -122,7 +122,7 @@ func TestMemoryQueueExcludesOriginClaim(t *testing.T) {
 	view := memoryHostView{Source: os.DirFS(root)}
 	for _, origin := range []string{enclosing, enclosing + "/worker", enclosing + "-other"} {
 		var refusal *memoryAdmissionRefusal
-		require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, origin, 0, 70*page), &refusal)
+		require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, origin, 0, memoryDemand{Cap: 70 * page}), &refusal)
 		if origin == enclosing+"-other" {
 			require.Equal(t, topology.Claims, refusal.WaitClaims, origin)
 		} else {
@@ -131,7 +131,7 @@ func TestMemoryQueueExcludesOriginClaim(t *testing.T) {
 		require.Equal(t, MemoryBytes(120*page), refusal.Bound.(hostMemoryBound).Held)
 	}
 	var refusal *memoryAdmissionRefusal
-	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, enclosing+"/worker", 0, 71*page), &refusal)
+	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, enclosing+"/worker", 0, memoryDemand{Cap: 71 * page}), &refusal)
 	require.Empty(t, refusal.WaitClaims)
 }
 
@@ -183,7 +183,7 @@ func TestMemoryQueueAnonymousRelease(t *testing.T) {
 	} {
 		writeMemorySample(t, root, peer+"/memory.stat", memoryFixtureStatWithAnon(tc.anon, tc.lru, 0))
 		var refusal *memoryAdmissionRefusal
-		require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 50*page), &refusal)
+		require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: 50 * page}), &refusal)
 		if tc.eligible {
 			require.Equal(t, topology.Claims, refusal.WaitClaims)
 		} else {
@@ -207,9 +207,9 @@ func TestMemoryQueueNestedRelease(t *testing.T) {
 	view := memoryHostView{Source: os.DirFS(root)}
 	topology := memoryTopology{Claims: []memoryClaim{{Path: outer, Cap: 40 * page}, {Path: inner, Cap: 20 * page}}}
 	var refusal *memoryAdmissionRefusal
-	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 30*page), &refusal)
+	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: 30 * page}), &refusal)
 	require.ElementsMatch(t, topology.Claims, refusal.WaitClaims)
-	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 66*page), &refusal)
+	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: 66 * page}), &refusal)
 	require.Empty(t, refusal.WaitClaims)
 }
 
@@ -250,9 +250,9 @@ func TestMemoryQueueProtectedDeparture(t *testing.T) {
 		Protected: map[memoryBoundID][]string{hostMemoryBoundID: {protected}},
 	}
 	var refusal *memoryAdmissionRefusal
-	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 80*page), &refusal)
+	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: 80 * page}), &refusal)
 	require.Equal(t, topology.Claims, refusal.WaitClaims)
-	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, 85*page), &refusal)
+	require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: 85 * page}), &refusal)
 	require.Empty(t, refusal.WaitClaims)
 }
 
@@ -292,7 +292,7 @@ func TestMemoryQueueProtectedCacheCeiling(t *testing.T) {
 				Protected: map[memoryBoundID][]string{hostMemoryBoundID: {protected}},
 			}
 			var refusal *memoryAdmissionRefusal
-			require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, request), &refusal)
+			require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: request}), &refusal)
 			if !tc.queueable {
 				require.Empty(t, refusal.WaitClaims)
 				return
@@ -302,10 +302,10 @@ func TestMemoryQueueProtectedCacheCeiling(t *testing.T) {
 			// The sibling releases anon without exposing the first claim's protected cache.
 			topology.Claims = topology.Claims[:1]
 			writeMemorySample(t, root, "/proc/meminfo", "MemAvailable: 440 kB\n")
-			require.NoError(t, checkCommandMemory(t.Context(), view, topology, "", 0, request))
+			require.NoError(t, checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: request}))
 			topology.Claims = nil
 			writeMemorySample(t, root, "/proc/meminfo", "MemAvailable: 480 kB\n")
-			require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, request), &refusal)
+			require.ErrorAs(t, checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: request}), &refusal)
 		})
 	}
 }

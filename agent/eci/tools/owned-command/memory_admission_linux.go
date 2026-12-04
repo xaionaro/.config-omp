@@ -60,7 +60,7 @@ func createClaimedCommandCgroup(
 	ctx context.Context,
 	path string,
 	origin string,
-	limit MemoryBytes,
+	demand memoryDemand,
 ) (resultErr error) {
 	lock, err := lockHostMemoryAdmission(ctx, cgroupRoot)
 	if err != nil {
@@ -82,11 +82,19 @@ func createClaimedCommandCgroup(
 			resultErr = errors.Join(fmt.Errorf("close host memory admission lock: %w", err), os.Remove(path))
 		}
 	}()
-	if err := configureCommandMemory(path, limit); err != nil {
+	view := memoryHostView{Source: os.DirFS("/")}
+	candidate := memoryClaim{Path: path, Cap: demand.Cap.pageFloor()}
+	if demand.strict() {
+		candidate.Identity, err = view.memoryGroupInfo(path)
+		if err != nil {
+			return err
+		}
+	}
+	if err := configureCommandMemory(path, demand.Cap); err != nil {
 		return err
 	}
-	view := memoryHostView{Source: os.DirFS("/")}
-	topology, err := discoverMemoryTopology(ctx, view, cgroupRoot, path)
+	demand.Cap = candidate.Cap
+	topology, err := discoverMemoryTopology(ctx, view, cgroupRoot, path, demand.strict())
 	if err != nil {
 		return err
 	}
@@ -94,8 +102,18 @@ func createClaimedCommandCgroup(
 	if err != nil {
 		return err
 	}
-	if err := checkCommandMemory(ctx, view, topology, origin, floor, limit.pageFloor()); err != nil {
-		return err
+	admissionErr := checkCommandMemory(ctx, view, topology, origin, floor, demand)
+	if demand.strict() {
+		gone, err := view.revalidateMemoryClaim(candidate)
+		if err != nil {
+			return err
+		}
+		if gone {
+			return fmt.Errorf("memory admission candidate disappeared at %s", path)
+		}
+	}
+	if admissionErr != nil {
+		return admissionErr
 	}
 	return ctx.Err()
 }

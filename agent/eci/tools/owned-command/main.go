@@ -1576,17 +1576,16 @@ func validArguments(
 	deadline time.Duration,
 	grace time.Duration,
 	cancel ProcessIdentity,
-	memoryMax MemoryBytes,
-	memoryWait time.Duration,
+	memory commandMemoryRequest,
 	args []string,
 ) bool {
-	if deadline <= 0 || grace <= 0 || cancel.PID < 0 || !validMemoryWait(memoryWait, memoryMax) {
+	if deadline <= 0 || grace <= 0 || cancel.PID < 0 || !memory.valid() {
 		return false
 	}
 	if cancel.PID == 0 {
 		return cancel.Birth == 0 && len(args) > 0
 	}
-	return cancel.Birth > 0 && len(args) == 0 && memoryMax == 0
+	return cancel.Birth > 0 && len(args) == 0 && memory.Cap == 0
 }
 
 // supervise registers signals before setup and classifies only after checked finalization.
@@ -1596,18 +1595,17 @@ func supervise(
 	deadline time.Duration,
 	grace time.Duration,
 	cancel ProcessIdentity,
-	memoryMax MemoryBytes,
-	memoryWait time.Duration,
+	memory commandMemoryRequest,
 	args []string,
 ) (Receipt, int) {
 	notices := make(chan os.Signal, 16)
 	g := newGuard(linuxKernel{}, realClock{}, notices, deadline, grace, cancel)
 	signal.Notify(notices, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	switch {
-	case !validArguments(deadline, grace, cancel, memoryMax, memoryWait, args):
+	case !validArguments(deadline, grace, cancel, memory, args):
 		g.fail("invalid arguments", errors.New("invalid owned-command arguments"))
 	case g.launchMode:
-		g.runCgroupCommand(args, memoryMax, memoryWait)
+		g.runCgroupCommand(args, memory)
 	case g.constructCancellation():
 		g.drive()
 	}
@@ -1631,18 +1629,19 @@ func main() {
 	receipt := flag.String("receipt", "", "JSON receipt path")
 	cancelPID := flag.Int("cancel-pid", 0, "cancel this exact host process")
 	cancelBirth := flag.Uint64("cancel-birth", 0, "required /proc stat field 22 identity")
-	var memoryMax MemoryBytes
-	flag.Var(&memoryMax, "memory-max", "aggregate command memory limit in bytes; omit to run uncapped")
-	memoryWait := flag.Duration("memory-wait", 0, memoryWaitHelp)
+	var memory commandMemoryRequest
+	flag.Var(&memory.Cap, "memory-max", "aggregate command memory limit in bytes; omit to run uncapped")
+	flag.Var((*admissionReserve)(&memory.Reserve), "memory-reserve-no-reclaim", "require extra admission headroom in exact bytes without ancestor reclaim credit; requires -memory-max and no positive -memory-wait")
+	flag.DurationVar(&memory.Wait, "memory-wait", 0, memoryWaitHelp)
 	flag.Parse()
 	cancel := ProcessIdentity{PID: *cancelPID, Birth: *cancelBirth}
-	if *receipt == "" || !validArguments(*deadline, *grace, cancel, memoryMax, *memoryWait, flag.Args()) {
+	if *receipt == "" || !validArguments(*deadline, *grace, cancel, memory, flag.Args()) {
 		if _, err := fmt.Fprintln(os.Stderr, "invalid owned-command arguments"); err != nil {
 			os.Exit(guardFailure)
 		}
 		os.Exit(guardFailure)
 	}
-	r, code := supervise(*deadline, *grace, cancel, memoryMax, *memoryWait, flag.Args())
+	r, code := supervise(*deadline, *grace, cancel, memory, flag.Args())
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err == nil {
 		err = os.WriteFile(*receipt, append(data, '\n'), 0600)
