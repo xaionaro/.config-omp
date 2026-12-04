@@ -125,64 +125,127 @@ func (w *memoryTopologyWalker) record(path string) error {
 	if path == w.root || path == w.command {
 		return nil
 	}
-	protected, err := w.hasProtection(path)
+	var observation memoryDiscovery
+	protected, err := w.readProtection(path, &observation)
 	if err != nil {
 		return err
+	}
+	var claim memoryClaim
+	if filepath.Base(path) == commandLeaf && isOwnedCommandScope(filepath.Base(filepath.Dir(path))) {
+		claim, err = w.readClaim(path, &observation)
+		if isGoneMemoryCgroup(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if w.strict {
+		present, err := observation.presentAt(w.View, path)
+		if err != nil || !present {
+			return err
+		}
 	}
 	if protected {
 		w.topology.recordProtection(path, w.strict)
 	}
-	return w.recordClaim(path, filepath.Base(path))
-}
-
-// recordClaim records a finite cap, but not unrelated or unlimited groups.
-//
-// Example: old launchers' scopes use the same name as current scopes.
-func (w *memoryTopologyWalker) recordClaim(
-	path string,
-	leaf string,
-) error {
-	if leaf != commandLeaf || !isOwnedCommandScope(filepath.Base(filepath.Dir(path))) {
-		return nil
-	}
-	var identity fs.FileInfo
-	if w.strict {
-		var err error
-		identity, err = w.View.memoryGroupInfo(path)
-		switch {
-		case isGoneMemoryCgroup(err):
-			return nil
-		case err != nil:
-			return err
-		}
-	}
-	limit, finite, err := w.View.readMemoryControl(path, memoryMaxFile, memoryLimitControl)
-	if isGoneMemoryCgroup(err) {
-		return w.missingDiscoveryControl(path, err)
-	}
-	if err != nil {
-		return err
-	}
-	if finite {
-		w.topology.Claims = append(w.topology.Claims, memoryClaim{Path: path, Cap: limit, Identity: identity})
+	if claim.Path != "" {
+		w.topology.Claims = append(w.topology.Claims, claim)
 	}
 	return nil
 }
 
-// hasProtection checks explicit protection, validating both controls in strict discovery.
+// memoryDiscovery collects presence of the controls consulted for one group.
 //
-// Example: a positive memory.min does not excuse a missing expected memory.low.
-func (w *memoryTopologyWalker) hasProtection(path string) (bool, error) {
+// Example: a readable zero and a missing limit are inconsistent on a live peer.
+type memoryDiscovery struct {
+	Present bool
+	Missing error
+}
+
+// observe records a successful or missing control and propagates other failures.
+//
+// Example: a permissions error is not evidence that the controller is absent.
+func (o *memoryDiscovery) observe(err error) error {
+	switch {
+	case err == nil:
+		o.Present = true
+	case isGoneMemoryCgroup(err):
+		if o.Missing == nil {
+			o.Missing = err
+		}
+	default:
+		return err
+	}
+	return nil
+}
+
+// presentAt validates one local observation before publishing it.
+//
+// Example: a threaded child can lack memory interfaces despite its parent distributing memory.
+func (o memoryDiscovery) presentAt(
+	view memoryHostView,
+	path string,
+) (bool, error) {
+	if o.Missing == nil {
+		return true, nil
+	}
+	_, err := view.memoryGroupInfo(path)
+	switch {
+	case isGoneMemoryCgroup(err):
+		return false, nil
+	case err != nil:
+		return false, err
+	case o.Present:
+		return false, fmt.Errorf("inconsistent memory controls at %s: %w", path, o.Missing)
+	}
+
+	controllers, err := view.readFile(filepath.Join(path, cgroupControllersFile))
+	if err != nil {
+		return false, err
+	}
+	if hasMemoryController(controllers) {
+		return false, o.Missing
+	}
+	return false, nil
+}
+
+// readClaim reads a potential owned claim, recording its finite cap and identity.
+//
+// Example: an unlimited cap is present but is not a claim.
+func (w *memoryTopologyWalker) readClaim(
+	path string,
+	observation *memoryDiscovery,
+) (memoryClaim, error) {
+	var identity fs.FileInfo
+	if w.strict {
+		var err error
+		identity, err = w.View.memoryGroupInfo(path)
+		if err != nil {
+			return memoryClaim{}, err
+		}
+	}
+	limit, finite, err := w.View.readMemoryControl(path, memoryMaxFile, memoryLimitControl)
+	if err := observation.observe(err); err != nil {
+		return memoryClaim{}, err
+	}
+	if !finite {
+		return memoryClaim{}, nil
+	}
+	return memoryClaim{Path: path, Cap: limit, Identity: identity}, nil
+}
+
+// readProtection reads explicit reclaim protection controls.
+//
+// Example: strict discovery validates a missing low even when min is positive.
+func (w *memoryTopologyWalker) readProtection(
+	path string,
+	observation *memoryDiscovery,
+) (bool, error) {
 	protected := false
 	for _, name := range [...]string{memoryMinFile, memoryLowFile} {
 		value, _, err := w.View.readMemoryControl(path, name, memoryProtectionControl)
-		if isGoneMemoryCgroup(err) {
-			if err := w.missingDiscoveryControl(path, err); err != nil {
-				return false, err
-			}
-			continue
-		}
-		if err != nil {
+		if err := observation.observe(err); err != nil {
 			return false, err
 		}
 		if value != 0 {
@@ -193,35 +256,6 @@ func (w *memoryTopologyWalker) hasProtection(path string) (bool, error) {
 		}
 	}
 	return protected, nil
-}
-
-// missingDiscoveryControl distinguishes controller absence from an incomplete live cgroup.
-//
-// Example: an uncapped peer needs no memory.max if its parent does not distribute memory.
-func (w *memoryTopologyWalker) missingDiscoveryControl(
-	path string,
-	readErr error,
-) error {
-	if !w.strict {
-		return nil
-	}
-	_, err := w.View.memoryGroupInfo(path)
-	switch {
-	case isGoneMemoryCgroup(err):
-		return nil
-	case err != nil:
-		return err
-	}
-
-	// A parent's subtree_control determines which interfaces its children expose.
-	controllers, err := w.View.readFile(filepath.Join(filepath.Dir(path), cgroupSubtreeControlFile))
-	if err != nil {
-		return err
-	}
-	if hasMemoryController(controllers) {
-		return readErr
-	}
-	return nil
 }
 
 // recordProtection distributes a protected cgroup to the applicable bounds.

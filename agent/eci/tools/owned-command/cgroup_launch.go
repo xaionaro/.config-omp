@@ -75,7 +75,7 @@ const (
 	// Example: oom_kill records a workload killed at its limit.
 	memoryEventsFile = "memory.events"
 
-	// cgroupControllersFile lists controllers available to children.
+	// cgroupControllersFile lists controllers available on the group.
 	//
 	// Example: a delegated scope supports a cap only when it lists memory.
 	cgroupControllersFile = "cgroup.controllers"

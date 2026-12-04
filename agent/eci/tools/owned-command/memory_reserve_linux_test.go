@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -62,6 +64,15 @@ func TestMemoryReserveNoReclaim(t *testing.T) {
 	require.NoError(t, err)
 	topology.Claims = []memoryClaim{{Path: peer, Cap: 1000, Identity: identity}}
 	topology.Protected = map[memoryBoundID][]string{hostMemoryBoundID: {protected}}
+	t.Run("nested growth binds inner ancestor", func(t *testing.T) {
+		write(inner+"/memory.max", "3501\n")
+		require.NoError(t, check(reserve, 0))
+		write(inner+"/memory.max", "3500\n")
+		var refusal *memoryAdmissionRefusal
+		require.ErrorAs(t, check(reserve, 0), &refusal)
+		require.Equal(t, inner, refusal.Bound.(cgroupMemoryBound).Path)
+	})
+	write(inner+"/memory.max", "25000\n")
 	const floor = 8192 - 4096 - 300 - capBytes - reserve
 	require.NoError(t, check(reserve, floor))
 	require.ErrorAs(t, check(reserve, floor+1), &refusal)
@@ -102,8 +113,9 @@ func TestMemoryReserveFailsOnMissingLiveProtectedSample(t *testing.T) {
 // memoryReserveSequence scripts per-file changes between admission reads.
 type memoryReserveSequence struct {
 	fs.FS
-	values map[string][]string
-	gone   string
+	values        map[string][]string
+	gone          string
+	goneAfterRead string
 }
 
 func (s *memoryReserveSequence) ReadFile(name string) ([]byte, error) {
@@ -114,14 +126,21 @@ func (s *memoryReserveSequence) ReadFile(name string) ([]byte, error) {
 	if len(values) > 1 {
 		s.values[name] = values[1:]
 	}
+	if name == s.goneAfterRead {
+		s.goneAfterRead = ""
+		s.gone = filepath.Dir(name)
+	}
 	if values[0] == "" {
+		if filepath.Base(name) == "memory.current" {
+			s.gone = filepath.Dir(name)
+		}
 		return nil, fs.ErrNotExist
 	}
 	return []byte(values[0]), nil
 }
 
 func (s *memoryReserveSequence) Stat(name string) (fs.FileInfo, error) {
-	if name == s.gone && s.values[name+"/memory.current"][0] == "" {
+	if name == s.gone {
 		return nil, fs.ErrNotExist
 	}
 	return fs.Stat(s.FS, name)
@@ -169,7 +188,11 @@ func TestMemoryReservePeerBracket(t *testing.T) {
 		{"stable fit", []string{"900"}, []string{"1000"}, false, false, false},
 		{"larger growth first", []string{"400", "900"}, []string{"1000"}, false, true, false},
 		{"larger growth last", []string{"900", "400"}, []string{"1000"}, false, true, false},
-		{"vanished at second edge", []string{"900", ""}, []string{"1000"}, true, true, false},
+		{"vanished at second edge", []string{"900", ""}, []string{"1000"}, false, true, false},
+		{"unchanged cap then gone", []string{"900"}, []string{"1000"}, true, true, false},
+		{"missing cap then gone", []string{"900"}, []string{"1000", ""}, true, true, false},
+		{"changed cap then gone", []string{"900"}, []string{"1000", "1001"}, true, false, true},
+		{"unlimited cap then gone", []string{"900"}, []string{"1000", "max"}, true, false, true},
 		{"live peer missing cap", []string{"900"}, []string{"1000", ""}, false, false, true},
 		{"live peer changed cap", []string{"900"}, []string{"1000", "1001"}, false, false, true},
 	} {
@@ -188,7 +211,7 @@ func TestMemoryReservePeerBracket(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, finite)
 			if tc.gone {
-				source.gone = "peer"
+				source.goneAfterRead = "peer/memory.max"
 			}
 			topology := memoryTopology{Claims: []memoryClaim{{Path: peer, Cap: cap, Identity: identity}}}
 			err = checkCommandMemory(t.Context(), view, topology, "", 4096-500, memoryDemand{Cap: 99, Reserve: 1})
@@ -201,6 +224,43 @@ func TestMemoryReservePeerBracket(t *testing.T) {
 			default:
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestMemoryReserveFinalDecision(t *testing.T) {
+	t.Parallel()
+	const path = "/candidate"
+	for _, tc := range []struct {
+		name      string
+		meminfo   string
+		candidate string
+		want      string
+	}{
+		{"fatal sample precedes candidate drift", "MemAvailable: bad kB\n", "4097", "/proc/meminfo"},
+		{"candidate drift precedes capacity", "MemAvailable: 4 kB\n", "4097", path},
+		{"valid candidate preserves capacity", "MemAvailable: 4 kB\n", "4096", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeMemorySample(t, root, "/proc/meminfo", tc.meminfo)
+			writeMemorySample(t, root, path+"/memory.max", tc.candidate)
+			view := memoryHostView{Source: os.DirFS(root)}
+			identity, err := view.memoryGroupInfo(path)
+			require.NoError(t, err)
+			ctx := context.Background()
+			demand := memoryDemand{Cap: 4096, Reserve: 1}
+			candidate := memoryClaim{Path: path, Cap: demand.Cap, Identity: identity}
+			sampled := checkCommandMemory(ctx, view, memoryTopology{}, "", 0, demand)
+			err = view.finishMemoryAdmission(ctx, candidate, demand.strict(), sampled)
+			if tc.want == "" {
+				var refusal *memoryAdmissionRefusal
+				require.ErrorAs(t, err, &refusal)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+			var refusal *memoryAdmissionRefusal
+			require.False(t, errors.As(err, &refusal), "guard errors must not be classified as capacity")
 		})
 	}
 }

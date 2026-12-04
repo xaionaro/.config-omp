@@ -94,7 +94,7 @@ func hostMemoryFSPath(absolute string) string {
 // Missing or deactivated files keep their read error for the caller to interpret.
 // On success, the boolean is false only for an unlimited limit.
 //
-// Example: a missing protection file means no protection during discovery.
+// Example: discovery distinguishes a missing expected protection file from controller absence.
 func (v memoryHostView) readMemoryControl(
 	dir string,
 	name string,

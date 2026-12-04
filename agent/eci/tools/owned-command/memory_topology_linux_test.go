@@ -50,6 +50,7 @@ func TestMemoryTopologyStrictController(t *testing.T) {
 	const scope = root + "/owned-command-peer.scope"
 	const peer = scope + "/command"
 	const ordinary = root + "/ordinary"
+	const threaded = root + "/threaded"
 	for _, tc := range []struct {
 		name        string
 		path        string
@@ -61,22 +62,39 @@ func TestMemoryTopologyStrictController(t *testing.T) {
 		{"uncapped peer", peer, "pids", nil, "", false},
 		{"enabled peer missing cap", peer, "pids memory", map[string]string{"memory.min": "0", "memory.low": "0"}, peer + "/memory.max", false},
 		{"enabled finite peer", peer, "pids memory", map[string]string{"memory.min": "0", "memory.low": "0", "memory.max": "4096"}, "", true},
+		{"named peer cap only", peer, "pids", map[string]string{"memory.max": "4096"}, peer + "/memory.min", false},
 		{"disabled ordinary group", ordinary, "", nil, "", false},
 		{"enabled ordinary group", ordinary, "memory", map[string]string{"memory.min": "0", "memory.low": "0"}, "", false},
-		{"enabled group missing low", ordinary, "memory", map[string]string{"memory.min": "1"}, ordinary + "/memory.low", false},
-		{"enabled group missing min", ordinary, "memory", map[string]string{"memory.low": "0"}, ordinary + "/memory.min", false},
-		{"unknown controller state", ordinary, "-", nil, root + "/cgroup.subtree_control", false},
+		{"enabled ordinary missing all controls", ordinary, "memory", nil, ordinary + "/memory.min", false},
+		{"threaded child", threaded, "pids", nil, "", false},
+		{"live present min then missing low", ordinary, "", map[string]string{"memory.min": "1"}, ordinary + "/memory.low", false},
+		{"live missing min then present low", ordinary, "", map[string]string{"memory.low": "0"}, ordinary + "/memory.min", false},
+		{"unknown controller state", ordinary, "-", nil, ordinary + "/cgroup.controllers", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := t.TempDir()
 			write := func(path, contents string) { writeMemorySample(t, tree, path, contents) }
 			write("/proc/meminfo", "MemAvailable: 4 kB\n")
 			write(tc.path+"/cgroup.procs", "1234\n")
+			write(root+"/cgroup.subtree_control", tc.controllers)
 			if tc.controllers != "-" {
-				write(filepath.Dir(tc.path)+"/cgroup.subtree_control", tc.controllers)
+				write(tc.path+"/cgroup.controllers", tc.controllers)
+			} else {
+				write(root+"/cgroup.subtree_control", "pids")
 			}
 			if tc.path == peer {
-				write(root+"/cgroup.subtree_control", "")
+				write(root+"/cgroup.subtree_control", "pids memory")
+				write(scope+"/cgroup.controllers", "pids memory")
+				write(scope+"/cgroup.subtree_control", tc.controllers)
+				write(scope+"/memory.min", "0")
+				write(scope+"/memory.low", "0")
+			}
+			if tc.path == threaded {
+				write(root+"/cgroup.subtree_control", "pids memory")
+				write(threaded+"/cgroup.type", "threaded")
+				write(ordinary+"/cgroup.controllers", "pids memory")
+				write(ordinary+"/memory.min", "0")
+				write(ordinary+"/memory.low", "0")
 			}
 			for name, value := range tc.controls {
 				write(tc.path+"/"+name, value)
@@ -93,6 +111,15 @@ func TestMemoryTopologyStrictController(t *testing.T) {
 				require.Equal(t, tc.wantError, "/"+pathErr.Path)
 				require.NotErrorIs(t, err, errMemoryCapacity)
 				return
+			}
+			if tc.path == threaded {
+				t.Run("enabled sibling missing low", func(t *testing.T) {
+					require.NoError(t, os.Remove(filepath.Join(tree, ordinary, "memory.low")))
+					_, err := discoverMemoryTopology(t.Context(), view, root, root+"/candidate", true)
+					var pathErr *fs.PathError
+					require.ErrorAs(t, err, &pathErr)
+					require.Equal(t, ordinary+"/memory.low", "/"+pathErr.Path)
+				})
 			}
 			require.NoError(t, err)
 			err = checkCommandMemory(t.Context(), view, got, "", 0, memoryDemand{Cap: 1, Reserve: 1})

@@ -103,13 +103,29 @@ func createClaimedCommandCgroup(
 		return err
 	}
 	admissionErr := checkCommandMemory(ctx, view, topology, origin, floor, demand)
-	if demand.strict() {
+	return view.finishMemoryAdmission(ctx, candidate, demand.strict(), admissionErr)
+}
+
+// finishMemoryAdmission classifies the sample and verifies the candidate before admission.
+//
+// Example: candidate drift invalidates a capacity refusal but cannot mask a fatal sampling error.
+func (view memoryHostView) finishMemoryAdmission(
+	ctx context.Context,
+	candidate memoryClaim,
+	strict bool,
+	admissionErr error,
+) error {
+	var refusal *memoryAdmissionRefusal
+	if admissionErr != nil && !errors.As(admissionErr, &refusal) {
+		return admissionErr
+	}
+	if strict {
 		gone, err := view.revalidateMemoryClaim(candidate)
 		if err != nil {
 			return err
 		}
 		if gone {
-			return fmt.Errorf("memory admission candidate disappeared at %s", path)
+			return fmt.Errorf("memory admission candidate disappeared at %s", candidate.Path)
 		}
 	}
 	if admissionErr != nil {

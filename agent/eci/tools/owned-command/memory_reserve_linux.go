@@ -71,40 +71,6 @@ func (r commandMemoryRequest) valid() bool {
 	return validMemoryWait(r.Wait, r.Cap) && (!r.strict() || (r.Cap != 0 && r.Wait == 0))
 }
 
-// memoryCeiling records both controls, including currently unlimited controls.
-//
-// Example: a crossed max/high update cannot pass revalidation just because the sampled minima agree.
-type memoryCeiling struct {
-	Max, High             MemoryBytes
-	MaxFinite, HighFinite bool
-}
-
-// readMemoryCeiling reads the pair defining an ancestor limit.
-//
-// Example: a failed read is not equivalent to an unlimited control.
-func (v memoryHostView) readMemoryCeiling(path string) (memoryCeiling, error) {
-	maxBytes, maxFinite, err := v.readMemoryControl(path, memoryMaxFile, memoryLimitControl)
-	if err != nil {
-		return memoryCeiling{}, err
-	}
-	high, highFinite, err := v.readMemoryControl(path, memoryHighFile, memoryLimitControl)
-	return memoryCeiling{Max: maxBytes, High: high, MaxFinite: maxFinite, HighFinite: highFinite}, err
-}
-
-// limit returns the tighter finite control, if any.
-//
-// Example: an unlimited max does not neutralize a finite high.
-func (c memoryCeiling) limit() (MemoryBytes, bool) {
-	switch {
-	case !c.MaxFinite:
-		return c.High, c.HighFinite
-	case !c.HighFinite:
-		return c.Max, true
-	default:
-		return min(c.Max, c.High), true
-	}
-}
-
 // memoryGroupInfo reads a cgroup directory identity from the sampling view.
 //
 // Example: a peer recreated at the same path can have a different identity.
@@ -127,6 +93,9 @@ func (v memoryHostView) revalidateMemoryClaim(claim memoryClaim) (gone bool, err
 	if readErr != nil && !isGoneMemoryCgroup(readErr) {
 		return false, readErr
 	}
+	if readErr == nil && (!finite || capBytes != claim.Cap) {
+		return false, fmt.Errorf("memory admission cap changed at %s", claim.Path)
+	}
 	info, err := v.memoryGroupInfo(claim.Path)
 	switch {
 	case isGoneMemoryCgroup(err):
@@ -135,42 +104,11 @@ func (v memoryHostView) revalidateMemoryClaim(claim memoryClaim) (gone bool, err
 		return false, err
 	case readErr != nil:
 		return false, readErr
-	case !finite || capBytes != claim.Cap:
-		return false, fmt.Errorf("memory admission cap changed at %s", claim.Path)
 	case !os.SameFile(claim.Identity, info):
 		return false, fmt.Errorf("memory admission cgroup changed at %s", claim.Path)
 	default:
 		return false, nil
 	}
-}
-
-// memoryCeilingSample binds both ancestor ceilings to an observed directory.
-//
-// Example: an ancestor initially sampled as unlimited is rechecked too.
-type memoryCeilingSample struct {
-	Identity fs.FileInfo
-	Ceiling  memoryCeiling
-}
-
-// revalidate rejects observed ancestor replacement or changed limit controls.
-//
-// Example: a later finite high cannot pass on the earlier unlimited sample.
-func (s memoryCeilingSample) revalidate(
-	view memoryHostView,
-	path string,
-) error {
-	ceiling, err := view.readMemoryCeiling(path)
-	if err != nil {
-		return err
-	}
-	info, err := view.memoryGroupInfo(path)
-	if err != nil {
-		return err
-	}
-	if ceiling != s.Ceiling || !os.SameFile(s.Identity, info) {
-		return fmt.Errorf("memory admission ceiling or cgroup changed at %s", path)
-	}
-	return nil
 }
 
 // missingMemoryGroupInput treats a missing input on a live cgroup as a read fault in strict mode.
