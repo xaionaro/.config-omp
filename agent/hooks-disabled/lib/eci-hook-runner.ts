@@ -30,6 +30,7 @@ export interface HookRun {
 	outcome: HookOutcome;
 	stdout: string;
 	stderr: string;
+	outputTruncated?: true;
 }
 
 /** The same home selection is used for hook execution and fixed repair targets. */
@@ -217,10 +218,10 @@ export type HookCleanupPolicy = "deadline-only" | "owned-group";
  */
 export async function runEciHook(
 	script: string,
-	stdin: Record<string, unknown>,
+	stdin: Record<string, unknown> | readonly unknown[],
 	id: EciIdentity,
 	timeoutSec: number,
-	options: { cleanup?: HookCleanupPolicy; signal?: AbortSignal; args?: readonly string[] } = {},
+	options: { cleanup?: HookCleanupPolicy; signal?: AbortSignal; args?: readonly string[]; maxOutputBytes?: number } = {},
 ): Promise<HookRun> {
 	if (options.signal?.aborted) return { outcome: { kind: "cancelled-before-start" }, stdout: "", stderr: "" };
 	const retireOnExit = options.cleanup === "owned-group";
@@ -235,6 +236,19 @@ export async function runEciHook(
 	const { promise, resolve } = Promise.withResolvers<HookRun>();
 	const stdout: Buffer[] = [];
 	const stderr: Buffer[] = [];
+	let outputBytes = 0;
+	let outputTruncated = false;
+	const collectOutput = (chunks: Buffer[], chunk: Buffer): void => {
+		if (outputTruncated) return;
+		if (options.maxOutputBytes !== undefined) {
+			outputBytes += chunk.length;
+			if (outputBytes > options.maxOutputBytes) {
+				outputTruncated = true;
+				return;
+			}
+		}
+		chunks.push(chunk);
+	};
 	const timers: Timer[] = [];
 	let stop: HookStop | undefined;
 	let killed = false;
@@ -262,7 +276,7 @@ export async function runEciHook(
 	const result = (): HookRun => {
 		// Every caller sets stop before beginning or completing retirement.
 		const outcome: HookOutcome = { kind: "ran", stop: stop!, cleanup: cleanupUnconfirmed ? "unconfirmed" : killed ? "forced" : "graceful" };
-		return { outcome, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() };
+		return { outcome, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString(), ...(outputTruncated ? { outputTruncated: true } : {}) };
 	};
 	const retireGroup = (pid: number): void => {
 		if (retiring) return;
@@ -286,8 +300,8 @@ export async function runEciHook(
 		}, KILL_GRACE_SEC * 1000));
 	};
 	child.on("error", err => finish({ outcome: { kind: "spawn-error", message: String(err) }, stdout: "", stderr: "" }));
-	child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
-	child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+	child.stdout?.on("data", (chunk: Buffer) => collectOutput(stdout, chunk));
+	child.stderr?.on("data", (chunk: Buffer) => collectOutput(stderr, chunk));
 	child.on("exit", (code, signal) => {
 		exitCode = code ?? (signal ? 128 + (osConstants.signals[signal] ?? 0) : -1);
 	});

@@ -105,23 +105,44 @@ function withoutHereDocuments(command: string): string {
 	return kept.join("\n");
 }
 
+type SourceSpan = readonly [start: number, end: number];
+type CompileCommand = { words: string[]; spans?: SourceSpan[]; separator: string; projected?: true };
+type BashRoleScope = {
+	source: string;
+	patterns: ReadonlyMap<number, number>;
+	calls: readonly SourceSpan[];
+	children: ReadonlyMap<number, { end: number; scope: BashRoleScope }>;
+};
+
+/** Private request/reply tag, disjoint from the normal callback object. */
+export const BASH_ROLES_VERSION = "eci-bash-roles/1";
+
+type CompileCandidate = { program: string; probe: boolean };
+
 /** Splits a shell command into words per simple command; quotes are honored, expansions kept literal. */
-function simpleCommands(command: string): string[][] {
-	const commands: string[][] = [];
+function simpleCommands(command: string, track = false, offset = 0): CompileCommand[] {
+	const commands: CompileCommand[] = [];
 	let words: string[] = [];
+	let spans: SourceSpan[] | undefined = track ? [] : undefined;
 	let word = "";
 	let inWord = false;
-	const endWord = () => {
-		if (inWord) words.push(word);
+	let wordStart = 0;
+	const endWord = (end: number) => {
+		if (inWord) {
+			words.push(word);
+			spans?.push([offset + wordStart, offset + end]);
+		}
 		word = "";
 		inWord = false;
 	};
-	const endCommand = () => {
-		endWord();
-		if (words.length > 0) commands.push(words);
+	const endCommand = (end: number, separator: string) => {
+		endWord(end);
+		if (words.length > 0) commands.push({ words, spans, separator });
 		words = [];
+		if (track) spans = [];
 	};
 	for (let i = 0; i < command.length; i++) {
+		if (!inWord) wordStart = i;
 		const c = command[i];
 		if (c === "'") {
 			const end = command.indexOf("'", i + 1);
@@ -143,21 +164,22 @@ function simpleCommands(command: string): string[][] {
 			}
 			i++;
 		} else if (c === ";" || c === "&" || c === "|" || c === "\n" || c === "(" || c === ")" || c === "`") {
-			endCommand();
+			endCommand(i, c);
 		} else if (c === "$" && command[i + 1] === "(") {
-			endCommand();
+			endCommand(i, "$(");
 			i++;
 		} else if (c === " " || c === "\t") {
-			endWord();
+			endWord(i);
 		} else if (c === "#" && !inWord) {
+			const start = i;
 			while (i < command.length && command[i] !== "\n") i++;
-			endCommand();
+			endCommand(start, "#");
 		} else {
 			word += c;
 			inWord = true;
 		}
 	}
-	endCommand();
+	endCommand(command.length, "");
 	return commands;
 }
 
@@ -166,7 +188,8 @@ const SHELL_KEYWORDS = ["if", "then", "else", "elif", "while", "until", "do", "!
 /** Returns the denied program of one simple command, or undefined. env holds the variables
  * exported before it; niced is whether an enclosing command already runs under nice.
  */
-function deniedProgram(words: string[], depth: number, exported: Record<string, string>, outerNiced: boolean): string | undefined {
+function deniedProgram(command: CompileCommand, depth: number, exported: Record<string, string>, outerNiced: boolean, caseStart: number, scope?: BashRoleScope): CompileCandidate | undefined {
+	const { words, spans, separator } = command;
 	const env = { ...exported };
 	let niced = outerNiced;
 	let i = 0;
@@ -214,7 +237,14 @@ function deniedProgram(words: string[], depth: number, exported: Record<string, 
 		}
 		if (SHELLS.includes(name)) {
 			const flag = words.findIndex((a, k) => k > i && /^-[a-z]*c[a-z]*$/.test(a));
-			if (flag > 0 && flag + 1 < words.length && depth < 4) return localCompileProgram(words[flag + 1], depth + 1, env, niced);
+			if (depth >= 4) return undefined;
+			const operand = spans?.[flag + 1];
+			const child = operand === undefined ? undefined : scope?.children.get(operand[0]);
+			const source = words[flag + 1];
+			if (flag > 0 && source !== undefined) {
+				const nested = child !== undefined && child.end === operand?.[1] && child.scope.source === source ? child.scope : undefined;
+				return localCompileProgram(source, depth + 1, env, niced, nested);
+			}
 			return undefined;
 		}
 		let program: string | undefined;
@@ -223,30 +253,139 @@ function deniedProgram(words: string[], depth: number, exported: Record<string, 
 		else if (name === "cmake" && words.slice(i + 1).some((a) => a === "--build" || a === "--install")) program = "cmake --build";
 		if (program === undefined || (compiler === undefined && remoteDistcc(env, niced, name))) return undefined;
 		if (compiler !== undefined && C_CAPABLE_COMPILERS.includes(compiler) && nativeCompilerInputs(words, i + 1)) return undefined;
-		return program;
+		const span = spans?.[i];
+		if (words.length === 1 && span !== undefined && scope?.patterns.get(span[0]) === span[1]) return undefined;
+		return { program, probe: caseStart >= 0 && span !== undefined && span[0] > caseStart && words.length === 1 && (separator === "|" || separator === ")") };
 	}
 	return undefined;
 }
 
-function localCompileProgram(command: string, depth: number, inherited: Record<string, string>, niced: boolean): string | undefined {
+/** Merges legacy scanning with parsed calls hidden by shell syntax or quotes. */
+function commandsInScope(command: string, scope: BashRoleScope | undefined, probe: boolean): CompileCommand[] {
+	const commands = simpleCommands(command, scope !== undefined || probe);
+	if (scope === undefined) return commands;
+	const covered = new Set(commands.map((item) => item.spans![0][0]));
+	for (const [start, end] of scope.calls) {
+		if (covered.has(start)) continue;
+		for (const projected of simpleCommands(command.slice(start, end), true, start)) {
+			projected.projected = true;
+			commands.push(projected);
+		}
+	}
+	return commands.sort((a, b) => a.spans![0][0] - b.spans![0][0]);
+}
+
+function localCompileProgram(command: string, depth: number, inherited: Record<string, string>, niced: boolean, scope?: BashRoleScope): CompileCandidate | undefined {
 	const exported = { ...inherited };
-	for (const words of simpleCommands(command)) {
+	// This is only a spawn filter. Only the parser can certify the role.
+	const caseStart = command.search(/(?:^|[\s;(])case[\t ]/);
+	for (const item of commandsInScope(command, scope, caseStart >= 0)) {
+		const { words } = item;
 		if (words[0] === "export") {
+			// A projected call may execute in a substitution's environment.
+			// Only the existing scan may establish exports for later commands.
+			if (item.projected) continue;
 			for (const word of words.slice(1)) {
 				const assignment = ASSIGNMENT.exec(word);
 				if (assignment) exported[assignment[1]] = assignment[2];
 			}
 			continue;
 		}
-		const program = deniedProgram(words, depth, exported, niced);
-		if (program !== undefined) return program;
+		const candidate = deniedProgram(item, depth, exported, niced, caseStart, scope);
+		if (candidate !== undefined) return candidate;
 	}
 	return undefined;
 }
 
+/** Baseline TypeScript decision; only a plausible passive case word merits parser work. */
+export function localCompileCandidate(command: string): CompileCandidate | undefined {
+	return localCompileProgram(withoutHereDocuments(command), 0, {}, false);
+}
+
+/** Formats both the baseline and refined TypeScript veto identically. */
+export function localCompileReason(program: string): string {
+	return `ECI_LOCAL_COMPILE_DENIED: \`${program}\` is a C++ compiler or a build not established as native C. ${LOCAL_COMPILE_HATCH}`;
+}
+
 /** Returns the denial reason for a recognized local compile not established as native C, or undefined. */
 export function localCompileDenial(command: string): string | undefined {
-	const program = localCompileProgram(withoutHereDocuments(command), 0, {}, false);
-	if (program === undefined) return undefined;
-	return `ECI_LOCAL_COMPILE_DENIED: \`${program}\` is a C++ compiler or a build not established as native C. ${LOCAL_COMPILE_HATCH}`;
+	const candidate = localCompileCandidate(command);
+	return candidate === undefined ? undefined : localCompileReason(candidate.program);
+}
+
+function exactRecord(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value) &&
+		Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+/** Validates parser byte ranges and binds them to the exact corresponding JS source. */
+function decodeScope(value: unknown, depth: number): BashRoleScope | undefined {
+	if (!exactRecord(value, ["source", "patterns", "calls", "children"]) || typeof value.source !== "string" ||
+		!Array.isArray(value.patterns) || !Array.isArray(value.calls) || !Array.isArray(value.children) || depth > 4) return undefined;
+	const { source } = value;
+	const boundaries = new Map<number, number>([[0, 0]]);
+	let bytes = 0;
+	let units = 0;
+	for (const rune of source) {
+		bytes += Buffer.byteLength(rune);
+		units += rune.length;
+		boundaries.set(bytes, units);
+	}
+	const decodeSpan = (span: unknown): SourceSpan | undefined => {
+		if (!Array.isArray(span) || span.length !== 2 || !Number.isInteger(span[0]) || !Number.isInteger(span[1])) return undefined;
+		const start = boundaries.get(span[0]);
+		const end = boundaries.get(span[1]);
+		return start !== undefined && end !== undefined && start < end ? [start, end] : undefined;
+	};
+	const patterns = new Map<number, number>();
+	const calls: SourceSpan[] = [];
+	const children = new Map<number, { end: number; scope: BashRoleScope }>();
+	let previous = 0;
+	for (const pattern of value.patterns) {
+		const span = decodeSpan(pattern);
+		if (!span || span[0] < previous) return undefined;
+		patterns.set(span[0], span[1]);
+		previous = span[1];
+	}
+	previous = -1;
+	const operands = new Map<number, number>();
+	for (const call of value.calls) {
+		if (!exactRecord(call, ["span", "argv"]) || !Array.isArray(call.argv) || call.argv.length === 0) return undefined;
+		const span = decodeSpan(call.span);
+		if (!span || span[0] <= previous) return undefined;
+		let wordEnd = span[0];
+		for (const arg of call.argv) {
+			const word = decodeSpan(arg);
+			if (!word || word[0] < wordEnd || word[1] > span[1]) return undefined;
+			operands.set(word[0], word[1]);
+			wordEnd = word[1];
+		}
+		calls.push(span);
+		previous = span[0];
+	}
+	previous = 0;
+	for (const child of value.children) {
+		if (!exactRecord(child, ["anchor", "scope"])) return undefined;
+		const span = decodeSpan(child.anchor);
+		if (!span || span[0] < previous || operands.get(span[0]) !== span[1]) return undefined;
+		const scope = decodeScope(child.scope, depth + 1);
+		if (!scope) return undefined;
+		children.set(span[0], { end: span[1], scope });
+		previous = span[1];
+	}
+	return { source, patterns, calls, children };
+}
+
+/** Retains the baseline veto unless a current, complete, source-bound role reply refines it. */
+export function refineLocalCompile(command: string, baseline: CompileCandidate, reply: string): CompileCandidate | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(reply);
+	} catch {
+		return baseline;
+	}
+	if (!exactRecord(parsed, ["kind", "complete", "scope"]) || parsed.kind !== BASH_ROLES_VERSION || parsed.complete !== true) return baseline;
+	const scope = decodeScope(parsed.scope, 0);
+	if (!scope || scope.source !== command || withoutHereDocuments(command) !== command) return baseline;
+	return localCompileProgram(command, 0, {}, false, scope);
 }

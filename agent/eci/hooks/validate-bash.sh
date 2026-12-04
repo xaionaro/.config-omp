@@ -23,11 +23,16 @@ case "${HOME:-}" in
   /*) ;;
   *) hook_unavailable "HOME must be absolute; set HOME to the account's absolute home directory and retry" ;;
 esac
+case "$#:${1:-}" in
+  0:) planner_mode=--hook ;;
+  1:--bash-roles-v1) planner_mode=--bash-roles-v1 ;;
+  *) hook_unavailable "unsupported validator selector" ;;
+esac
 umask 077
 output_file="$(mktemp "${TMPDIR:-/tmp}/eci-bash-gate.XXXXXXXX")" ||
   hook_unavailable "cannot create a private decision file in ${TMPDIR:-/tmp}; set TMPDIR to a writable directory you own and retry"
 trap 'rm -f -- "$output_file"' EXIT
-if eci_runtime_verexec eci-command-plan - -- --hook >"$output_file"; then
+if eci_runtime_verexec eci-command-plan - -- "$planner_mode" >"$output_file"; then
   cat -- "$output_file" || hook_unavailable "cannot deliver the planner decision; run the hook with stdout connected to a pipe or file the caller reads, then retry"
   exit 0
 else

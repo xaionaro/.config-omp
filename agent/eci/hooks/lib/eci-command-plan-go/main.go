@@ -2,17 +2,35 @@
 package main
 
 import (
+	"io"
 	"os"
 
 	"github.com/xaionaro-go/eci-command-plan/plan"
 )
 
-// main selects the callback envelope or the existing planner request protocol.
+// main selects the process protocol and reports its status to the caller.
 //
-// Example: --hook consumes one PreToolUse callback; no arguments use the planner.
+// Example: --hook consumes one PreToolUse callback.
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "--hook" {
-		os.Exit(plan.RunHook(os.Stdin, os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+// run routes the fixed private parser selector separately from ordinary plans.
+//
+// Example: --bash-roles-v1 asks only for complete source roles.
+func run(
+	args []string,
+	input io.Reader,
+	output io.Writer,
+	diagnostics io.Writer,
+) int {
+	if len(args) == 1 {
+		switch args[0] {
+		case "--hook":
+			return plan.RunHook(input, output, diagnostics)
+		case "--bash-roles-v1":
+			return plan.RunBashRoles(input, output)
+		}
 	}
-	os.Exit(plan.Run(os.Stdin, os.Stdout))
+	return plan.Run(input, output)
 }

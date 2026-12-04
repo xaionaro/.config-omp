@@ -44,6 +44,7 @@ type ShellCommandRecord struct {
 type shellPayload struct {
 	command        string
 	commandDynamic bool
+	commandIndex   int
 	launchState    *shellExpansionState
 	argv           []shellArgument
 	arguments      []shellArgument
@@ -1515,7 +1516,7 @@ func literalShellInvocation(argv []shellArgument) shellPayload {
 		if index >= len(argv) || !argv[index].singleField() {
 			return shellPayload{handled: true, incomplete: true}
 		}
-		return shellPayload{command: argv[index].Value, commandDynamic: !argv[index].Literal, launchState: &expansion, handled: true}
+		return shellPayload{command: argv[index].Value, commandDynamic: !argv[index].Literal, commandIndex: index, launchState: &expansion, handled: true}
 	}
 	if !stdinMode && index < len(argv) && argv[index].Value != "-" {
 		return shellPayload{}
