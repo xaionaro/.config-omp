@@ -106,7 +106,8 @@ func createClaimedCommandCgroup(
 	return view.finishMemoryAdmission(ctx, candidate, demand.strict(), admissionErr)
 }
 
-// finishMemoryAdmission classifies the sample and verifies the candidate before admission.
+// finishMemoryAdmission returns the sample error or current context error,
+// unless candidate revalidation fails after strict success or capacity refusal.
 //
 // Example: candidate drift invalidates a capacity refusal but cannot mask a fatal sampling error.
 func (view memoryHostView) finishMemoryAdmission(
@@ -115,11 +116,11 @@ func (view memoryHostView) finishMemoryAdmission(
 	strict bool,
 	admissionErr error,
 ) error {
-	var refusal *memoryAdmissionRefusal
-	if admissionErr != nil && !errors.As(admissionErr, &refusal) {
-		return admissionErr
-	}
 	if strict {
+		var refusal *memoryAdmissionRefusal
+		if admissionErr != nil && !errors.As(admissionErr, &refusal) {
+			return admissionErr
+		}
 		gone, err := view.revalidateMemoryClaim(candidate)
 		if err != nil {
 			return err

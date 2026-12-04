@@ -103,9 +103,10 @@ func (s memoryClaimSample) bracket(
 	return bracket
 }
 
-// memoryAncestorSample holds a finite ancestor’s raw limits, charges and cache counters.
+// memoryAncestorSample holds the effective finite limit, current charges, and
+// cache counters sampled only in stock mode.
 //
-// Example: memory.stat reclaim candidates are discounted after subtracting peer cache.
+// Example: stock discounts sampled cache after excluding peer cache.
 type memoryAncestorSample struct {
 	Bound cgroupMemoryBound
 	Stat  memoryAccountingStat
@@ -561,9 +562,11 @@ func sampleProtectedCache(
 	return nil
 }
 
-// sampleMemoryClaim reads current charges and stats from one peer.
+// sampleMemoryClaim reads a peer's current charges and memory.stat. Stock uses
+// a zero sample for missing inputs; strict treats missing inputs on a live
+// directory as errors.
 //
-// Example: a disappearing controller file yields no resident credit for this pass.
+// Example: strict returns a zero sample when a missing input's directory is also gone.
 func sampleMemoryClaim(
 	view memoryHostView,
 	claim memoryClaim,
