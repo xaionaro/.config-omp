@@ -11,10 +11,44 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMemoryReserveIdentitySource(t *testing.T) {
+	t.Parallel()
+	view := memoryHostView{Source: fstest.MapFS{
+		"proc/meminfo":         {Data: []byte("MemAvailable: 4 kB\n")},
+		"outer/memory.max":     {Data: []byte("4096")},
+		"outer/memory.high":    {Data: []byte("max")},
+		"outer/memory.current": {Data: []byte("0")},
+	}}
+	err := checkCommandMemory(t.Context(), view, memoryTopology{Ancestors: []string{"/outer"}}, "", 0, memoryDemand{Cap: 1, Reserve: 1})
+	require.ErrorContains(t, err, "unsupported cgroup identity source")
+	require.ErrorContains(t, err, "/outer")
+	require.NotErrorIs(t, err, errMemoryCapacity)
+}
+
+func TestMemoryReservePeerIdentityReplacement(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	const peer = "/peer"
+	writeMemorySample(t, root, peer+"/memory.max", "4096")
+	view := memoryHostView{Source: os.DirFS(root)}
+	identity, err := view.memoryGroupInfo(peer)
+	require.NoError(t, err)
+	claim := memoryClaim{Path: peer, Cap: 4096, Identity: identity}
+	gone, err := view.revalidateMemoryClaim(claim)
+	require.NoError(t, err)
+	require.False(t, gone)
+	require.NoError(t, os.Rename(filepath.Join(root, peer), filepath.Join(root, "original")))
+	writeMemorySample(t, root, peer+"/memory.max", "4096")
+	gone, err = view.revalidateMemoryClaim(claim)
+	require.ErrorContains(t, err, "cgroup changed at "+peer)
+	require.False(t, gone)
+}
 
 func TestMemoryReserveNoReclaim(t *testing.T) {
 	t.Parallel()

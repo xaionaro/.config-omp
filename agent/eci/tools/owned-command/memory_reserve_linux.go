@@ -2,8 +2,6 @@ package main
 
 import (
 	"fmt"
-	"io/fs"
-	"os"
 	"strconv"
 	"time"
 )
@@ -69,66 +67,4 @@ type commandMemoryRequest struct {
 // Example: a reserve requires a workload cap and no positive wait.
 func (r commandMemoryRequest) valid() bool {
 	return validMemoryWait(r.Wait, r.Cap) && (!r.strict() || (r.Cap != 0 && r.Wait == 0))
-}
-
-// memoryGroupInfo reads a cgroup directory identity from the sampling view.
-//
-// Example: a peer recreated at the same path can have a different identity.
-func (v memoryHostView) memoryGroupInfo(path string) (fs.FileInfo, error) {
-	info, err := fs.Stat(v.Source, hostMemoryFSPath(path))
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("memory admission cgroup %s is not a directory", path)
-	}
-	return info, nil
-}
-
-// revalidateMemoryClaim checks the observed cap and directory identity after sampling.
-//
-// Example: an observed peer removal keeps the full-cap debit; a live changed peer cannot admit.
-func (v memoryHostView) revalidateMemoryClaim(claim memoryClaim) (gone bool, err error) {
-	capBytes, finite, readErr := v.readMemoryControl(claim.Path, memoryMaxFile, memoryLimitControl)
-	if readErr != nil && !isGoneMemoryCgroup(readErr) {
-		return false, readErr
-	}
-	if readErr == nil && (!finite || capBytes != claim.Cap) {
-		return false, fmt.Errorf("memory admission cap changed at %s", claim.Path)
-	}
-	info, err := v.memoryGroupInfo(claim.Path)
-	switch {
-	case isGoneMemoryCgroup(err):
-		return true, nil
-	case err != nil:
-		return false, err
-	case readErr != nil:
-		return false, readErr
-	case !os.SameFile(claim.Identity, info):
-		return false, fmt.Errorf("memory admission cgroup changed at %s", claim.Path)
-	default:
-		return false, nil
-	}
-}
-
-// missingMemoryGroupInput treats a missing input on a live cgroup as a read fault in strict mode.
-//
-// Example: a vanished directory supplies no resident credit and retains its full cap.
-func (v memoryHostView) missingMemoryGroupInput(
-	path string,
-	strict bool,
-	readErr error,
-) error {
-	if !strict {
-		return nil
-	}
-	_, err := v.memoryGroupInfo(path)
-	switch {
-	case isGoneMemoryCgroup(err):
-		return nil
-	case err != nil:
-		return err
-	default:
-		return readErr
-	}
 }

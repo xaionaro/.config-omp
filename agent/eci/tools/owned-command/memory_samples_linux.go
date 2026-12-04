@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -146,7 +145,7 @@ func checkCommandMemory(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var identity fs.FileInfo
+		var identity memoryGroupIdentity
 		if strict {
 			identity, err = view.memoryGroupInfo(path)
 			if err != nil {
@@ -593,6 +592,54 @@ func sampleMemoryClaim(
 	return sample, nil
 }
 
+// revalidateMemoryClaim checks the observed cap and directory identity after sampling.
+//
+// Example: an observed peer removal keeps the full-cap debit; a changed peer cannot admit.
+func (v memoryHostView) revalidateMemoryClaim(claim memoryClaim) (gone bool, err error) {
+	capBytes, finite, readErr := v.readMemoryControl(claim.Path, memoryMaxFile, memoryLimitControl)
+	if readErr != nil && !isGoneMemoryCgroup(readErr) {
+		return false, readErr
+	}
+	if readErr == nil && (!finite || capBytes != claim.Cap) {
+		return false, fmt.Errorf("memory admission cap changed at %s", claim.Path)
+	}
+	info, err := v.memoryGroupInfo(claim.Path)
+	switch {
+	case isGoneMemoryCgroup(err):
+		return true, nil
+	case err != nil:
+		return false, err
+	case readErr != nil:
+		return false, readErr
+	case !claim.Identity.matches(info):
+		return false, fmt.Errorf("memory admission cgroup changed at %s", claim.Path)
+	default:
+		return false, nil
+	}
+}
+
+// missingMemoryGroupInput treats a missing input on a live cgroup as a read fault in strict mode.
+//
+// Example: a vanished directory supplies no resident credit and retains its full cap.
+func (v memoryHostView) missingMemoryGroupInput(
+	path string,
+	strict bool,
+	readErr error,
+) error {
+	if !strict {
+		return nil
+	}
+	_, err := v.memoryGroupDirectory(path)
+	switch {
+	case isGoneMemoryCgroup(err):
+		return nil
+	case err != nil:
+		return err
+	default:
+		return readErr
+	}
+}
+
 // memoryCeiling records both controls, including currently unlimited controls.
 //
 // Example: a crossed max/high update cannot pass revalidation just because the sampled minima agree.
@@ -631,7 +678,7 @@ func (c memoryCeiling) limit() (MemoryBytes, bool) {
 //
 // Example: an ancestor initially sampled as unlimited is rechecked too.
 type memoryCeilingSample struct {
-	Identity fs.FileInfo
+	Identity memoryGroupIdentity
 	Ceiling  memoryCeiling
 }
 
@@ -650,13 +697,14 @@ func (s memoryCeilingSample) revalidate(
 	if err != nil {
 		return err
 	}
-	if ceiling != s.Ceiling || !os.SameFile(s.Identity, info) {
+	if ceiling != s.Ceiling || !s.Identity.matches(info) {
 		return fmt.Errorf("memory admission ceiling or cgroup changed at %s", path)
 	}
 	return nil
 }
 
-// sampleMemoryAncestor reads the effective finite limit, current charges and cache counters.
+// sampleMemoryAncestor derives the finite limit from the supplied ceiling, reads
+// current charges, and reads cache counters only for stock admission.
 //
 // Example: if both limit controls are unlimited, finite is false.
 func sampleMemoryAncestor(

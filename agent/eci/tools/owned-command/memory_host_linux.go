@@ -7,6 +7,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -67,7 +68,7 @@ type memoryControlKind uint8
 
 // memoryHostView reads the absolute procfs and cgroup paths in one host view.
 //
-// Example: production supplies os.DirFS("/"); tests can use fstest.MapFS.
+// Example: production uses os.DirFS("/"); stock fixtures may use fstest.MapFS.
 type memoryHostView struct {
 	Source fs.FS
 }
@@ -88,6 +89,50 @@ func hostMemoryFSPath(absolute string) string {
 		return "."
 	}
 	return relative
+}
+
+// memoryGroupDirectory verifies that a cgroup path names an existing directory.
+//
+// Example: liveness checks do not need filesystem identity metadata.
+func (v memoryHostView) memoryGroupDirectory(path string) (fs.FileInfo, error) {
+	info, err := fs.Stat(v.Source, hostMemoryFSPath(path))
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("memory admission cgroup %s is not a directory", path)
+	}
+	return info, nil
+}
+
+// memoryGroupIdentity identifies a cgroup by its Linux device and inode.
+//
+// Example: a peer recreated at the same path can have a different identity.
+type memoryGroupIdentity struct {
+	Device uint64
+	Inode  uint64
+}
+
+// memoryGroupInfo reads the OS identity required by strict admission.
+//
+// Example: a synthetic directory without Linux stat metadata cannot establish identity.
+func (v memoryHostView) memoryGroupInfo(path string) (memoryGroupIdentity, error) {
+	info, err := v.memoryGroupDirectory(path)
+	if err != nil {
+		return memoryGroupIdentity{}, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return memoryGroupIdentity{}, fmt.Errorf("unsupported cgroup identity source at %s: Linux stat metadata required", path)
+	}
+	return memoryGroupIdentity{Device: uint64(stat.Dev), Inode: stat.Ino}, nil
+}
+
+// matches reports whether two observations identify the same Linux directory.
+//
+// Example: matching paths with different inodes indicate replacement.
+func (id memoryGroupIdentity) matches(other memoryGroupIdentity) bool {
+	return id == other
 }
 
 // readMemoryControl reads a numeric control or its kind-specific maximum marker.

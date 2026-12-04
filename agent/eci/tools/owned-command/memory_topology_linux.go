@@ -36,7 +36,7 @@ type memoryTopology struct {
 type memoryClaim struct {
 	Path     string
 	Cap      MemoryBytes
-	Identity fs.FileInfo
+	Identity memoryGroupIdentity
 }
 
 // memoryTopologyWalker accumulates claims and protections in preorder.
@@ -125,14 +125,18 @@ func (w *memoryTopologyWalker) record(path string) error {
 	if path == w.root || path == w.command {
 		return nil
 	}
-	var observation memoryDiscovery
-	protected, err := w.readProtection(path, &observation)
+	var strictObservation memoryDiscovery
+	var observation *memoryDiscovery
+	if w.strict {
+		observation = &strictObservation
+	}
+	protected, err := w.readProtection(path, observation)
 	if err != nil {
 		return err
 	}
 	var claim memoryClaim
 	if filepath.Base(path) == commandLeaf && isOwnedCommandScope(filepath.Base(filepath.Dir(path))) {
-		claim, err = w.readClaim(path, &observation)
+		claim, err = w.readClaim(path, observation)
 		if isGoneMemoryCgroup(err) {
 			return nil
 		}
@@ -140,7 +144,7 @@ func (w *memoryTopologyWalker) record(path string) error {
 			return err
 		}
 	}
-	if w.strict {
+	if observation != nil {
 		present, err := observation.presentAt(w.View, path)
 		if err != nil || !present {
 			return err
@@ -169,9 +173,11 @@ type memoryDiscovery struct {
 func (o *memoryDiscovery) observe(err error) error {
 	switch {
 	case err == nil:
-		o.Present = true
+		if o != nil {
+			o.Present = true
+		}
 	case isGoneMemoryCgroup(err):
-		if o.Missing == nil {
+		if o != nil && o.Missing == nil {
 			o.Missing = err
 		}
 	default:
@@ -190,7 +196,7 @@ func (o memoryDiscovery) presentAt(
 	if o.Missing == nil {
 		return true, nil
 	}
-	_, err := view.memoryGroupInfo(path)
+	_, err := view.memoryGroupDirectory(path)
 	switch {
 	case isGoneMemoryCgroup(err):
 		return false, nil
@@ -217,8 +223,8 @@ func (w *memoryTopologyWalker) readClaim(
 	path string,
 	observation *memoryDiscovery,
 ) (memoryClaim, error) {
-	var identity fs.FileInfo
-	if w.strict {
+	var identity memoryGroupIdentity
+	if observation != nil && observation.Missing == nil {
 		var err error
 		identity, err = w.View.memoryGroupInfo(path)
 		if err != nil {
