@@ -87,12 +87,12 @@ func TestMemoryZoneLow(t *testing.T) {
 func TestMemoryAccountingStat(t *testing.T) {
 	t.Parallel()
 	input := "anon 24\nactive_anon 10\ninactive_anon 20\nfile 600\nactive_file 7\ninactive_file 13\nslab_reclaimable 9\nfile_dirty 3\nfile_writeback 4\n"
-	stat, err := parseMemoryAccountingStat(input)
+	stat, err := parseMemoryAccountingStat(input, memoryStatStock)
 	require.NoError(t, err)
 	require.Equal(t, memoryAccountingStat{Anon: 24, AnonLRU: 30, File: 20, Slab: 9, Dirty: 3, Writeback: 4}, stat)
 
 	for _, malformed := range []string{input + "active_anon 0\n", input + "slab_reclaimable bad\n", "active_anon 30\n"} {
-		_, err := parseMemoryAccountingStat(malformed)
+		_, err := parseMemoryAccountingStat(malformed, memoryStatStock)
 		require.Error(t, err)
 	}
 }

@@ -529,6 +529,10 @@ func sampleProtectedCache(
 	paths []string,
 	strict bool,
 ) error {
+	counters := memoryStatStock
+	if strict {
+		counters = memoryStatCache
+	}
 	for _, path := range paths {
 		if _, exists := cache[path]; exists {
 			continue
@@ -536,7 +540,7 @@ func sampleProtectedCache(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		stat, err := sampleMemoryStat(view, path)
+		stat, err := sampleMemoryStat(view, path, counters)
 		switch {
 		case isGoneMemoryCgroup(err):
 			if err := view.missingMemoryGroupInput(path, strict, err); err != nil {
@@ -567,19 +571,26 @@ func sampleMemoryClaim(
 	case err != nil:
 		return memoryClaimSample{}, err
 	}
-	stat, err := sampleMemoryStat(view, claim.Path)
+	counters := memoryStatStock
+	if strict {
+		counters = memoryStatResident
+	}
+	stat, err := sampleMemoryStat(view, claim.Path, counters)
 	switch {
 	case isGoneMemoryCgroup(err):
 		return memoryClaimSample{}, view.missingMemoryGroupInput(claim.Path, strict, err)
 	case err != nil:
 		return memoryClaimSample{}, err
 	}
-	return memoryClaimSample{
+	sample := memoryClaimSample{
 		Current:     current,
 		ResidentLRU: stat.residentLRU(current, claim.Cap),
-		Release:     min(stat.Anon, current),
 		Cache:       memoryCacheSample{File: stat.File, Slab: stat.Slab},
-	}, nil
+	}
+	if !strict {
+		sample.Release = min(stat.Anon, current)
+	}
+	return sample, nil
 }
 
 // sampleMemoryAncestor reads the effective finite limit, current charges and cache counters.
@@ -599,14 +610,14 @@ func sampleMemoryAncestor(
 	if err != nil {
 		return memoryAncestorSample{}, false, err
 	}
-	if strict {
-		return memoryAncestorSample{Bound: cgroupMemoryBound{Path: path, Limit: limit, Current: current}}, true, nil
+	sample.Bound = cgroupMemoryBound{Path: path, Limit: limit, Current: current}
+	if !strict {
+		sample.Stat, err = sampleMemoryStat(view, path, memoryStatStock)
+		if err != nil {
+			return memoryAncestorSample{}, false, err
+		}
 	}
-	stat, err := sampleMemoryStat(view, path)
-	if err != nil {
-		return memoryAncestorSample{}, false, err
-	}
-	return memoryAncestorSample{Bound: cgroupMemoryBound{Path: path, Limit: limit, Current: current}, Stat: stat}, true, nil
+	return sample, true, nil
 }
 
 // sampleHostMemory reads the host aggregate and the low watermark needed by ancestor estimates.
@@ -642,13 +653,14 @@ func sampleHostMemory(
 func sampleMemoryStat(
 	view memoryHostView,
 	path string,
+	counters memoryStatCounters,
 ) (memoryAccountingStat, error) {
 	file := filepath.Join(path, memoryStatFile)
 	data, err := view.readFile(file)
 	if err != nil {
 		return memoryAccountingStat{}, err
 	}
-	stat, err := parseMemoryAccountingStat(string(data))
+	stat, err := parseMemoryAccountingStat(string(data), counters)
 	if err != nil {
 		return memoryAccountingStat{}, fmt.Errorf("%s: %w", file, err)
 	}

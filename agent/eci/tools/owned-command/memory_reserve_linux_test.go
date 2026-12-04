@@ -1,13 +1,16 @@
 package main
 
 import (
+	"encoding/json"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,34 +99,160 @@ func TestMemoryReserveFailsOnMissingLiveProtectedSample(t *testing.T) {
 	require.NoError(t, check(), "a positively vanished protection root does not supply cache")
 }
 
-type driftingCeilingFS struct {
+// memoryReserveSequence scripts per-file changes between admission reads.
+type memoryReserveSequence struct {
 	fs.FS
-	reads int
+	values map[string][]string
+	gone   string
 }
 
-func (s *driftingCeilingFS) ReadFile(name string) ([]byte, error) {
-	if name == "outer/memory.max" {
-		s.reads++
-		if s.reads > 1 {
-			return []byte("100\n"), nil
-		}
+func (s *memoryReserveSequence) ReadFile(name string) ([]byte, error) {
+	values := s.values[name]
+	if len(values) == 0 {
+		return fs.ReadFile(s.FS, name)
 	}
-	return fs.ReadFile(s.FS, name)
+	if len(values) > 1 {
+		s.values[name] = values[1:]
+	}
+	if values[0] == "" {
+		return nil, fs.ErrNotExist
+	}
+	return []byte(values[0]), nil
+}
+
+func (s *memoryReserveSequence) Stat(name string) (fs.FileInfo, error) {
+	if name == s.gone && s.values[name+"/memory.current"][0] == "" {
+		return nil, fs.ErrNotExist
+	}
+	return fs.Stat(s.FS, name)
 }
 
 func TestMemoryReserveRejectsObservedCeilingDrift(t *testing.T) {
 	t.Parallel()
-	for _, first := range []string{"200\n", "max\n"} {
-		t.Run(first, func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		max, high []string
+		wantDrift bool
+	}{
+		{"stable", []string{"200"}, []string{"100"}, false},
+		{"same minimum, different controls", []string{"200", "100"}, []string{"100", "200"}, true},
+		{"unlimited to finite", []string{"max", "100"}, []string{"max"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			writeMemorySample(t, root, "/proc/meminfo", "MemAvailable: 4 kB\n")
-			writeMemorySample(t, root, "/outer/memory.max", first)
-			writeMemorySample(t, root, "/outer/memory.high", first)
 			writeMemorySample(t, root, "/outer/memory.current", "0\n")
-			source := &driftingCeilingFS{FS: os.DirFS(root)}
-			err := checkCommandMemory(t.Context(), memoryHostView{Source: source}, memoryTopology{Ancestors: []string{"/outer"}}, "", 0, memoryDemand{Cap: 100, Reserve: 1})
-			require.Error(t, err)
-			require.NotErrorIs(t, err, errMemoryCapacity)
+			source := &memoryReserveSequence{FS: os.DirFS(root), values: map[string][]string{
+				"outer/memory.max": tc.max, "outer/memory.high": tc.high,
+			}}
+			err := checkCommandMemory(t.Context(), memoryHostView{Source: source}, memoryTopology{Ancestors: []string{"/outer"}}, "", 0, memoryDemand{Cap: 99, Reserve: 1})
+			if tc.wantDrift {
+				require.Error(t, err)
+				require.NotErrorIs(t, err, errMemoryCapacity)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestMemoryReservePeerBracket(t *testing.T) {
+	t.Parallel()
+	const peer = "/peer"
+	for _, tc := range []struct {
+		name             string
+		current, caps    []string
+		gone             bool
+		wantCapacity     bool
+		wantGuardFailure bool
+	}{
+		{"stable fit", []string{"900"}, []string{"1000"}, false, false, false},
+		{"larger growth first", []string{"400", "900"}, []string{"1000"}, false, true, false},
+		{"larger growth last", []string{"900", "400"}, []string{"1000"}, false, true, false},
+		{"vanished at second edge", []string{"900", ""}, []string{"1000"}, true, true, false},
+		{"live peer missing cap", []string{"900"}, []string{"1000", ""}, false, false, true},
+		{"live peer changed cap", []string{"900"}, []string{"1000", "1001"}, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeMemorySample(t, root, "/proc/meminfo", "MemAvailable: 4 kB\n")
+			writeMemorySample(t, root, peer+"/memory.stat", memoryFixtureStat(1, 0))
+			source := &memoryReserveSequence{FS: os.DirFS(root), values: map[string][]string{
+				"peer/memory.current": tc.current, "peer/memory.max": tc.caps,
+			}}
+			view := memoryHostView{Source: source}
+			identity, err := view.memoryGroupInfo(peer)
+			require.NoError(t, err)
+			// Discovery reads the first cap; admission revalidates it after sampling both edges.
+			cap, finite, err := view.readMemoryControl(peer, memoryMaxFile, memoryLimitControl)
+			require.NoError(t, err)
+			require.True(t, finite)
+			if tc.gone {
+				source.gone = "peer"
+			}
+			topology := memoryTopology{Claims: []memoryClaim{{Path: peer, Cap: cap, Identity: identity}}}
+			err = checkCommandMemory(t.Context(), view, topology, "", 4096-500, memoryDemand{Cap: 99, Reserve: 1})
+			switch {
+			case tc.wantCapacity:
+				require.ErrorIs(t, err, errMemoryCapacity)
+			case tc.wantGuardFailure:
+				require.Error(t, err)
+				require.NotErrorIs(t, err, errMemoryCapacity)
+			default:
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestMemoryReserveStatInputs(t *testing.T) {
+	t.Parallel()
+	const path = "/sample"
+	const complete = "anon 0\nactive_anon 0\ninactive_anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\nfile_dirty 0\nfile_writeback 0\n"
+	for _, tc := range []struct {
+		name   string
+		peer   bool
+		unused string
+		needed string
+	}{
+		{"peer", true, "file_dirty 0\n", "inactive_anon 0\n"},
+		{"protection", false, "active_anon 0\n", "slab_reclaimable 0\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			write := func(name, contents string) { writeMemorySample(t, root, name, contents) }
+			write("/proc/meminfo", "MemAvailable: 4 kB\n")
+			write("/proc/zoneinfo", "Node 0, zone Normal\n        low 0\n")
+			write(path+"/memory.current", "0\n")
+			write(path+"/memory.max", "1024\n")
+			view := memoryHostView{Source: os.DirFS(root)}
+			identity, err := view.memoryGroupInfo(path)
+			require.NoError(t, err)
+			var topology memoryTopology
+			if tc.peer {
+				topology.Claims = []memoryClaim{{Path: path, Cap: 1024, Identity: identity}}
+			} else {
+				topology.Protected = map[memoryBoundID][]string{hostMemoryBoundID: {path}}
+			}
+			check := func(reserve MemoryBytes) error {
+				return checkCommandMemory(t.Context(), view, topology, "", 0, memoryDemand{Cap: 1, Reserve: reserve})
+			}
+			write(path+"/memory.stat", complete)
+			require.NoError(t, check(0))
+			partial := strings.Replace(complete, tc.unused, "", 1)
+			write(path+"/memory.stat", partial)
+			require.ErrorContains(t, check(0), "incomplete memory.stat")
+			t.Run("unused omitted", func(t *testing.T) {
+				require.NoError(t, check(1))
+			})
+			t.Run("required omitted", func(t *testing.T) {
+				write(path+"/memory.stat", strings.Replace(partial, tc.needed, "", 1))
+				require.ErrorContains(t, check(1), "incomplete memory.stat")
+			})
+			t.Run("required malformed", func(t *testing.T) {
+				write(path+"/memory.stat", strings.Replace(complete, tc.needed, strings.Replace(tc.needed, "0", "bad", 1), 1))
+				require.ErrorContains(t, check(1), "invalid "+strings.Fields(tc.needed)[0]+" counter")
+			})
 		})
 	}
 }
@@ -131,13 +260,25 @@ func TestMemoryReserveRejectsObservedCeilingDrift(t *testing.T) {
 func TestCgroupMemoryReserveRefusal(t *testing.T) {
 	t.Parallel()
 	marker := filepath.Join(t.TempDir(), "started")
-	r, code, output := runGuard(t, "-memory-max", testMemoryLimit, "-memory-reserve-no-reclaim", testAboveHostMemoryLimit, "--", "/usr/bin/touch", marker)
-	require.Equal(t, guardFailure, code, output)
-	require.Equal(t, "memory admission refused", r.Cause, r.Errors)
-	require.Zero(t, r.CommandPID)
-	require.True(t, r.CommandStarted.IsZero())
-	_, err := os.Stat(marker)
-	require.ErrorIs(t, err, os.ErrNotExist)
+	path := filepath.Join(t.TempDir(), "receipt.json")
+	cmd := exec.Command(os.Getenv("GUARD_TEST_BINARY"), "-deadline", "3s", "-receipt", path,
+		"-memory-max", testMemoryLimit, "-memory-reserve-no-reclaim", testAboveHostMemoryLimit, "--", "/usr/bin/touch", marker)
+	output, err := cmd.CombinedOutput()
+	require.NotNil(t, cmd.Process, "%v: %s", err, output)
+	var exit *exec.ExitError
+	if assert.ErrorAs(t, err, &exit, "%s", output) {
+		assert.Equal(t, guardFailure, exit.ExitCode(), "%s", output)
+	}
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var r Receipt
+	require.NoError(t, json.Unmarshal(data, &r))
+	assert.Equal(t, "memory admission refused", r.Cause, r.Errors)
+	assert.Zero(t, r.CommandPID)
+	assert.True(t, r.CommandStarted.IsZero())
+	_, err = os.Stat(marker)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	assertScopeCollected(t, cmd.Process.Pid)
 }
 
 func TestCgroupMemoryReserveInvalidCombinations(t *testing.T) {

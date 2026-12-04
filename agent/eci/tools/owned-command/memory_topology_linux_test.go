@@ -44,6 +44,67 @@ func TestMemoryTopologyClaims(t *testing.T) {
 	require.Empty(t, got.Claims)
 }
 
+func TestMemoryTopologyStrictController(t *testing.T) {
+	t.Parallel()
+	const root = "/cg"
+	const scope = root + "/owned-command-peer.scope"
+	const peer = scope + "/command"
+	const ordinary = root + "/ordinary"
+	for _, tc := range []struct {
+		name        string
+		path        string
+		controllers string
+		controls    map[string]string
+		wantError   string
+		wantHeld    bool
+	}{
+		{"uncapped peer", peer, "pids", nil, "", false},
+		{"enabled peer missing cap", peer, "pids memory", map[string]string{"memory.min": "0", "memory.low": "0"}, peer + "/memory.max", false},
+		{"enabled finite peer", peer, "pids memory", map[string]string{"memory.min": "0", "memory.low": "0", "memory.max": "4096"}, "", true},
+		{"disabled ordinary group", ordinary, "", nil, "", false},
+		{"enabled ordinary group", ordinary, "memory", map[string]string{"memory.min": "0", "memory.low": "0"}, "", false},
+		{"enabled group missing low", ordinary, "memory", map[string]string{"memory.min": "1"}, ordinary + "/memory.low", false},
+		{"enabled group missing min", ordinary, "memory", map[string]string{"memory.low": "0"}, ordinary + "/memory.min", false},
+		{"unknown controller state", ordinary, "-", nil, root + "/cgroup.subtree_control", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := t.TempDir()
+			write := func(path, contents string) { writeMemorySample(t, tree, path, contents) }
+			write("/proc/meminfo", "MemAvailable: 4 kB\n")
+			write(tc.path+"/cgroup.procs", "1234\n")
+			if tc.controllers != "-" {
+				write(filepath.Dir(tc.path)+"/cgroup.subtree_control", tc.controllers)
+			}
+			if tc.path == peer {
+				write(root+"/cgroup.subtree_control", "")
+			}
+			for name, value := range tc.controls {
+				write(tc.path+"/"+name, value)
+			}
+			if tc.wantHeld {
+				write(peer+"/memory.current", "0\n")
+				write(peer+"/memory.stat", memoryFixtureStat(0, 0))
+			}
+			view := memoryHostView{Source: os.DirFS(tree)}
+			got, err := discoverMemoryTopology(t.Context(), view, root, root+"/candidate", true)
+			if tc.wantError != "" {
+				var pathErr *fs.PathError
+				require.ErrorAs(t, err, &pathErr)
+				require.Equal(t, tc.wantError, "/"+pathErr.Path)
+				require.NotErrorIs(t, err, errMemoryCapacity)
+				return
+			}
+			require.NoError(t, err)
+			err = checkCommandMemory(t.Context(), view, got, "", 0, memoryDemand{Cap: 1, Reserve: 1})
+			if tc.wantHeld {
+				require.ErrorIs(t, err, errMemoryCapacity)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestMemoryTopologyGone skips deactivated kernel directories and their claims.
 //
 // Example: a scope removed while the walk opens its command leaf is not discovered.

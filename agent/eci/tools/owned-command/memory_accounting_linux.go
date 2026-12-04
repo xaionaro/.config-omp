@@ -185,66 +185,106 @@ func (s memoryAccountingStat) reclaimCredit(
 	return (file - min(file/2, watermark)).saturatingAdd(slab - min(slab/2, watermark))
 }
 
-// parseMemoryAccountingStat extracts the complete set of counters needed by admission.
+// memoryStatCounters selects the required hierarchical memory.stat inputs.
 //
-// Example: unknown kernel counters are skipped, but missing or duplicate required counters are errors.
-func parseMemoryAccountingStat(input string) (memoryAccountingStat, error) {
+// Example: strict protection samples need file and slab counters, not anonymous memory.
+type memoryStatCounters uint64
+
+const (
+	// memoryStatAnon selects the anonymous release estimate used by stock waits.
+	//
+	// Example: resident shmem may be on the anonymous LRU without belonging to anon.
+	memoryStatAnon memoryStatCounters = 1 << iota
+	// memoryStatActiveAnon selects the active anonymous LRU.
+	//
+	// Example: active shmem is already charged to a peer.
+	memoryStatActiveAnon
+	// memoryStatInactiveAnon selects the inactive anonymous LRU.
+	//
+	// Example: inactive anonymous pages also reduce the peer growth still held.
+	memoryStatInactiveAnon
+	// memoryStatActiveFile selects the active file LRU.
+	//
+	// Example: active file pages contribute to protected cache.
+	memoryStatActiveFile
+	// memoryStatInactiveFile selects the inactive file LRU.
+	//
+	// Example: inactive file pages also contribute to protected cache.
+	memoryStatInactiveFile
+	// memoryStatSlab selects reclaimable slab.
+	//
+	// Example: reclaimable inode objects contribute to protected cache.
+	memoryStatSlab
+	// memoryStatDirty selects dirty file bytes.
+	//
+	// Example: stock ancestor credit discounts dirty file pages.
+	memoryStatDirty
+	// memoryStatWriteback selects file bytes under writeback.
+	//
+	// Example: stock ancestor credit discounts pages under writeback.
+	memoryStatWriteback
+
+	// memoryStatCache selects the file and slab cache counters.
+	//
+	// Example: strict host protection deducts these counters from available memory.
+	memoryStatCache = memoryStatActiveFile | memoryStatInactiveFile | memoryStatSlab
+	// memoryStatResident selects cache and resident anonymous LRU counters.
+	//
+	// Example: a strict peer sample keeps shared cache and remaining growth accounting.
+	memoryStatResident = memoryStatCache | memoryStatActiveAnon | memoryStatInactiveAnon
+	// memoryStatStock selects complete accounting, including estimates unavailable to strict mode.
+	//
+	// Example: stock admission needs reclaim discounts and wait projections.
+	memoryStatStock = memoryStatResident | memoryStatAnon | memoryStatDirty | memoryStatWriteback
+)
+
+// parseMemoryAccountingStat validates and extracts exactly the required counters.
+//
+// Example: a missing or duplicate required counter is an error; unrelated counters are skipped.
+func parseMemoryAccountingStat(
+	input string,
+	required memoryStatCounters,
+) (memoryAccountingStat, error) {
 	var stat memoryAccountingStat
 	var inactiveAnon, inactiveFile MemoryBytes
-	fields := [...]struct {
-		name  string
-		value *MemoryBytes
+	fields := map[string]struct {
+		counter memoryStatCounters
+		value   *MemoryBytes
 	}{
-		{"anon", &stat.Anon},
-		{"active_anon", &stat.AnonLRU},
-		{"inactive_anon", &inactiveAnon},
-		{"active_file", &stat.File},
-		{"inactive_file", &inactiveFile},
-		{"slab_reclaimable", &stat.Slab},
-		{"file_dirty", &stat.Dirty},
-		{"file_writeback", &stat.Writeback},
+		"anon":             {memoryStatAnon, &stat.Anon},
+		"active_anon":      {memoryStatActiveAnon, &stat.AnonLRU},
+		"inactive_anon":    {memoryStatInactiveAnon, &inactiveAnon},
+		"active_file":      {memoryStatActiveFile, &stat.File},
+		"inactive_file":    {memoryStatInactiveFile, &inactiveFile},
+		"slab_reclaimable": {memoryStatSlab, &stat.Slab},
+		"file_dirty":       {memoryStatDirty, &stat.Dirty},
+		"file_writeback":   {memoryStatWriteback, &stat.Writeback},
 	}
-	var seen uint8
+	var seen memoryStatCounters
 	for line := range strings.Lines(input) {
 		key, raw, _ := strings.Cut(line, " ")
-		i := memoryStatFieldIndex(fields[:], key)
-		if i < 0 {
+		field := fields[key]
+		if required&field.counter == 0 {
 			continue
 		}
-		if seen&(1<<i) != 0 {
+		if seen&field.counter != 0 {
 			return memoryAccountingStat{}, fmt.Errorf("duplicate %s counter", key)
 		}
 		value, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
 		if err != nil {
 			return memoryAccountingStat{}, fmt.Errorf("invalid %s counter: %w", key, err)
 		}
-		*fields[i].value = MemoryBytes(value)
-		seen |= 1 << i
+		*field.value = MemoryBytes(value)
+		seen |= field.counter
 	}
-	if seen != (1<<len(fields))-1 {
+	if seen != required {
 		return memoryAccountingStat{}, fmt.Errorf("incomplete memory.stat counters")
 	}
-	stat.AnonLRU = stat.AnonLRU.saturatingAdd(inactiveAnon)
+	if required&memoryStatInactiveAnon != 0 {
+		stat.AnonLRU = stat.AnonLRU.saturatingAdd(inactiveAnon)
+	}
 	stat.File = stat.File.saturatingAdd(inactiveFile)
 	return stat, nil
-}
-
-// memoryStatFieldIndex locates a counter used for admission.
-//
-// Example: unrelated kernel counters are ignored without parsing their values.
-func memoryStatFieldIndex(
-	fields []struct {
-		name  string
-		value *MemoryBytes
-	},
-	key string,
-) int {
-	for i, field := range fields {
-		if field.name == key {
-			return i
-		}
-	}
-	return -1
 }
 
 // parseMemoryZoneLow sums the per-zone low watermarks and converts pages to bytes.

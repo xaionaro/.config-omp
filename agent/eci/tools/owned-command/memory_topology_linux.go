@@ -158,40 +158,70 @@ func (w *memoryTopologyWalker) recordClaim(
 	}
 	limit, finite, err := w.View.readMemoryControl(path, memoryMaxFile, memoryLimitControl)
 	if isGoneMemoryCgroup(err) {
-		if !w.strict {
-			return nil
-		}
-		_, statErr := w.View.memoryGroupInfo(path)
-		if isGoneMemoryCgroup(statErr) {
-			return nil
-		}
-		if statErr != nil {
-			return statErr
-		}
+		return w.missingDiscoveryControl(path, err)
+	}
+	if err != nil {
+		return err
 	}
 	if finite {
 		w.topology.Claims = append(w.topology.Claims, memoryClaim{Path: path, Cap: limit, Identity: identity})
 	}
-	return err
+	return nil
 }
 
-// hasProtection checks both explicit protection controls for a live cgroup.
+// hasProtection checks explicit protection, validating both controls in strict discovery.
 //
-// Example: neither a missing control nor a zero gives reclaim protection.
+// Example: a positive memory.min does not excuse a missing expected memory.low.
 func (w *memoryTopologyWalker) hasProtection(path string) (bool, error) {
+	protected := false
 	for _, name := range [...]string{memoryMinFile, memoryLowFile} {
 		value, _, err := w.View.readMemoryControl(path, name, memoryProtectionControl)
 		if isGoneMemoryCgroup(err) {
+			if err := w.missingDiscoveryControl(path, err); err != nil {
+				return false, err
+			}
 			continue
 		}
 		if err != nil {
 			return false, err
 		}
 		if value != 0 {
-			return true, nil
+			if !w.strict {
+				return true, nil
+			}
+			protected = true
 		}
 	}
-	return false, nil
+	return protected, nil
+}
+
+// missingDiscoveryControl distinguishes controller absence from an incomplete live cgroup.
+//
+// Example: an uncapped peer needs no memory.max if its parent does not distribute memory.
+func (w *memoryTopologyWalker) missingDiscoveryControl(
+	path string,
+	readErr error,
+) error {
+	if !w.strict {
+		return nil
+	}
+	_, err := w.View.memoryGroupInfo(path)
+	switch {
+	case isGoneMemoryCgroup(err):
+		return nil
+	case err != nil:
+		return err
+	}
+
+	// A parent's subtree_control determines which interfaces its children expose.
+	controllers, err := w.View.readFile(filepath.Join(filepath.Dir(path), cgroupSubtreeControlFile))
+	if err != nil {
+		return err
+	}
+	if hasMemoryController(controllers) {
+		return readErr
+	}
+	return nil
 }
 
 // recordProtection distributes a protected cgroup to the applicable bounds.

@@ -99,6 +99,16 @@ if its guard dies. Capacity refusal starts no command and returns status 125
 with receipt `Cause` set to `memory admission refused`, `CommandPID` set to 0,
 and the binding budget in `Errors`. By default it does not wait.
 
+On Linux, `-memory-reserve-no-reclaim BYTES` requires additional sampled
+headroom before launch without changing the workload cap. `BYTES` must be a
+positive exact byte count; it is not rounded. This option requires
+`-memory-max`, cannot be used with `-cancel-pid` or a positive `-memory-wait`,
+and is unsupported on macOS. The verified cap plus the reserve must fit the
+sampled host budget and each finite ancestor budget. In this mode, ancestor
+budgets count no reclaimable cache as extra headroom; the host still uses
+`MemAvailable` with its usual deductions. This does not reserve RAM or
+guarantee protection from external memory pressure.
+
 On Linux, add `-memory-wait DURATION` to a capped launch to wait on a capacity
 refusal. A positive duration opts in; zero disables waiting. The guard waits
 when one or more existing claims could release enough capacity for the new cap
