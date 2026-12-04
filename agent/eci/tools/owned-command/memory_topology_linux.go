@@ -20,8 +20,8 @@ const (
 	memoryLowFile = "memory.low"
 )
 
-// memoryTopology identifies peer claims, enclosing boundaries, and the maximal
-// protected subtrees relevant to ancestor reclaim credit.
+// memoryTopology identifies peer claims, enclosing boundaries, and maximal
+// protected subtrees for the host and, in stock mode, for ancestor reclaim credit.
 //
 // Example: a claim in a different user slice affects host admission only.
 type memoryTopology struct {
@@ -264,7 +264,8 @@ func (w *memoryTopologyWalker) readProtection(
 	return protected, nil
 }
 
-// recordProtection distributes a protected cgroup to the applicable bounds.
+// recordProtection indexes a protected cgroup for the host and, unless host-only,
+// for each enclosing ancestor distinct from the protected cgroup itself.
 //
 // Example: a protected ancestor contributes for the host but not itself.
 func (t *memoryTopology) recordProtection(

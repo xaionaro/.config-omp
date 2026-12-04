@@ -64,9 +64,10 @@ type memoryClaimSample struct {
 	Cache       memoryCacheSample
 }
 
-// memoryClaimBracket holds remaining growth, cache bounds, and anonymous release.
+// memoryClaimBracket holds growth and cache overlap minima for both modes.
+// Stock also uses cache maxima for ancestor exclusion and anonymous release for waits.
 //
-// Example: a vanished peer holds its full cap and its cache range starts at zero.
+// Example: a vanished peer holds its full cap and has zero cache overlap.
 type memoryClaimBracket struct {
 	Release        MemoryBytes
 	HostGrowth     MemoryBytes
@@ -75,26 +76,31 @@ type memoryClaimBracket struct {
 	CacheMax       memoryCacheSample
 }
 
-// bracket bounds a claim's growth and cache across both samples.
+// bracket bounds remaining growth and cache overlap across both samples.
+// It computes release and cache maxima only for stock admission.
 //
-// Example: a growing cache uses its larger sample for exclusion and its smaller sample for overlap.
+// Example: stock excludes the larger cache sample from ancestor reclaim credit.
 func (s memoryClaimSample) bracket(
 	other memoryClaimSample,
 	limit MemoryBytes,
+	strict bool,
 ) memoryClaimBracket {
-	return memoryClaimBracket{
-		Release:        min(s.Release, other.Release),
+	bracket := memoryClaimBracket{
 		HostGrowth:     limit - min(s.ResidentLRU, other.ResidentLRU),
 		AncestorGrowth: limit - min(limit, s.Current, other.Current),
 		CacheMin: memoryCacheSample{
 			File: min(s.Cache.File, other.Cache.File),
 			Slab: min(s.Cache.Slab, other.Cache.Slab),
 		},
-		CacheMax: memoryCacheSample{
+	}
+	if !strict {
+		bracket.Release = min(s.Release, other.Release)
+		bracket.CacheMax = memoryCacheSample{
 			File: max(s.Cache.File, other.Cache.File),
 			Slab: max(s.Cache.Slab, other.Cache.Slab),
-		},
+		}
 	}
+	return bracket
 }
 
 // memoryAncestorSample holds a finite ancestor’s raw limits, charges and cache counters.
@@ -189,7 +195,7 @@ func checkCommandMemory(
 				second = memoryClaimSample{}
 			}
 		}
-		claims[claim.Path] = peers[i].bracket(second, claim.Cap)
+		claims[claim.Path] = peers[i].bracket(second, claim.Cap, strict)
 	}
 	for i, sample := range observed {
 		if err := ctx.Err(); err != nil {
@@ -731,7 +737,7 @@ func sampleMemoryAncestor(
 	return sample, true, nil
 }
 
-// sampleHostMemory reads the host aggregate and the low watermark needed by ancestor estimates.
+// sampleHostMemory reads MemAvailable in both modes and the zone low watermark only in stock mode.
 //
 // Example: MemAvailable needs no extra host-wide reclaim credit.
 func sampleHostMemory(
