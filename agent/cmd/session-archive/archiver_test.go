@@ -49,7 +49,11 @@ func (f fakeLeases) Query(_ context.Context, ids []SessionID) (LeaseReport, erro
 		f.OnQuery()
 	}
 	if f.Fail {
-		return LeaseReport{}, fmt.Errorf("%w: fake lease failure: %w", errLivenessUnknown, f.FailCause)
+		cause := f.FailCause
+		if cause == nil {
+			cause = errors.New("fake lease failure")
+		}
+		return LeaseReport{}, LivenessError{Step: livenessLeaseRun, Err: cause}
 	}
 	report := LeaseReport{Held: []SessionID{}, Unknown: []SessionID{}}
 	for _, id := range ids {
@@ -301,19 +305,16 @@ func TestLivenessFailureAborts(t *testing.T) {
 	})
 	t.Run("lease CLI", func(t *testing.T) {
 		t.Parallel()
-		bin := t.TempDir()
 		for name, script := range map[string]string{
-			"exit-status": "#!/bin/sh\necho boom >&2\nexit 3\n",
-			"bad-json":    "#!/bin/sh\necho '{\"held\":'\n",
-			"extra-field": "#!/bin/sh\necho '{\"held\":[],\"unknown\":[],\"busy\":[\"x\"]}'\n",
+			"exit-status": "echo boom >&2\nexit 3\n",
+			"bad-json":    "echo '{\"held\":'\n",
+			"extra-field": "echo '{\"held\":[],\"unknown\":[],\"busy\":[\"x\"]}'\n",
 		} {
-			omp := filepath.Join(bin, name)
-			require.NoError(t, os.WriteFile(omp, []byte(script), 0o700))
+			omp := fakeBinary(t, script)
 			_, err := OmpLeaseQuery{Binary: omp}.Query(context.Background(), []SessionID{"x"})
 			require.ErrorIs(t, err, errLivenessUnknown, name)
 		}
-		ok := filepath.Join(bin, "ok")
-		require.NoError(t, os.WriteFile(ok, []byte("#!/bin/sh\necho '{\"held\":[\"x\"],\"unknown\":[]}'\n"), 0o700))
+		ok := fakeBinary(t, "echo '{\"held\":[\"x\"],\"unknown\":[]}'\n")
 		report, err := OmpLeaseQuery{Binary: ok}.Query(context.Background(), []SessionID{"x"})
 		require.NoError(t, err)
 		assert.True(t, report.Busy())
@@ -603,8 +604,37 @@ func TestKeepItemError(t *testing.T) {
 	ctx := context.Background()
 	assert.NoError(t, keepItemError(ctx, "x", &fs.PathError{Op: "open", Path: "x", Err: syscall.ENOENT}), "vanished")
 	assert.Error(t, keepItemError(ctx, "x", errors.Join(fs.ErrNotExist, syscall.EACCES)), "ENOENT beside an own failure")
-	assert.ErrorIs(t, keepItemError(ctx, "x", fmt.Errorf("%w: %w", errLivenessUnknown, fs.ErrNotExist)), errLivenessUnknown)
+	assert.ErrorIs(t, keepItemError(ctx, "x", LivenessError{Err: fs.ErrNotExist}), errLivenessUnknown)
 	assert.Error(t, keepItemError(ctx, "x", OmpStartError{Binary: "omp", err: syscall.ENOENT}), "missing omp is an own failure")
+}
+
+// fakeRunner is an executable written once by TestMain, before any test forks: it sources the file "body" beside
+// the path it was run as. Each fake binary is a symlink to it plus its own body, so no test execs a file it just
+// wrote, which a parallel test's fork could still hold open for writing (ETXTBSY).
+var fakeRunner string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "session-archive-test-")
+	if err != nil {
+		panic(err)
+	}
+	fakeRunner = filepath.Join(dir, "runner")
+	if err := os.WriteFile(fakeRunner, []byte("#!/bin/sh\n. \"$(dirname \"$0\")/body\"\n"), 0o700); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// fakeBinary returns a path that runs the shell script body when executed.
+func fakeBinary(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "body"), []byte(body), 0o600))
+	path := filepath.Join(dir, "omp")
+	require.NoError(t, os.Symlink(fakeRunner, path))
+	return path
 }
 
 // fakeOmpScript answers the gate's two requests with data templates: the original's copy (0.jsonl) gets
@@ -612,18 +642,14 @@ func TestKeepItemError(t *testing.T) {
 // of the resumed file, as omp reports it.
 func fakeOmpScript(t *testing.T, dataCand string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "omp")
-	script := `#!/bin/sh
-data='` + dataCand + `'
+	return fakeBinary(t, `data='`+dataCand+`'
 case "$*" in *"/0.jsonl"*) data='{"sessionFile":"FILE","sessionId":"S","v":1}';; esac
 data=$(printf '%s' "$data" | sed "s#FILE#$(readlink -f "$4")#")
 read a; read b
 echo '{"type":"response","id":"1","success":true,"data":'"$data"'}'
 echo '{"type":"response","id":"2","success":true,"data":'"$data"'}'
 cat >/dev/null
-`
-	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
-	return path
+`)
 }
 
 func TestGateVerdict(t *testing.T) {
@@ -657,8 +683,7 @@ func TestGateVerdict(t *testing.T) {
 			assert.Contains(t, string(rejection), "1.jsonl", "names the copy it was given")
 		}
 	}
-	failing := filepath.Join(dir, "failing")
-	require.NoError(t, os.WriteFile(failing, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+	failing := fakeBinary(t, "exit 1\n")
 	rejection, err := OmpResumeVerifier{Binary: failing, Scratch: scratch}.Verify(context.Background(), orig, orig)
 	require.NoError(t, err, "omp failing is not the tool's own error")
 	assert.NotEmpty(t, rejection, "omp failing is the gate's verdict")

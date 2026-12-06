@@ -243,7 +243,7 @@ func (m Mover) placeAt(
 	case errors.Is(err, unix.EXDEV) && policy == collisionPreserved && op == placeLink:
 		return m.copyBlob(src, cand)
 	default:
-		return "", &PlacementError{Op: "placing", Src: src, Dst: cand, Err: err}
+		return "", PlacementError{Op: placementPlace, Src: src, Dst: cand, Err: err}
 	}
 }
 
@@ -359,7 +359,7 @@ func (m Mover) copyBlob(
 	got, err := copyFile(src, tmp)
 	closeJoin(&err, tmp)
 	if err != nil {
-		return "", &PlacementError{Op: "copying", Src: src, Err: err}
+		return "", PlacementError{Op: placementCopy, Src: src, Err: err}
 	}
 	if got != want {
 		return "", fmt.Errorf("copy of blob %q has sha256 %s", src, got)
@@ -371,7 +371,7 @@ func (m Mover) copyBlob(
 	case errors.Is(err, unix.EEXIST):
 		return dst, nil
 	default:
-		return "", &PlacementError{Op: "publishing copy of", Src: src, Dst: dst, Err: err}
+		return "", PlacementError{Op: placementPublish, Src: src, Dst: dst, Err: err}
 	}
 }
 
@@ -448,11 +448,46 @@ func removeJoin(
 	}
 }
 
-// PlacementError reports a failed step of placing src (at Dst when the step has a destination); Err is the cause.
+// PlacementOp names a placement step.
 //
-// Example: &PlacementError{Op: "placing", Src: "/s/p/a.jsonl", Dst: "/b/sessions/p/a.jsonl", Err: unix.EACCES}.
+// Example: placementCopy.String() is "copying".
+type PlacementOp int
+
+const (
+	// placementPlace is renaming or linking src at a destination.
+	//
+	// Example: PlacementError{Op: placementPlace, Src: "/s/a", Dst: "/b/a", Err: err}.
+	placementPlace PlacementOp = iota
+	// placementCopy is copying a blob into a scratch temp.
+	//
+	// Example: PlacementError{Op: placementCopy, Src: "/s/<h>", Err: err}.
+	placementCopy
+	// placementPublish is renaming the verified copy to its destination.
+	//
+	// Example: PlacementError{Op: placementPublish, Src: "/s/<h>", Dst: "/b/blobs/<h>", Err: err}.
+	placementPublish
+)
+
+// String names the step as messages show it.
+//
+// Example: placementPublish.String() is "publishing copy of".
+func (o PlacementOp) String() string {
+	switch o {
+	case placementPlace:
+		return "placing"
+	case placementCopy:
+		return "copying"
+	default:
+		return "publishing copy of"
+	}
+}
+
+// PlacementError reports a failed placement step of Src: Op names it, Dst is its destination (empty for
+// placementCopy), Err is the cause.
+//
+// Example: PlacementError{Op: placementPlace, Src: "/s/p/a.jsonl", Dst: "/b/sessions/p/a.jsonl", Err: unix.EACCES}.
 type PlacementError struct {
-	Op  string
+	Op  PlacementOp
 	Src string
 	Dst string
 	Err error
@@ -461,17 +496,16 @@ type PlacementError struct {
 // Error formats the step, the paths and the cause.
 //
 // Example: `placing "/s/a" at "/b/a": permission denied`.
-func (e *PlacementError) Error() string {
-	msg := e.Op + " " + strconv.Quote(e.Src)
-	if e.Dst != "" {
-		msg += " at " + strconv.Quote(e.Dst)
+func (e PlacementError) Error() string {
+	if e.Op == placementCopy {
+		return e.Op.String() + " " + strconv.Quote(e.Src) + ": " + e.Err.Error()
 	}
-	return msg + ": " + e.Err.Error()
+	return e.Op.String() + " " + strconv.Quote(e.Src) + " at " + strconv.Quote(e.Dst) + ": " + e.Err.Error()
 }
 
 // Unwrap returns the cause.
 //
 // Example: errors.Is(err, unix.EACCES).
-func (e *PlacementError) Unwrap() error {
+func (e PlacementError) Unwrap() error {
 	return e.Err
 }

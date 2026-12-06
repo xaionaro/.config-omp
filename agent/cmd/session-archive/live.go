@@ -81,7 +81,7 @@ func (r LeaseReport) Busy() bool {
 //
 // Example: report, err := q.Query(ctx, []SessionID{"01a2..."}).
 type LeaseQuery interface {
-	// Query returns the lease state of ids; an error wraps errLivenessUnknown and nothing may move.
+	// Query returns the lease state of ids; an error matches errLivenessUnknown (errors.Is) and nothing may move.
 	//
 	// Example: report, err := q.Query(ctx, ids).
 	Query(
@@ -99,7 +99,7 @@ type OmpLeaseQuery struct {
 }
 
 // Query runs `omp session lease --json -- <ids>` under leaseTimeout and parses its {held, unknown} report; a
-// non-zero exit, timeout or unparsable output wraps errLivenessUnknown.
+// non-zero exit, timeout or unparsable output is a LivenessError, which matches errLivenessUnknown (errors.Is).
 //
 // Example: report, err := OmpLeaseQuery{Binary: "omp"}.Query(ctx, []SessionID{"01a2..."}).
 func (q OmpLeaseQuery) Query(
@@ -118,10 +118,10 @@ func (q OmpLeaseQuery) Query(
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = childWaitDelay
 	if err := cmd.Run(); err != nil {
-		return LeaseReport{}, &LivenessError{
-			Context: "omp session lease",
-			Err:     err,
-			Stderr:  append([]byte{}, bytes.TrimSpace(stderr.Bytes())...),
+		return LeaseReport{}, LivenessError{
+			Step:   livenessLeaseRun,
+			Err:    err,
+			Stderr: string(bytes.TrimSpace(stderr.Bytes())),
 		}
 	}
 	var report LeaseReport
@@ -129,9 +129,10 @@ func (q OmpLeaseQuery) Query(
 	// Fail closed: a field this tool does not know may be a new busy category omp added.
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&report); err != nil {
-		return LeaseReport{}, &LivenessError{
-			Context: fmt.Sprintf("parsing omp session lease output %q", stdout.String()),
-			Err:     err,
+		return LeaseReport{}, LivenessError{
+			Step:   livenessLeaseDecode,
+			Output: stdout.String(),
+			Err:    err,
 		}
 	}
 	if report.Held == nil || report.Unknown == nil {
@@ -150,7 +151,8 @@ type LiveCheck struct {
 
 // GroupLive returns why the group with entries is live, or "" when it is not: any transcript id in it (nested
 // included) is lease-held or unknown to omp, or any path in it is open in any process. Call it immediately before
-// moving the group. A failure to determine liveness wraps errLivenessUnknown; a group-local read failure does not.
+// moving the group. A failure to determine liveness matches errLivenessUnknown (errors.Is); a group-local read
+// failure does not.
 //
 // Example: why, err := c.GroupLive(ctx, entries).
 func (c LiveCheck) GroupLive(
@@ -198,13 +200,13 @@ func (c LiveCheck) FileLive(path string) (Reason, error) {
 
 // openPaths returns the set of cleaned absolute paths currently open by any process visible in procfs. Processes
 // that exit or deny access mid-scan are skipped because their descriptors cannot be inspected anyway; any other
-// failure wraps errLivenessUnknown.
+// failure is a LivenessError, which matches errLivenessUnknown (errors.Is).
 //
 // Example: open, err := openPaths(); _, busy := open["/x/s.jsonl"].
 func openPaths() (map[string]struct{}, error) {
 	pids, err := os.ReadDir(procRoot)
 	if err != nil {
-		return nil, &LivenessError{Err: err}
+		return nil, LivenessError{Step: livenessProcfsScan, Err: err}
 	}
 	open := map[string]struct{}{}
 	for _, pid := range pids {
@@ -212,7 +214,7 @@ func openPaths() (map[string]struct{}, error) {
 			continue // not a process entry
 		}
 		if err := addOpenPaths(filepath.Join(procRoot, pid.Name(), "fd"), open); err != nil {
-			return nil, &LivenessError{Err: err}
+			return nil, LivenessError{Step: livenessProcfsScan, Err: err}
 		}
 	}
 	return open, nil
@@ -249,42 +251,63 @@ func addOpenPaths(
 	return nil
 }
 
-// LivenessError is a failed liveness check (lease query or procfs scan): Context names the step (empty for a bare
-// procfs failure), Err the cause, Stderr the lease CLI's trimmed stderr (nil when there is none to show). It reports
-// errLivenessUnknown through Is, so the duty loops stop on it.
+// LivenessStep names the liveness check that failed.
 //
-// Example: &LivenessError{Context: "omp session lease", Err: err, Stderr: []byte("boom")}.
+// Example: livenessLeaseRun.
+type LivenessStep int
+
+const (
+	// livenessProcfsScan is the scan of /proc for open session files.
+	//
+	// Example: LivenessError{Step: livenessProcfsScan, Err: err}.
+	livenessProcfsScan LivenessStep = iota
+	// livenessLeaseRun is running `omp session lease`.
+	//
+	// Example: LivenessError{Step: livenessLeaseRun, Err: err, Stderr: "boom"}.
+	livenessLeaseRun
+	// livenessLeaseDecode is decoding `omp session lease` output.
+	//
+	// Example: LivenessError{Step: livenessLeaseDecode, Output: "{}", Err: err}.
+	livenessLeaseDecode
+)
+
+// LivenessError is a failed liveness check: Step names it, Err is the cause, Stderr the lease CLI's trimmed stderr
+// (livenessLeaseRun only) and Output its stdout (livenessLeaseDecode only). It matches errLivenessUnknown
+// (errors.Is), so the duty loops stop on it.
+//
+// Example: LivenessError{Step: livenessLeaseRun, Err: err, Stderr: "boom"}.
 type LivenessError struct {
-	Context string
-	Err     error
-	Stderr  []byte
+	Step   LivenessStep
+	Output string
+	Stderr string
+	Err    error
 }
 
-// Error formats the sentinel, the step, the cause and any stderr.
+// Error formats the sentinel, the step's context and the cause.
 //
 // Example: "cannot determine whether sessions are in use: omp session lease: exit status 1 (stderr: boom)".
-func (e *LivenessError) Error() string {
-	msg := errLivenessUnknown.Error() + ": "
-	if e.Context != "" {
-		msg += e.Context + ": "
+func (e LivenessError) Error() string {
+	prefix := errLivenessUnknown.Error() + ": "
+	switch e.Step {
+	case livenessLeaseRun:
+		return prefix + "omp session lease: " + e.Err.Error() + " (stderr: " + e.Stderr + ")"
+	case livenessLeaseDecode:
+		return prefix + "parsing omp session lease output " + strconv.Quote(e.Output) + ": " + e.Err.Error()
+	default:
+		return prefix + e.Err.Error()
 	}
-	msg += e.Err.Error()
-	if e.Stderr != nil {
-		msg += " (stderr: " + string(e.Stderr) + ")"
-	}
-	return msg
 }
 
 // Is reports errLivenessUnknown.
 //
-// Example: errors.Is(&LivenessError{Err: err}, errLivenessUnknown) is true.
-func (e *LivenessError) Is(target error) bool {
+// Example: errors.Is(LivenessError{Err: err}, errLivenessUnknown) is true.
+func (e LivenessError) Is(target error) bool {
 	return target == errLivenessUnknown
 }
 
 // Unwrap returns the cause.
 //
 // Example: errors.Is(err, fs.ErrPermission).
-func (e *LivenessError) Unwrap() error {
+func (e LivenessError) Unwrap() error {
 	return e.Err
 }

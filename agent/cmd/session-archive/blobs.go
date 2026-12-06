@@ -154,7 +154,7 @@ func (a Archiver) preserveBlobs(
 	}
 	names, err := blobStoreNames(a.Store.Blobs)
 	if err != nil {
-		return 0, &BlobError{Op: "listing blob store", Err: err}
+		return 0, BlobError{Op: blobList, Err: err}
 	}
 	preserved := 0
 	for _, h := range slices.Sorted(maps.Keys(refs)) {
@@ -181,22 +181,50 @@ func (a Archiver) preserveBlobs(
 func (a Archiver) preserveBlob(names []string) error {
 	first := a.Store.BlobBackupPath(names[0])
 	if err := a.Mover.PreserveBlob(filepath.Join(a.Store.Blobs, names[0]), first); err != nil {
-		return &BlobError{Op: "preserving blob", Name: names[0], Err: err}
+		return BlobError{Op: blobPreserve, Name: names[0], Err: err}
 	}
 	for _, name := range names[1:] {
 		if err := a.Mover.PreserveBlob(first, a.Store.BlobBackupPath(name)); err != nil {
-			return &BlobError{Op: "preserving blob", Name: name, Err: err}
+			return BlobError{Op: blobPreserve, Name: name, Err: err}
 		}
 	}
 	return nil
 }
 
-// BlobError is a failed blob-preservation step: Op names it, Name the blob-store name (empty for the listing), Err
-// the cause.
+// BlobOp names a blob-preservation step.
 //
-// Example: &BlobError{Op: "preserving blob", Name: "<h>.png", Err: fs.ErrPermission}.
+// Example: blobPreserve.String() is "preserving blob".
+type BlobOp int
+
+const (
+	// blobList is listing the blob store.
+	//
+	// Example: BlobError{Op: blobList, Err: err}.
+	blobList BlobOp = iota
+	// blobPreserve is preserving one blob-store name.
+	//
+	// Example: BlobError{Op: blobPreserve, Name: "<h>", Err: err}.
+	blobPreserve
+)
+
+// String names the step as messages show it.
+//
+// Example: blobList.String() is "listing blob store".
+func (o BlobOp) String() string {
+	switch o {
+	case blobList:
+		return "listing blob store"
+	default:
+		return "preserving blob"
+	}
+}
+
+// BlobError is a failed blob-preservation step: Op names it, Name the blob-store name (blobPreserve only), Err the
+// cause.
+//
+// Example: BlobError{Op: blobPreserve, Name: "<h>.png", Err: fs.ErrPermission}.
 type BlobError struct {
-	Op   string
+	Op   BlobOp
 	Name string
 	Err  error
 }
@@ -204,17 +232,16 @@ type BlobError struct {
 // Error formats the step, the name and the cause.
 //
 // Example: "preserving blob <h>.png: permission denied".
-func (e *BlobError) Error() string {
-	msg := e.Op
-	if e.Name != "" {
-		msg += " " + e.Name
+func (e BlobError) Error() string {
+	if e.Op == blobList {
+		return e.Op.String() + ": " + e.Err.Error()
 	}
-	return msg + ": " + e.Err.Error()
+	return e.Op.String() + " " + e.Name + ": " + e.Err.Error()
 }
 
 // Unwrap returns the cause.
 //
 // Example: errors.Is(err, fs.ErrPermission).
-func (e *BlobError) Unwrap() error {
+func (e BlobError) Unwrap() error {
 	return e.Err
 }

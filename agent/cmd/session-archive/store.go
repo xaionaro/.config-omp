@@ -77,16 +77,16 @@ func NewStore(
 	var s Store
 	var err error
 	if s.AgentDir, err = resolveExisting(agentDir); err != nil {
-		return Store{}, &RootError{Root: "agent dir", Path: agentDir, Err: err}
+		return Store{}, RootError{Root: rootAgentDir, Path: agentDir, Err: err}
 	}
 	if s.Sessions, err = resolveExisting(filepath.Join(agentDir, sessionsDirName)); err != nil {
-		return Store{}, &RootError{Root: "sessions root", Err: err}
+		return Store{}, RootError{Root: rootSessions, Err: err}
 	}
 	if s.Blobs, err = resolveMaybeMissing(filepath.Join(agentDir, blobsDirName)); err != nil {
-		return Store{}, &RootError{Root: "blob store", Err: err}
+		return Store{}, RootError{Root: rootBlobs, Err: err}
 	}
 	if s.Backup, err = resolveMaybeMissing(backup); err != nil {
-		return Store{}, &RootError{Root: "backup root", Path: backup, Err: err}
+		return Store{}, RootError{Root: rootBackup, Path: backup, Err: err}
 	}
 	for _, dir := range []string{s.AgentDir, s.Sessions, s.Blobs} {
 		if pathWithin(s.Backup, dir) || pathWithin(dir, s.Backup) {
@@ -526,12 +526,52 @@ func readTranscriptID(path string) (_ SessionID, _err error) {
 	return "", nil
 }
 
-// RootError is a root that does not resolve: Root names it, Path is the given path (empty when derived), Err is the
-// cause.
+// RootKind names a root the store resolves.
 //
-// Example: &RootError{Root: "backup root", Path: "/b", Err: fs.ErrPermission}.
+// Example: rootBackup.String() is "backup root".
+type RootKind int
+
+const (
+	// rootAgentDir is the -agent-dir root.
+	//
+	// Example: RootError{Root: rootAgentDir, Path: "/a", Err: err}.
+	rootAgentDir RootKind = iota
+	// rootSessions is the sessions root inside the agent dir.
+	//
+	// Example: RootError{Root: rootSessions, Err: err}.
+	rootSessions
+	// rootBlobs is the blob store inside the agent dir.
+	//
+	// Example: RootError{Root: rootBlobs, Err: err}.
+	rootBlobs
+	// rootBackup is the -backup root.
+	//
+	// Example: RootError{Root: rootBackup, Path: "/b", Err: err}.
+	rootBackup
+)
+
+// String names the root as messages show it.
+//
+// Example: rootSessions.String() is "sessions root".
+func (k RootKind) String() string {
+	switch k {
+	case rootAgentDir:
+		return "agent dir"
+	case rootSessions:
+		return "sessions root"
+	case rootBlobs:
+		return "blob store"
+	default:
+		return "backup root"
+	}
+}
+
+// RootError is a root that does not resolve: Root names it, Path is the given path (empty when derived from the
+// agent dir), Err is the cause.
+//
+// Example: RootError{Root: rootBackup, Path: "/b", Err: fs.ErrPermission}.
 type RootError struct {
-	Root string
+	Root RootKind
 	Path string
 	Err  error
 }
@@ -539,17 +579,16 @@ type RootError struct {
 // Error formats the root, its path and the cause.
 //
 // Example: `resolving backup root "/b": permission denied`.
-func (e *RootError) Error() string {
-	msg := "resolving " + e.Root
-	if e.Path != "" {
-		msg += " " + strconv.Quote(e.Path)
+func (e RootError) Error() string {
+	if e.Path == "" {
+		return "resolving " + e.Root.String() + ": " + e.Err.Error()
 	}
-	return msg + ": " + e.Err.Error()
+	return "resolving " + e.Root.String() + " " + strconv.Quote(e.Path) + ": " + e.Err.Error()
 }
 
 // Unwrap returns the cause.
 //
 // Example: errors.Is(err, fs.ErrNotExist).
-func (e *RootError) Unwrap() error {
+func (e RootError) Unwrap() error {
 	return e.Err
 }

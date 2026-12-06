@@ -372,7 +372,7 @@ func cloneFile(
 		return nil
 	case errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.EXDEV), errors.Is(err, unix.EINVAL), errors.Is(err, unix.ENOTTY):
 	default:
-		return &CloneError{Src: src, Err: err}
+		return CloneError{Src: src, Err: err}
 	}
 	_, err = io.Copy(out, in)
 	return err
@@ -392,12 +392,12 @@ type OmpStartError struct {
 //
 // Example: "starting omp \"omp\": exec: not found".
 func (e OmpStartError) Error() string {
-	return fmt.Sprintf("starting omp %q: %v", e.Binary, e.err)
+	return "starting omp " + strconv.Quote(e.Binary) + ": " + e.err.Error()
 }
 
 // CloneError is a failed reflink of a gate copy: Src is the source, Err the cause.
 //
-// Example: &CloneError{Src: "/s/p/x.jsonl", Err: unix.EOPNOTSUPP}.
+// Example: CloneError{Src: "/s/p/x.jsonl", Err: unix.EOPNOTSUPP}.
 type CloneError struct {
 	Src string
 	Err error
@@ -406,13 +406,13 @@ type CloneError struct {
 // Error formats the source and the cause.
 //
 // Example: `reflinking "/s/p/x.jsonl": operation not supported`.
-func (e *CloneError) Error() string {
+func (e CloneError) Error() string {
 	return "reflinking " + strconv.Quote(e.Src) + ": " + e.Err.Error()
 }
 
 // Unwrap returns the cause.
 //
 // Example: errors.Is(err, unix.EOPNOTSUPP).
-func (e *CloneError) Unwrap() error {
+func (e CloneError) Unwrap() error {
 	return e.Err
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 )
 
 // Tail-keep compaction replaced per-string truncation: truncation rewrote compaction summaries, ids and provider
@@ -294,7 +295,7 @@ func scanEntries(r io.Reader) ([]entryMeta, error) {
 		}
 		var rec entryRecord
 		if uerr := json.Unmarshal(line, &rec); uerr != nil {
-			return nil, &EntryDecodeError{Context: fmt.Sprintf("line at offset %d", offset), Err: uerr}
+			return nil, EntryDecodeError{Offset: offset, Err: uerr}
 		}
 		meta := entryMeta{
 			Offset:     offset,
@@ -364,7 +365,7 @@ func checkParent(
 	}
 	var id EntryID
 	if err := json.Unmarshal(raw, &id); err != nil {
-		return &EntryDecodeError{Context: fmt.Sprintf("parentId %s is not a string", raw), Err: err}
+		return EntryDecodeError{ParentID: raw, Err: err}
 	}
 	if _, ok := kept[id]; !ok {
 		return fmt.Errorf("%w: parentId %s is not kept", errNotCompactable, id)
@@ -470,32 +471,38 @@ func writeCandidate(
 	return plan.Write(src, dst)
 }
 
-// EntryDecodeError is a journal entry that does not decode: Context names the entry, Err is the JSON cause. It
-// reports errNotCompactable through Is, so the transcript is moved without a replacement.
+// EntryDecodeError is a journal value that does not decode: the line at Offset, or, when ParentID is set, that
+// parentId value; Err is the JSON cause. It matches errNotCompactable (errors.Is), so the transcript is moved
+// without a replacement.
 //
-// Example: &EntryDecodeError{Context: "line at offset 42", Err: err}.
+// Example: EntryDecodeError{Offset: 42, Err: err}.
 type EntryDecodeError struct {
-	Context string
-	Err     error
+	Offset   int64
+	ParentID json.RawMessage
+	Err      error
 }
 
-// Error formats the sentinel, the entry and the cause.
+// Error formats the sentinel, the value's location and the cause.
 //
 // Example: "transcript is not compactable: line at offset 42: unexpected end of JSON input".
-func (e *EntryDecodeError) Error() string {
-	return errNotCompactable.Error() + ": " + e.Context + ": " + e.Err.Error()
+func (e EntryDecodeError) Error() string {
+	prefix := errNotCompactable.Error() + ": "
+	if e.ParentID != nil {
+		return prefix + "parentId " + string(e.ParentID) + " is not a string: " + e.Err.Error()
+	}
+	return prefix + "line at offset " + strconv.FormatInt(e.Offset, 10) + ": " + e.Err.Error()
 }
 
 // Is reports errNotCompactable.
 //
-// Example: errors.Is(&EntryDecodeError{Err: err}, errNotCompactable) is true.
-func (e *EntryDecodeError) Is(target error) bool {
+// Example: errors.Is(EntryDecodeError{Err: err}, errNotCompactable) is true.
+func (e EntryDecodeError) Is(target error) bool {
 	return target == errNotCompactable
 }
 
 // Unwrap returns the JSON cause.
 //
 // Example: var se *json.SyntaxError; errors.As(err, &se).
-func (e *EntryDecodeError) Unwrap() error {
+func (e EntryDecodeError) Unwrap() error {
 	return e.Err
 }
