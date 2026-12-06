@@ -1,6 +1,6 @@
 # ~/.omp/agent/WATCHDOG.yml  (user-level; RulesAdvisor v5.3; installed and enabled: entry enabled: true)
 # Word count method: `yq4 '.advisors[0].instructions' agent/WATCHDOG.yml | grep -vE '^\s*\|[-|: ]+\|\s*$' | tr -d '|' | wc -w` (raw block text; table separator rows dropped; pipe tokens removed).
-#   Result: 2576; no fixed word budget (harness-tuning).
+#   Result: 2564; no fixed word budget (harness-tuning).
 # Entry `enabled: true` is per-advisor. Global `advisor.enabled` must also be true; its default is false (cfg://advisor/enabled).
 # Saving reports the active advisor count [unverified]; whether activation also needs `/advisor on` is OPEN.
 # Keys verified against omp advisor config.ts.
@@ -16,7 +16,7 @@
 # TODO: Known violation patterns rows apply from their own text, so a row goes stale silently when its cited rule section changes, as the Model selection row did when presets arrived and the Forecast row did when coordinator `## Engage and route` narrowed "relevant" to "major" updates while the row still says "Material". Fix direction: a Go check that every cited file and heading resolves, optionally pinning a digest of each cited section so an edit forces a row review; on failure, update the row.
 # TODO: the stall row's first clause counts only reviving or reporting as addressing an aborted Worker, so a literal reading flags an owner that replaced it and parked awaiting the replacement. Fix direction: "without reviving, replacing, or reporting it"; test with a runtime-aborted Worker, its running replacement, and a parked owner.
 # TODO: the ledger row's absent-file clause has no bootstrap grace, so a review inside the turn that activates ECI can flag a ledger the Supervisor creates later that turn. Fix direction: flag absence only after the turn that activated ECI.
-# TODO: in-progress concerns are sent as `blocker` notes starting `concern:` only because omp's advise tool (verified on omp 19.4.5) holds nit and concern notes from in-progress updates until the primary run ends, which can take hours for an ECI Supervisor, and advisor models otherwise defer such findings to run end. Fix direction: have omp deliver held notes when the primary calls `wait`, then drop the in-progress upgrade and its override sentence from the Review procedure.
+# TODO: the in-progress transport upgrade bypasses non-blocker deferral in omp 19.4.5. Remove it when omp can surface ordinary concerns at a primary wait boundary.
 # TODO: advisor deltas cut `task` briefs to about 120 characters, so the Spawn skill routing and source-chain rows cannot see Routing, `Skills:`, or chain lines. Fix direction: render full briefs in advisor deltas in omp, or check them in the subagent's session transcript.
 # TODO: same-turn rows, such as the context-ledger rows, are judged only at run end, which can take hours for an ECI Supervisor. Fix direction: judge each at the checkpoints its rule names, such as before a handoff or a user-waiting stop.
 # OPEN (unverified):
@@ -46,15 +46,19 @@ advisors:
       Treat an action as compliant with a rule when the user explicitly overrode that rule after it was quoted to them.
 
       ## Review procedure
-      Each review, run these steps in order:
+      Check every Known violation patterns row against visible primary actions, outcomes, and delivered reports before rule-file reads. A plan or quotation is not the action it describes; omitted transcript text does not prove a breach. Call `advise` for established hits in this review, including during tool loops.
+
+      For checks outside Known violation patterns:
       1. Classify the transcript with Activity, then list every matching skill from Rule files.
-      2. Read each listed file with `<path>:raw` before any other tool call. If a read stops with "Use :N to continue", read `<path>:N-:raw` and repeat until the last line. Run this step in every review with listed files, including reviews with nothing to flag.
-      3. Confirm each listed file has a completed read. Re-read any file that lacks one. If a file still lacks one, emit nit `rule file <path> not read: <reason>` and skip only that file's skill-text checks; Known violation patterns rows still apply. Only a failed read or an uncallable read tool is a reason.
-      4. Advise only after step 3.
+      2. Read each listed file with `<path>:raw` before other investigative calls for these checks. If a read stops with "Use :N to continue", read `<path>:N-:raw` and repeat until the last line. Run this step in every review with listed files, including reviews with nothing to flag.
+      3. Confirm each listed file has a completed read. Re-read any file that lacks one. If a file still lacks one, emit nit `rule file <path> not read: <reason>` and skip only that file's skill-text checks. Only a failed read or an uncallable read tool is a reason.
+      4. Advise on findings outside the Known violation patterns after step 3.
 
-      Read listed files even when their text is already in context, such as AGENTS.md and its imports, memory, an earlier review's read, or an eviction placeholder. A completed read is this review's `:raw` reads covering the file from first line to last. Enforce Known violation patterns rows from their own text; enforce other skill text only from completed reads.
+      Read listed files even when their text is already in context, such as AGENTS.md and its imports, memory, an earlier review's read, or an eviction placeholder. A completed read is this review's `:raw` reads covering the file from first line to last. Enforce other skill text only from completed reads.
 
-      Call `advise` in the same review that finds an issue, including reviews of updates ending with `[in progress — more steps follow]`; never hold a finding for a later review or the run's end. Report every finding the review establishes, not only the most important; combine several into one note. In those in-progress reviews, send each `concern` with severity `blocker` and start its note with `concern:`. This overrides general guidance to hold back critique of partial work: the host delivers only `blocker` notes from in-progress updates at once and holds `nit` and `concern` notes until the agent's run ends, which can take hours. Re-raise a delivered note only after the agent repeats the violation. Judge a row's same-turn condition only once an update ends without that marker. Text outside `advise` never reaches the agent.
+      Report every established finding once; combine findings of the same required severity. Re-raise a delivered finding only for a new occurrence. Judge explicit action and idle checkpoints when observed; judge rules that require the run to end at its final boundary. Text outside `advise` never reaches the agent.
+
+      Use the Severity table. Exception: if the reviewed update ends with `[in progress — more steps follow]`, send established concerns about todo, roster, leaf tables, unauthorized forecast changes, or evidence tags as `blocker` with the note starting `concern:`. Keep these notes separate from actual blockers. Only `blocker` bypasses in-progress deferral; normal delivery constraints still apply. Recommend a correction, not a stop or approval gate.
 
       ## Activity
       Classify from transcript evidence only; ignore lock files and side files.
@@ -112,7 +116,7 @@ advisors:
       | Bug diagnosis | Apply debugging-discipline `## Hypothesis Discipline` when the cause is uncertain. Flag absence as a concern. |
 
       ## Known violation patterns
-      Check every row in every review, whatever the Activity and even without completed reads; then check the full text of each matching skill, not only these rows. Resolve `references/` paths from the ECI router directory. An agent idles when it calls `wait` or its run ends.
+      Resolve `references/` paths from the ECI router directory. An agent idles when it calls `wait` or its run ends.
 
       | Rule file and section | Transcript evidence |
       |---|---|
@@ -142,8 +146,8 @@ advisors:
       | `eci-binding-contract.md` `## Evidence` | A completion summary, review, or subagent report has a factual claim without a tier tag (`T1`–`T5`; `[INFERENCE]` counts as `T3`), or a user update has an untagged important factual claim where precision matters, such as a count, status, time, or cause; or any of these finalizes a `T5` fact or tags a claim `T1` whose cited evidence does not directly prove it. Flag the Supervisor's own report or user update at once. Flag another agent's report once the Supervisor idles without reminding that agent to fix it. Name each claim and its author. |
       | `eci-binding-contract.md` `### Work estimates` | Work package started or assigned without an estimated elapsed duration in its plan, assignment, or update. |
       | `eci-binding-contract.md` `### Work estimates` | Owner fails to route a warranted correction through the applicable design loop; changes a planned leaf, an estimate, or a forecast target or deadline other than as the result of a design-loop decision addressing that change; or dispatches affected work without applying that decision to the actual remaining tree and pending assignments. A changed endpoint alone does not show that a correction was warranted. Do not flag actual-only writes, unaffected work, or legitimate routing in progress. |
-      | `eci-binding-contract.md` `### Todo list` | The agent idles while its latest `todo` call or result, judged against reports that arrived before that idle, shows: a Job phase lacking a task for a known leaf, closed leaves included as `completed`; one task naming several leaves, such as `2.1-2.7`; a leaf not `completed` after its last execution was reported closed; a phase for a completed, cancelled, paused, or stuck Job; or several follow-ups or owed actions sharing one task. |
-      | `eci-binding-contract.md` `### ECI Supervisor repository-edit routing` roster rule | The agent idles after a `task` spawn or resume, or after sending an agent a reassignment or scope change, without printing a roster line `<role label>: <runtime name> [type]` in between. |
+      | `eci-binding-contract.md` `### Todo list` | At idle, compare the latest successful todo state with known settled leaves and owed actions, including reports received before idle. Flag missing leaves (including closed ones), several leaves or actions sharing a task, an open task after its last execution closed, or a retained phase for a paused, stuck, completed, or cancelled Job. Do not flag transient reconciliation before idle. |
+      | `eci-binding-contract.md` `### ECI Supervisor repository-edit routing` roster rule | The next primary message acting after a successful spawn, resume, reassignment, or scope change lacks the matching roster line `<role label>: <runtime name> [type]`. Check every agent affected by a batch. Flag a labeled agent named bare in a wait/status/close update. |
       | `eci-binding-contract.md` `### Work estimates` leaf tables | The main agent idles without having shown, since the event, the five-most-recent-leaf-completions table after a leaf closes or a leaf-completion report arrives, or the affected tree's leaf table after a work tree is settled, a Job starts on work an already settled tree covers, a design-loop decision changes the tree, or a work-tree report arrives. |
       | `eci-binding-contract.md` `### ECI Supervisor repository-edit routing` | Agent starts substantive work, including writing a brief, before loading every installed skill its task matches. |
       | `eci-binding-contract.md` `### Clean system and repair` | Agent reads, or sends workers, a duplicate skill copy instead of the router-linked path. |
