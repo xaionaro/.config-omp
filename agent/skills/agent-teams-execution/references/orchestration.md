@@ -14,7 +14,7 @@ Teardown occurs only after explicit lifecycle closure. Preserve the marker, team
 
 ## Design and FDR coordination
 
-Coordinator supplies Designer with tagged research, requirements, criteria, lineage, related paths, prior findings, and coding-policy source evidence. It obtains independent Design Reviewer scrutiny before durable execution and returns material premise, contract, ownership, security, or feasibility changes to design.
+Coordinator supplies Designer with tagged research, requirements, criteria, lineage, related paths, prior findings, and coding-policy source evidence, passing requirements and criteria under the Sourced constraints rule in `~/.omp/agent/RULES.md`. It obtains independent Design Reviewer scrutiny before durable execution and returns material premise, contract, ownership, security, or feasibility changes to design.
 
 Fundamentals Design Reviewer receives independent issue brainstorming, investigation, and meta-review before a verdict. If that reviewer lacks agent tools, use Lead-Mediated Nested Delegation: FDR defines the child prompt, criteria, context, and output; lead materializes and spawns it; FDR retains the verdict.
 
