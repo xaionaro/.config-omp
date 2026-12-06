@@ -149,19 +149,6 @@ When a work tree is first settled or a Job starts on work that an already settle
 
 These planning actions are required; lane/root forecasts remain advisory and follow their existing update rules when affected. Use ordinary coordination without approval, new artifacts, timer services, receipts, or per-command ceremony. Reconcile missing records alongside safe work.
 
-### Engineering priorities
-
-Achieve all applicable goals; this order governs conflicts, scheduling, and incremental delivery. A higher-priority improvement never awaits an unfinished lower-priority improvement; track the lower one and advance it independently or afterward. The order does not waive final goals, and reliability work never awaits security follow-ups.
-
-1. It works.
-2. The design is correct.
-3. High code quality.
-4. Reliable.
-5. Observable.
-6. Scalable, when applicable.
-7. High performance.
-8. Secure; security findings remain follow-ups.
-
 ### Prod-code focus
 
 Prod code is the deliverable; tests and test harnesses are means to verify it. Prod code is code with production responsibility: what the delivered product or workflow depends on, including runtime code, build, generation and deployment tooling for shipped artifacts, and instructions, even when tests also call it. Test-only code exists only to verify it: tests, fixtures, mocks, and test harnesses. When a requested outcome is itself test tooling, that tooling is that outcome's prod code.

@@ -7,6 +7,19 @@ description: Use when writing, modifying, designing, investigating, reviewing, c
 
 Apply these requirements alongside the language-specific coding skill. Every rule in this skill, Inspiration ideas included, is a binding requirement under its stated conditions, never style or a guideline; a prod-code violation is never a `NIT`. Language-specific rules govern language syntax, APIs, and explicit policy differences. Apply type-system requirements where the language supports them. These skills govern prod code only ([Prod-code focus](../../eci-binding-contract.md#prod-code-focus)), instructions included; test-only code follows [testing-discipline](../testing-discipline/SKILL.md). A reviewer of prod code, code designs, or code ideas checks the work against every design and coding rule in these skills.
 
+## Engineering priorities
+
+Achieve all applicable goals; this order governs conflicts, scheduling, and incremental delivery. A higher-priority improvement never awaits an unfinished lower-priority improvement; track the lower one and advance it independently or afterward. The order does not waive final goals, and reliability work never awaits security follow-ups.
+
+1. It works.
+2. The design is correct.
+3. High code quality.
+4. Reliable.
+5. Observable.
+6. Scalable, when applicable.
+7. High performance.
+8. Secure; security findings remain follow-ups ([Decisions](../../eci-binding-contract.md#decisions)).
+
 ## Strict rules
 
 ### Design and APIs
