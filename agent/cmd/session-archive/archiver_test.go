@@ -780,10 +780,10 @@ func TestBigSelectsTargets(t *testing.T) {
 	leases := fakeLeases{Held: map[SessionID]bool{"HELD": true}}
 	require.NoError(t, e.archiver(t, leases, nil, false).Big(e.ctx()))
 
-	assert.Equal(t, []string{".", "p", "p/a.jsonl.shrink-1.bak", "p/plain.jsonl"}, tree(t, filepath.Join(e.Backup, sessionsDirName)))
-	assert.Equal(t, []string{".", "p", "p/a", "p/a/changes.jsonl", "p/held.jsonl", "p/recent.jsonl", "p/small.jsonl"},
-		tree(t, e.Sessions))
-	assert.Zero(t, e.Verifys, "shrink backups and uncompactable transcripts never reach the gate")
+	assert.Equal(t, []string{".", "p", "p/a", "p/a.jsonl.shrink-1.bak", "p/a/changes.jsonl", "p/plain.jsonl"},
+		tree(t, filepath.Join(e.Backup, sessionsDirName)))
+	assert.Equal(t, []string{".", "p", "p/a", "p/held.jsonl", "p/recent.jsonl", "p/small.jsonl"}, tree(t, e.Sessions))
+	assert.Zero(t, e.Verifys, "shrink backups, other files and uncompactable transcripts never reach the gate")
 }
 
 // writeBigJournal writes the compact_test journal with session id BIG, streaming a message padded beyond testBigLimit
@@ -1062,4 +1062,182 @@ func TestNewStoreRoots(t *testing.T) {
 		_, err := NewStore(e.AgentDir, backup)
 		require.Error(t, err, name)
 	}
+}
+
+func TestBigMovesOtherFiles(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.write(t, "p/a.jsonl", header("A"), old)
+	moved := []string{"p/a/changes.jsonl", "p/a/local/x.bin", "p/notes.bin"}
+	sums := map[string]string{}
+	for _, rel := range moved {
+		path := e.sparse(t, rel, `{"type":"change"}`+"\n", testBigLimit+1, old)
+		require.NoError(t, os.Chmod(path, 0o604))
+		sums[rel] = fileSum(t, path)
+	}
+	e.sparse(t, "p/exact.bin", "x", testBigLimit, old)
+	e.sparse(t, "root.bin", "x", testBigLimit+1, old)
+
+	require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Big(e.ctx()))
+
+	for _, rel := range moved {
+		dst := filepath.Join(e.Backup, sessionsDirName, rel)
+		assert.Equal(t, sums[rel], fileSum(t, dst), rel)
+		info, err := os.Stat(dst)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o604), info.Mode().Perm(), rel)
+		assert.True(t, info.ModTime().Equal(old), rel)
+		assert.NoFileExists(t, filepath.Join(e.Sessions, rel))
+	}
+	assert.FileExists(t, filepath.Join(e.Sessions, "p/exact.bin"), "a file of exactly the limit stays")
+	assert.FileExists(t, filepath.Join(e.Sessions, "root.bin"), "a root-level file is not a session file")
+	assert.FileExists(t, filepath.Join(e.Sessions, "p/a.jsonl"), "the small transcript stays")
+	assert.Zero(t, e.Verifys, "other files never reach the gate")
+}
+
+// heldOnLinkFS marks Held[ID] when a blob is linked, i.e. during blob preservation.
+type heldOnLinkFS struct {
+	Held map[SessionID]bool
+	ID   SessionID
+}
+
+func (f heldOnLinkFS) RenameNoReplace(src, dst string) error {
+	return osFileSystem{}.RenameNoReplace(src, dst)
+}
+
+func (f heldOnLinkFS) Link(src, dst string) error {
+	f.Held[f.ID] = true
+	return osFileSystem{}.Link(src, dst)
+}
+
+func TestOtherFileWaitsForItsGroup(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		leases fakeLeases
+		mtime  time.Time
+		open   string
+		turn   bool
+	}{
+		"main id held":                  {leases: fakeLeases{Held: map[SessionID]bool{"A": true}}, mtime: old},
+		"main id unknown":               {leases: fakeLeases{Unknown: map[SessionID]bool{"A": true}}, mtime: old},
+		"nested id held":                {leases: fakeLeases{Held: map[SessionID]bool{"A-SUB": true}}, mtime: old},
+		"group path open":               {leases: fakeLeases{}, mtime: old, open: "p/a.jsonl"},
+		"recently modified":             {leases: fakeLeases{}, mtime: testNow.Add(-time.Minute)},
+		"held during blob preservation": {leases: fakeLeases{Held: map[SessionID]bool{}}, mtime: old, turn: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			h := e.storeBlob(t, "image")
+			e.write(t, "p/a.jsonl", header("A"), old)
+			e.write(t, "p/a/W.jsonl", header("A-SUB"), old)
+			target := e.sparse(t, "p/a/changes.jsonl", `{"content":"blob:sha256:`+h+`"}`+"\n", testBigLimit+1, tc.mtime)
+			if tc.open != "" {
+				f, err := os.Open(filepath.Join(e.Sessions, tc.open))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = f.Close() })
+			}
+			a := e.archiver(t, tc.leases, nil, false)
+			if tc.turn {
+				a.Mover.FS = heldOnLinkFS{Held: tc.leases.Held, ID: "A"}
+			}
+
+			require.NoError(t, a.Big(e.ctx()))
+
+			assert.FileExists(t, target)
+			assert.NoDirExists(t, filepath.Join(e.Backup, sessionsDirName))
+		})
+	}
+	t.Run("lease failure aborts", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		e.write(t, "p/a.jsonl", header("A"), old)
+		target := e.sparse(t, "p/a/changes.jsonl", "x", testBigLimit+1, old)
+
+		err := e.archiver(t, fakeLeases{Fail: true}, nil, false).Big(e.ctx())
+
+		require.ErrorAs(t, err, &LivenessError{})
+		assert.FileExists(t, target)
+		assert.NoDirExists(t, filepath.Join(e.Backup, sessionsDirName))
+	})
+}
+
+// wholeScan is the reference result: blobRefPattern over the whole input at once.
+func wholeScan(input []byte) map[BlobHash]struct{} {
+	refs := map[BlobHash]struct{}{}
+	for _, m := range blobRefPattern.FindAllSubmatch(input, -1) {
+		refs[BlobHash(strings.ToLower(string(m[1])))] = struct{}{}
+	}
+	return refs
+}
+
+func TestChunkedBlobScanEqualsWholeScan(t *testing.T) {
+	t.Parallel()
+	const chunk = 128
+	ref := blobRefPrefix + hexSum("image")
+	other := blobRefPrefix + hexSum("other")
+	for name, tmpl := range map[string]string{
+		"plain":            " " + ref + " ",
+		"word byte after":  " " + ref + "x",
+		"word byte before": "x" + ref + " ",
+		"at EOF":           " " + ref,
+	} {
+		// Every placement of the reference around the first two chunk boundaries.
+		for offset := 0; offset <= 2*chunk+blobScanCarry; offset++ {
+			input := []byte(strings.Repeat("a", offset) + tmpl)
+			got := map[BlobHash]struct{}{}
+			require.NoError(t, scanBlobRefs(bytes.NewReader(input), chunk, got))
+			require.Equal(t, wholeScan(input), got, "%s at offset %d", name, offset)
+		}
+	}
+	// A newline-less input of many chunks with several references.
+	input := []byte(strings.Repeat("a", 3*chunk) + " " + ref + " " + strings.Repeat("b", 5*chunk+7) + " " + other + " " +
+		strings.Repeat("c", chunk) + ref + "x " + strings.Repeat("d", chunk-3) + " " + strings.ToUpper(other))
+	got := map[BlobHash]struct{}{}
+	require.NoError(t, scanBlobRefs(bytes.NewReader(input), chunk, got))
+	assert.Equal(t, wholeScan(input), got)
+	assert.Len(t, got, 2, "both hashes found once, the word-continued one not")
+}
+
+func TestMirrorMergeWithChangeJournal(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.write(t, "p/x.jsonl", header("X"), old)
+	e.sparse(t, "p/x/changes.jsonl", "older\n", testBigLimit+1, old)
+	require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, "p/x"), old, old))
+	a := e.archiver(t, fakeLeases{}, nil, false)
+
+	require.NoError(t, a.Big(e.ctx()))
+	e.write(t, "p/x/changes.jsonl", "newer\n", old)
+	require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, "p/x"), old, old))
+	require.NoError(t, a.Unused(e.ctx()))
+
+	mirror := filepath.Join(e.Backup, sessionsDirName, "p/x")
+	older, err := os.ReadFile(filepath.Join(mirror, "changes.jsonl"))
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(string(older), "older\n"), "the unsuffixed name keeps the older segment")
+	assertContent(t, filepath.Join(mirror, "changes.jsonl.20261206T120000Z"), "newer\n")
+	assert.NoDirExists(t, filepath.Join(e.Sessions, "p/x"), "source dir merged away")
+}
+
+func TestReadTranscriptIDClassifies(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for name, tc := range map[string]struct {
+		content string
+		id      SessionID
+	}{
+		"not JSON":       {"not json\n", ""},
+		"binary":         {"\x00\xff\xfe binary", ""},
+		"numeric id":     {`{"type":"session","id":5}` + "\n", ""},
+		"session header": {header("H"), "H"},
+	} {
+		path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
+		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+		id, err := readTranscriptID(path)
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.id, id, name)
+	}
+	_, err := readTranscriptID(dir)
+	require.Error(t, err, "a reader error is returned")
 }

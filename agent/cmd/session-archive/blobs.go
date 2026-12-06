@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -20,10 +19,34 @@ import (
 // Blob preservation exists because `omp gc` unlinks every blob that nothing under the sessions root references:
 // once a session leaves the sessions root, its images would be swept unless the backup holds them too.
 
-// blobRefPattern is omp's scan pattern for blob references in transcript bytes.
+const (
+	// blobRefPrefix starts every blob reference omp writes.
+	//
+	// Example: "blob:sha256:<64 hex>".
+	blobRefPrefix = "blob:sha256:"
+	// blobHashLen is the hex length of a blob's sha256.
+	//
+	// Example: len("0027471026...") is 64.
+	blobHashLen = 64
+	// blobRefLen is the byte length of one blob reference: the prefix plus the hash.
+	//
+	// Example: len("blob:sha256:<64 hex>") is 76.
+	blobRefLen = len(blobRefPrefix) + blobHashLen
+	// blobScanCarry is how many bytes each scan chunk carries into the next: one reference plus the byte before it,
+	// so a reference cut by a chunk boundary is matched whole, with both of its word boundaries visible.
+	//
+	// Example: 77.
+	blobScanCarry = blobRefLen + 1
+	// blobScanChunk is how many new bytes each scan step reads; the scan holds only this plus blobScanCarry.
+	//
+	// Example: a 115 MB journal is scanned in 110 steps of 1 MiB.
+	blobScanChunk = 1 << 20
+)
+
+// blobRefPattern is omp's scan pattern for blob references in session file bytes.
 //
 // Example: "blob:sha256:<64 hex>" inside an image content part.
-var blobRefPattern = regexp.MustCompile(`(?i)\bblob:sha256:([a-f0-9]{64})\b`)
+var blobRefPattern = regexp.MustCompile(`(?i)\b` + blobRefPrefix + `([a-f0-9]{` + strconv.Itoa(blobHashLen) + `})\b`)
 
 // blobNamePattern is omp's blob-store name pattern: the content sha256, optionally with an extension.
 //
@@ -83,9 +106,8 @@ func addTreeBlobRefs(
 
 // addFileBlobRefs adds the blob hashes referenced in file path to refs.
 //
-// TODO: a line is read whole, so a newline-less file loads entirely into memory, and the scan runs about 13 MB/s;
-// switch to a chunked scan with a `blob:sha256:` overlap and a byte pre-filter if a session file or transcript line
-// exceeds 64 MiB or a unit memory peak is traced to this scan.
+// The scan is chunked rather than line by line: any session file over the size limit is a target, and a file
+// without newlines must not be read into memory whole.
 //
 // Example: err := addFileBlobRefs("/s/p/x.jsonl", refs).
 func addFileBlobRefs(
@@ -97,19 +119,40 @@ func addFileBlobRefs(
 		return err
 	}
 	defer closeJoin(&_err, f)
-	br := bufio.NewReaderSize(f, lineReadBuffer)
+	return scanBlobRefs(f, blobScanChunk, refs)
+}
+
+// scanBlobRefs adds every blobRefPattern match in r to refs, reading chunk bytes at a time and carrying the last
+// blobScanCarry bytes into the next step; the result equals a whole-input scan. A match is decided only where both
+// of its boundary bytes are visible: one that touches the buffer's end before EOF is decided next step (it then
+// starts after the first carried byte), and one that starts at the first carried byte was decided the step before.
+//
+// Example: err := scanBlobRefs(f, blobScanChunk, refs).
+func scanBlobRefs(
+	r io.Reader,
+	chunk int,
+	refs map[BlobHash]struct{},
+) error {
+	buf := make([]byte, blobScanCarry+chunk)
+	carried := 0
 	for {
-		line, err := br.ReadBytes('\n')
-		for _, m := range blobRefPattern.FindAllSubmatch(line, -1) {
-			refs[BlobHash(strings.ToLower(string(m[1])))] = struct{}{}
-		}
-		switch {
-		case err == nil:
-		case errors.Is(err, io.EOF):
-			return nil
-		default:
+		n, err := io.ReadFull(r, buf[carried:carried+chunk])
+		eof := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		if err != nil && !eof {
 			return err
 		}
+		data := buf[:carried+n]
+		for _, m := range blobRefPattern.FindAllSubmatchIndex(data, -1) {
+			decidedBefore := carried > 0 && m[0] == 0
+			undecided := m[1] == len(data) && !eof
+			if !decidedBefore && !undecided {
+				refs[BlobHash(strings.ToLower(string(data[m[2]:m[3]])))] = struct{}{}
+			}
+		}
+		if eof {
+			return nil
+		}
+		carried = copy(buf, data[len(data)-blobScanCarry:])
 	}
 }
 

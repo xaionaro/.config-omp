@@ -1,4 +1,4 @@
-// Command session-archive bounds the omp session store: it moves unused session groups and oversized transcripts
+// Command session-archive bounds the omp session store: it moves unused session groups and oversized session files
 // from ~/.omp/agent/sessions to ~/tmp/backup/omp-agent, leaving a verified compacted replacement (<10 MiB) for an
 // oversized transcript when omp resumes it identically, and preserving the blobs moved sessions reference. It never
 // moves anything a live omp leases or any process holds open, and never deletes or overwrites session data.
@@ -6,7 +6,8 @@
 // Subcommands:
 //
 //	unused  move session groups idle for -min-age (default 168h)
-//	big     archive transcripts and shrink backups over 100 MiB
+//	big     archive every session file over 100 MiB: a transcript is replaced by a verified compaction when omp
+//	        resumes it identically; every other file is moved
 //	all     unused, then big, under one run lock (what the timer runs)
 //
 // Backup layout: a session path <agent-dir>/sessions/<rel> goes to <backup>/sessions/<rel>, a blob name N to
@@ -31,12 +32,19 @@
 // Restore, while no omp uses that session, never overwriting:
 //   - a moved group: move each member from ~/tmp/backup/omp-agent/sessions/<rel> back to ~/.omp/agent/sessions/<rel>;
 //   - a compacted transcript's original: move the replacement into the backup, then the original back;
-//   - blobs: copy ~/tmp/backup/omp-agent/blobs/* into ~/.omp/agent/blobs/ without overwriting, keeping mtimes.
+//   - blobs: copy ~/tmp/backup/omp-agent/blobs/* into ~/.omp/agent/blobs/ without overwriting, keeping mtimes;
+//   - a moved file that is not a transcript leaves no replacement: move it back to <rel>. The change journal
+//     <stem>/changes.jsonl is append-only, and omp starts a new one at the old path on the session's next edit,
+//     each new process's first record of a path carrying its base; so the archived versions and any current file
+//     are consecutive segments in this order: the unsuffixed name, each suffix in timestamp order, then the live
+//     file. To restore the whole journal, concatenate them in that order into <rel>. The journal's gzip edit blobs
+//     stay in <stem>/blobs/ and move with the session.
 //
 // Collision suffixes: under ~/tmp/backup/omp-agent/sessions/<rel>, the unsuffixed name is the oldest archived
-// version of that path and each <name>.<UTC yyyymmddThhmmssZ> a later one, in timestamp order. To resume, restore
-// the newest archived version of <rel> (the latest suffix, else the unsuffixed name), compacted or not: a compacted
-// replacement resumes to the same state as its original. Earlier full-size versions hold the pre-compaction history.
+// version of that path and each <name>.<UTC yyyymmddThhmmssZ> a later one, in timestamp order. To resume a
+// transcript, restore its newest archived version (the latest suffix, else the unsuffixed name), compacted or not:
+// a compacted replacement resumes to the same state as its original. Earlier full-size versions hold the
+// pre-compaction history. For the change journal, see its restore bullet above.
 //
 // Dependencies: ~/.local/bin/cleanup-tmp must exclude ~/tmp/backup (moves keep old atimes, so its hourly -newerat
 // delete would remove every archive); blob preservation exists because `omp gc` sweeps blobs that nothing under the
@@ -107,7 +115,8 @@ const (
 	//
 	// Example: session-archive unused.
 	subcommandUnused subcommand = iota
-	// subcommandBig archives oversized transcripts.
+	// subcommandBig archives every oversized session file: a transcript by verified compaction when possible, every
+	// other file by a move.
 	//
 	// Example: session-archive big.
 	subcommandBig

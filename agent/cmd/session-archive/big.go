@@ -77,6 +77,13 @@ const (
 	//
 	// Example: "<project>/<stem>.jsonl.shrink-1.bak".
 	bigShrinkBackup
+	// bigOtherFile is any other session file: the change journal <stem>/changes.jsonl, <stem>/local/** artifacts,
+	// logs, lone project-dir files. It is moved and never compacted: no omp interface can verify that omp reads a
+	// compaction as the original, and the commit tool rebuilds the change journal's agent attribution from every
+	// record against the git working tree.
+	//
+	// Example: "<project>/<stem>/changes.jsonl" of 115 MB.
+	bigOtherFile
 )
 
 // replaceOutcome is the result of trying to replace a transcript with a verified candidate.
@@ -132,10 +139,10 @@ func snapshotOf(path string) (fileSnapshot, error) {
 	return fileSnapshot{Dev: st.Dev, Inode: st.Ino, Size: info.Size(), MTime: info.ModTime()}, nil
 }
 
-// Big archives every file above a.BigLimit under the sessions root that is a transcript or shrink backup. A
-// transcript that is not live is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to
-// the backup root; when its candidate is rejected it is only moved. An invalid config (Validate) is an error. A liveness
-// failure returns at once; an unreadable subtree is skipped.
+// Big archives every session file above a.BigLimit below a project dir of the sessions root: a transcript that is
+// not live is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to the backup root, or
+// only moved when its candidate is rejected; every other file is moved. An invalid config (Validate) is an error. A
+// liveness failure returns at once; an unreadable subtree is skipped.
 //
 // Example: err := a.Big(ctx).
 func (a Archiver) Big(ctx context.Context) error {
@@ -156,9 +163,9 @@ func (a Archiver) Big(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// bigTargetFinder collects regular files larger than limit inside project dirs that are transcripts or shrink
-// backups; other files, such as a large non-transcript .jsonl, are ignored. Unreadable entries are recorded and
-// skipped.
+// bigTargetFinder collects every regular file larger than limit below a project dir, classified shrink backup,
+// then transcript, then other file; files directly in the sessions root are not session files. Unreadable entries
+// are recorded and skipped.
 //
 // Example: filepath.WalkDir(root, f.visit).
 type bigTargetFinder struct {
@@ -199,7 +206,9 @@ func (f *bigTargetFinder) visit(
 	}
 	if id != "" {
 		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigTranscript})
+		return nil
 	}
+	f.targets = append(f.targets, bigTarget{Path: path, Kind: bigOtherFile})
 	return nil
 }
 
@@ -237,7 +246,7 @@ func (a Archiver) archiveBig(
 	}
 
 	switch t.Kind {
-	case bigShrinkBackup:
+	case bigShrinkBackup, bigOtherFile:
 		return a.moveBig(ctx, t, s0, backup)
 	case bigTranscript:
 	default:
@@ -318,8 +327,11 @@ func (a Archiver) moveBig(
 	return nil
 }
 
-// bigLive returns why t is in use, or "": its whole group for a transcript, only open descriptors for a shrink
-// backup, which omp never opens or leases.
+// bigLive returns why t is in use, or "": its whole group for a transcript or other file, only open descriptors
+// for a shrink backup, which omp never opens or leases. An other file needs the group's lease because omp appends
+// the change journal from the process that holds the session and opens it per record, so open descriptors cannot
+// show it in use, and moving it while the session runs orphans the change chain of every path the session already
+// touched; the live session also reads its local:// artifacts back.
 //
 // Example: why, err := a.bigLive(ctx, t).
 func (a Archiver) bigLive(
@@ -327,7 +339,7 @@ func (a Archiver) bigLive(
 	t bigTarget,
 ) (Reason, error) {
 	switch t.Kind {
-	case bigTranscript:
+	case bigTranscript, bigOtherFile:
 		g, err := a.Store.GroupOf(t.Path)
 		if err != nil {
 			return "", err
