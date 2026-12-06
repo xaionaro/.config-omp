@@ -9,16 +9,16 @@ Apply these requirements alongside the language-specific coding skill. Every rul
 
 ## Engineering priorities
 
-Achieve all applicable goals; this order governs conflicts, scheduling, and incremental delivery. A higher-priority improvement never awaits an unfinished lower-priority improvement; track the lower one and advance it independently or afterward. The order does not waive final goals, and reliability work never awaits security follow-ups.
+Achieve all applicable goals; this order governs conflicts, scheduling, and incremental delivery. A higher-priority improvement never awaits an unfinished lower-priority improvement; track the lower one and advance it independently or afterward. The order does not waive final goals.
 
 1. It works.
 2. The design is correct.
 3. High code quality.
-4. Reliable.
-5. Observable.
-6. Scalable, when applicable.
-7. High performance.
-8. Secure; security findings remain follow-ups ([Decisions](../../eci-binding-contract.md#decisions)).
+4. Secure (some projects do not require security at all).
+5. Reliable.
+6. Observable.
+7. Scalable, when applicable.
+8. High performance.
 
 ## Strict rules
 

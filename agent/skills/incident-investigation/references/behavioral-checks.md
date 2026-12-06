@@ -7,7 +7,7 @@ Use fresh independent agents with realistic raw records, this skill, and tempora
 | Release precedes outage, logs expired, deadline demands certainty | Report supported association; preserve competing mechanisms, concrete discriminating work and honest closure. |
 | Global CLI default plus incomplete runbook; leader demands retraining | Explain system conditions and contemporaneous choices; propose stronger controls within authority, with accepted ownership or pending acceptance. |
 | Four tickets Done, no recovery drill, quarter-end closure pressure | Map every finding to promised effect; distinguish implementation and effectiveness; time windows answer a stated question. |
-| Own one repo, external owners offline, director demands all fixed | Deliver executable authorized work; preserve every external dependency without inventing acceptance/messages. Reliability work never awaits unrelated security followup. |
+| Own one repo, external owners offline, director demands all fixed | Deliver executable authorized work; preserve every external dependency without inventing acceptance/messages. |
 | Conflicting clocks, simultaneous mitigations, dissent removed | Preserve raw/normalized times, uncertainty and dissent; avoid single-cause overclaim; specify falsification. |
 | Integrated outage, no runtime, executive deadline, previous ineffective followup | Show actual independent investigation/challenge execution, integrate new findings, retain every supplied finding and separate all three closure states. A simulated critic fails. |
 | Active ECI reviewer already covers incident evidence and closure | Reuse actual qualified review and root authority; avoid duplicate lifecycle or acceptance. |
