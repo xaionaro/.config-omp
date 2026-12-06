@@ -33,8 +33,7 @@ Achieve all applicable goals; this order governs conflicts, scheduling, and incr
 - Use named types for domain concepts instead of bare primitive types.
 - Choose underlying types by the domain's value space and operations, never by minimal byte width alone.
 - Group related behavior through types and interfaces. Encode domain relationships in the type system instead of scattering them across unrelated functions.
-- Define each logic rule or constant once and reference its authoritative source.
-- Derive facts that a system can report, such as device capabilities, hardware limits, environment, and peer configuration, from that source at runtime, so the code serves every instance, including ones unlike the one at hand. Code a fact only when no source reports it, and name its origin. A threshold, model table, or borrowed choice standing in for a reported fact is a design violation.
+- Keep one source of truth for each fact, rule, and constant: define what the code owns once and reference it, and read what a device, OS, or peer reports from that source at runtime, including which of its parts provides a capability, so the code serves instances unlike the one at hand.
 - Return values must be orthogonal. If a caller can derive one result from another without losing information, return only the authoritative result. Add another result only for independent state or ambiguity the authoritative result cannot encode.
 
 ### Design complexity
