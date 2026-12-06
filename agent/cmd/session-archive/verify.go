@@ -110,6 +110,10 @@ func (v OmpResumeVerifier) Verify(
 		if err != nil || rejection != "" {
 			return rejection, err
 		}
+		rejection, err = takeResumedFile(resp, copyPath)
+		if err != nil || rejection != "" {
+			return rejection, err
+		}
 		responses[i] = resp
 	}
 
@@ -187,15 +191,17 @@ type rpcFrame struct {
 	Success bool   `json:"success"`
 }
 
-// resume runs omp in RPC mode on transcript, sends resumeRequests and returns each response by request id with
-// data.sessionFile removed. It reads stdout frames until every response arrived, then closes stdin and waits for
-// omp to exit, all bounded by resumeTimeout; WaitDelay keeps a descendant holding a pipe from extending the wait.
-// omp's own outcome (a failed write to it, EOF or a protocol error, a non-zero exit, a timeout) is returned as a
-// rejection reason; pipe setup, start and stdin close failures are the tool's own errors.
+// resume runs omp in RPC mode on transcript, sends resumeRequests and returns each response by request id as
+// decoded. It reads stdout frames until every response arrived, then closes stdin and waits for omp to exit, all
+// bounded by resumeTimeout; WaitDelay keeps a descendant holding a pipe from extending the wait. omp's own outcome
+// (a failed write to it, EOF or a protocol error, a non-zero exit, a timeout) is returned as a rejection reason; pipe
+// setup, start and stdin close failures are the tool's own errors.
 //
-// TODO: the gate's resume holds the original session id's lease while it runs (a concurrent user resume forks to a
-// new file) and leaves two custom-session-files markers per run; run the gate under an isolated PI_CODING_AGENT_DIR
-// once a PoC shows equivalence still holds.
+// TODO: the gate's resumes take this session id's real lease, so a user's concurrent resume of the session
+// continues in a new file, and each run leaves two dangling custom-session-files markers. XDG_STATE_HOME=<scratch>/state
+// with <scratch>/state/omp created isolates both and keeps the responses equal, but starts a separate omp daemon
+// inside the scratch dir; a fresh PI_CODING_AGENT_DIR fails the resume (saved model not restorable). Revisit when omp
+// documents a lease-namespace option or a gate run causes a user-visible fork.
 //
 // Example: resp, rejection, err := v.resume(ctx, "/scratch/0.jsonl", "/scratch/sessions-0").
 func (v OmpResumeVerifier) resume(
@@ -254,7 +260,7 @@ func sendAndRead(
 }
 
 // readResponses reads omp RPC stdout lines until a successful response for every resumeRequests id arrived, and
-// returns them decoded with data.sessionFile deleted; a failed response or EOF first is an error.
+// returns them decoded; a failed response or EOF first is an error.
 //
 // Example: responses, err := readResponses(stdout).
 func readResponses(r io.Reader) (map[string]any, error) {
@@ -303,11 +309,37 @@ func collectResponse(
 	if err := json.Unmarshal(line, &decoded); err != nil {
 		return err
 	}
-	if data, ok := decoded[rpcDataKey].(map[string]any); ok {
-		delete(data, sessionFileKey)
-	}
 	responses[frame.ID] = decoded
 	return nil
+}
+
+// takeResumedFile checks that every response names copy as the file omp resumed, then deletes data.sessionFile so
+// the comparison ignores only that field. omp may resume a newer continuation of the copy's session found among its
+// directory siblings, or a fork it wrote there while another process held the session's lease; such a response
+// does not describe the candidate, so it is a rejection naming both paths. A missing or non-string sessionFile, or
+// one that cannot be stat'ed, names another file. omp reports the symlink-resolved path, so files compare by
+// os.SameFile.
+//
+// Example: rejection, err := takeResumedFile(resp, "/b/.session-archive-tmp/verify-1/1.jsonl").
+func takeResumedFile(
+	responses map[string]any,
+	copyPath string,
+) (Reason, error) {
+	copyInfo, err := os.Stat(copyPath)
+	if err != nil {
+		return "", err
+	}
+	for _, req := range resumeRequests {
+		decoded, _ := responses[req.ID].(map[string]any)
+		data, _ := decoded[rpcDataKey].(map[string]any)
+		named, _ := data[sessionFileKey].(string)
+		info, err := os.Stat(named)
+		if named == "" || err != nil || !os.SameFile(info, copyInfo) {
+			return Reason(fmt.Sprintf("omp resumed %q instead of %q", named, copyPath)), nil
+		}
+		delete(data, sessionFileKey)
+	}
+	return "", nil
 }
 
 // cloneFile makes dst a reflink of src (FICLONE), or a byte copy when the filesystem cannot reflink.

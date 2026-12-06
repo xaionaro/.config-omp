@@ -607,13 +607,16 @@ func TestKeepItemError(t *testing.T) {
 	assert.Error(t, keepItemError(ctx, "x", OmpStartError{Binary: "omp", Err: syscall.ENOENT}), "missing omp is an own failure")
 }
 
-// fakeOmpScript answers the gate's two requests; data is [1] for the first copy (original) and dataCand otherwise.
+// fakeOmpScript answers the gate's two requests with data templates: the original's copy (0.jsonl) gets
+// {"sessionFile":"FILE","sessionId":"S","v":1} and the candidate's dataCand. FILE becomes the symlink-resolved path
+// of the resumed file, as omp reports it.
 func fakeOmpScript(t *testing.T, dataCand string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "omp")
 	script := `#!/bin/sh
 data='` + dataCand + `'
-case "$*" in *"/0.jsonl"*) data='[1]';; esac
+case "$*" in *"/0.jsonl"*) data='{"sessionFile":"FILE","sessionId":"S","v":1}';; esac
+data=$(printf '%s' "$data" | sed "s#FILE#$(readlink -f "$4")#")
 read a; read b
 echo '{"type":"response","id":"1","success":true,"data":'"$data"'}'
 echo '{"type":"response","id":"2","success":true,"data":'"$data"'}'
@@ -628,26 +631,38 @@ func TestGateVerdict(t *testing.T) {
 	dir := t.TempDir()
 	orig := filepath.Join(dir, "orig.jsonl")
 	require.NoError(t, os.WriteFile(orig, []byte("x\n"), 0o600))
+	// The scratch dir is reached through a symlink, so a pass also proves omp's resolved path matches the copy.
+	realScratch := filepath.Join(dir, "real-scratch")
+	require.NoError(t, os.Mkdir(realScratch, 0o700))
+	scratch := filepath.Join(dir, "scratch")
+	require.NoError(t, os.Symlink(realScratch, scratch))
 	for name, tc := range map[string]struct {
 		data string
 		pass bool
 	}{
-		"equal array":      {"[1]", true},
-		"differing array":  {"[2]", false},
-		"differing string": {`"s"`, false},
-		"object vs array":  {`{"a":1}`, false},
+		"equal":                    {`{"sessionFile":"FILE","sessionId":"S","v":1}`, true},
+		"differing value":          {`{"sessionFile":"FILE","sessionId":"S","v":2}`, false},
+		"differing sessionId":      {`{"sessionFile":"FILE","sessionId":"T","v":1}`, false},
+		"non-object data":          {`[1]`, false},
+		"resumed another file":     {`{"sessionFile":"` + orig + `","sessionId":"S","v":1}`, false},
+		"sessionFile missing":      {`{"sessionId":"S","v":1}`, false},
+		"sessionFile not a string": {`{"sessionFile":7,"sessionId":"S","v":1}`, false},
 	} {
-		v := OmpResumeVerifier{Binary: fakeOmpScript(t, tc.data), Scratch: filepath.Join(dir, "scratch")}
+		v := OmpResumeVerifier{Binary: fakeOmpScript(t, tc.data), Scratch: scratch}
 		rejection, err := v.Verify(context.Background(), orig, orig)
 		require.NoError(t, err, name)
 		assert.Equal(t, tc.pass, rejection == "", name)
+		if name == "resumed another file" {
+			assert.Contains(t, string(rejection), orig, "names the file omp resumed")
+			assert.Contains(t, string(rejection), "1.jsonl", "names the copy it was given")
+		}
 	}
 	failing := filepath.Join(dir, "failing")
 	require.NoError(t, os.WriteFile(failing, []byte("#!/bin/sh\nexit 1\n"), 0o700))
-	rejection, err := OmpResumeVerifier{Binary: failing, Scratch: filepath.Join(dir, "scratch")}.Verify(context.Background(), orig, orig)
+	rejection, err := OmpResumeVerifier{Binary: failing, Scratch: scratch}.Verify(context.Background(), orig, orig)
 	require.NoError(t, err, "omp failing is not the tool's own error")
 	assert.NotEmpty(t, rejection, "omp failing is the gate's verdict")
-	rejection, err = OmpResumeVerifier{Binary: filepath.Join(dir, "missing"), Scratch: filepath.Join(dir, "scratch")}.Verify(context.Background(), orig, orig)
+	rejection, err = OmpResumeVerifier{Binary: filepath.Join(dir, "missing"), Scratch: scratch}.Verify(context.Background(), orig, orig)
 	require.Error(t, err, "omp that cannot start is the tool's own error")
 	assert.Empty(t, rejection)
 }
@@ -954,7 +969,7 @@ func TestReadResponses(t *testing.T) {
 		`{"type":"response","id":"2","success":true,"data":{"m":2}}` + "\n"
 	got, err := readResponses(strings.NewReader(ok))
 	require.NoError(t, err)
-	assert.Equal(t, map[string]any{"n": float64(1)}, got["1"].(map[string]any)["data"])
+	assert.Equal(t, map[string]any{"sessionFile": "/a", "n": float64(1)}, got["1"].(map[string]any)["data"])
 	assert.Len(t, got, 2)
 
 	_, err = readResponses(strings.NewReader(`{"type":"response","id":"1","success":false}` + "\n" +
