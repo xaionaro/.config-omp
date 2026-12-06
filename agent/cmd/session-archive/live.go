@@ -33,12 +33,6 @@ const (
 	procRoot = "/proc"
 )
 
-// errLivenessUnknown marks a failure to determine whether anything is in use at all; the running command returns it
-// at once and nothing further moves.
-//
-// Example: errors.Is(err, errLivenessUnknown) after the lease CLI exits non-zero.
-var errLivenessUnknown = errors.New("cannot determine whether sessions are in use")
-
 // Reason says why an item is skipped this run or why a candidate is rejected; the empty Reason means proceed.
 //
 // Example: Reason("live: lease held [01a2...]") skips a group; Reason("") lets it move.
@@ -81,7 +75,7 @@ func (r LeaseReport) Busy() bool {
 //
 // Example: report, err := q.Query(ctx, []SessionID{"01a2..."}).
 type LeaseQuery interface {
-	// Query returns the lease state of ids; an error matches errLivenessUnknown (errors.Is) and nothing may move.
+	// Query returns the lease state of ids; an error is a LivenessError and nothing may move.
 	//
 	// Example: report, err := q.Query(ctx, ids).
 	Query(
@@ -99,7 +93,7 @@ type OmpLeaseQuery struct {
 }
 
 // Query runs `omp session lease --json -- <ids>` under leaseTimeout and parses its {held, unknown} report; a
-// non-zero exit, timeout or unparsable output is a LivenessError, which matches errLivenessUnknown (errors.Is).
+// non-zero exit, timeout or unparsable output is a LivenessError.
 //
 // Example: report, err := OmpLeaseQuery{Binary: "omp"}.Query(ctx, []SessionID{"01a2..."}).
 func (q OmpLeaseQuery) Query(
@@ -119,25 +113,25 @@ func (q OmpLeaseQuery) Query(
 	cmd.WaitDelay = childWaitDelay
 	if err := cmd.Run(); err != nil {
 		return LeaseReport{}, LivenessError{
-			Step:   livenessLeaseRun,
+			Step:   leaseRunStep,
 			Err:    err,
 			Stderr: string(bytes.TrimSpace(stderr.Bytes())),
 		}
 	}
 	var report LeaseReport
-	dec := json.NewDecoder(&stdout)
+	// Decode from a reader over the captured bytes so the error keeps the whole output.
+	dec := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
 	// Fail closed: a field this tool does not know may be a new busy category omp added.
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&report); err != nil {
 		return LeaseReport{}, LivenessError{
-			Step:   livenessLeaseDecode,
+			Step:   leaseDecodeStep,
 			Output: stdout.String(),
 			Err:    err,
 		}
 	}
 	if report.Held == nil || report.Unknown == nil {
-		return LeaseReport{}, fmt.Errorf("%w: omp session lease output %q lacks held or unknown", errLivenessUnknown,
-			stdout.String())
+		return LeaseReport{}, LivenessError{Step: leaseFieldsStep, Output: stdout.String()}
 	}
 	return report, nil
 }
@@ -151,8 +145,7 @@ type LiveCheck struct {
 
 // GroupLive returns why the group with entries is live, or "" when it is not: any transcript id in it (nested
 // included) is lease-held or unknown to omp, or any path in it is open in any process. Call it immediately before
-// moving the group. A failure to determine liveness matches errLivenessUnknown (errors.Is); a group-local read
-// failure does not.
+// moving the group. A failure to determine liveness is a LivenessError; a group-local read failure is not.
 //
 // Example: why, err := c.GroupLive(ctx, entries).
 func (c LiveCheck) GroupLive(
@@ -200,13 +193,13 @@ func (c LiveCheck) FileLive(path string) (Reason, error) {
 
 // openPaths returns the set of cleaned absolute paths currently open by any process visible in procfs. Processes
 // that exit or deny access mid-scan are skipped because their descriptors cannot be inspected anyway; any other
-// failure is a LivenessError, which matches errLivenessUnknown (errors.Is).
+// failure is a LivenessError.
 //
 // Example: open, err := openPaths(); _, busy := open["/x/s.jsonl"].
 func openPaths() (map[string]struct{}, error) {
 	pids, err := os.ReadDir(procRoot)
 	if err != nil {
-		return nil, LivenessError{Step: livenessProcfsScan, Err: err}
+		return nil, LivenessError{Step: procfsScanStep, Err: err}
 	}
 	open := map[string]struct{}{}
 	for _, pid := range pids {
@@ -214,7 +207,7 @@ func openPaths() (map[string]struct{}, error) {
 			continue // not a process entry
 		}
 		if err := addOpenPaths(filepath.Join(procRoot, pid.Name(), "fd"), open); err != nil {
-			return nil, LivenessError{Step: livenessProcfsScan, Err: err}
+			return nil, LivenessError{Step: procfsScanStep, Err: err}
 		}
 	}
 	return open, nil
@@ -253,29 +246,33 @@ func addOpenPaths(
 
 // LivenessStep names the liveness check that failed.
 //
-// Example: livenessLeaseRun.
+// Example: leaseRunStep.
 type LivenessStep int
 
 const (
-	// livenessProcfsScan is the scan of /proc for open session files.
+	// procfsScanStep is the scan of /proc for open session files.
 	//
-	// Example: LivenessError{Step: livenessProcfsScan, Err: err}.
-	livenessProcfsScan LivenessStep = iota
-	// livenessLeaseRun is running `omp session lease`.
+	// Example: LivenessError{Step: procfsScanStep, Err: err}.
+	procfsScanStep LivenessStep = iota
+	// leaseRunStep is running `omp session lease`.
 	//
-	// Example: LivenessError{Step: livenessLeaseRun, Err: err, Stderr: "boom"}.
-	livenessLeaseRun
-	// livenessLeaseDecode is decoding `omp session lease` output.
+	// Example: LivenessError{Step: leaseRunStep, Err: err, Stderr: "boom"}.
+	leaseRunStep
+	// leaseDecodeStep is decoding `omp session lease` output.
 	//
-	// Example: LivenessError{Step: livenessLeaseDecode, Output: "{}", Err: err}.
-	livenessLeaseDecode
+	// Example: LivenessError{Step: leaseDecodeStep, Output: "{}", Err: err}.
+	leaseDecodeStep
+	// leaseFieldsStep is lease output that decodes but lacks held or unknown.
+	//
+	// Example: LivenessError{Step: leaseFieldsStep, Output: "{}"}.
+	leaseFieldsStep
 )
 
-// LivenessError is a failed liveness check: Step names it, Err is the cause, Stderr the lease CLI's trimmed stderr
-// (livenessLeaseRun only) and Output its stdout (livenessLeaseDecode only). It matches errLivenessUnknown
-// (errors.Is), so the duty loops stop on it.
+// LivenessError is a failure to determine whether anything is in use at all; the running command returns it at
+// once and nothing further moves. Step names the failed check, Err is its cause (none for leaseFieldsStep), Stderr
+// the lease CLI's trimmed stderr (leaseRunStep) and Output its whole stdout (leaseDecodeStep, leaseFieldsStep).
 //
-// Example: LivenessError{Step: livenessLeaseRun, Err: err, Stderr: "boom"}.
+// Example: errors.As(err, &LivenessError{}) after the lease CLI exits non-zero.
 type LivenessError struct {
 	Step   LivenessStep
 	Output string
@@ -283,29 +280,26 @@ type LivenessError struct {
 	Err    error
 }
 
-// Error formats the sentinel, the step's context and the cause.
+// Error formats the failed check, its context and the cause.
 //
 // Example: "cannot determine whether sessions are in use: omp session lease: exit status 1 (stderr: boom)".
 func (e LivenessError) Error() string {
-	prefix := errLivenessUnknown.Error() + ": "
+	prefix := "cannot determine whether sessions are in use: "
 	switch e.Step {
-	case livenessLeaseRun:
-		return prefix + "omp session lease: " + e.Err.Error() + " (stderr: " + e.Stderr + ")"
-	case livenessLeaseDecode:
-		return prefix + "parsing omp session lease output " + strconv.Quote(e.Output) + ": " + e.Err.Error()
-	default:
+	case procfsScanStep:
 		return prefix + e.Err.Error()
+	case leaseRunStep:
+		return prefix + "omp session lease: " + e.Err.Error() + " (stderr: " + e.Stderr + ")"
+	case leaseDecodeStep:
+		return prefix + "parsing omp session lease output " + strconv.Quote(e.Output) + ": " + e.Err.Error()
+	case leaseFieldsStep:
+		return prefix + "omp session lease output " + strconv.Quote(e.Output) + " lacks held or unknown"
+	default:
+		return prefix + "LivenessStep(" + strconv.Itoa(int(e.Step)) + ")"
 	}
 }
 
-// Is reports errLivenessUnknown.
-//
-// Example: errors.Is(LivenessError{Err: err}, errLivenessUnknown) is true.
-func (e LivenessError) Is(target error) bool {
-	return target == errLivenessUnknown
-}
-
-// Unwrap returns the cause.
+// Unwrap returns the cause, nil for leaseFieldsStep.
 //
 // Example: errors.Is(err, fs.ErrPermission).
 func (e LivenessError) Unwrap() error {

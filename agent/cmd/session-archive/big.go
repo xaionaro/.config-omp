@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -126,7 +127,7 @@ func snapshotOf(path string) (fileSnapshot, error) {
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return fileSnapshot{}, fmt.Errorf("stat %q: no syscall.Stat_t", path)
+		return fileSnapshot{}, StatTypeError{Path: path}
 	}
 	return fileSnapshot{Dev: st.Dev, Inode: st.Ino, Size: info.Size(), MTime: info.ModTime()}, nil
 }
@@ -148,7 +149,7 @@ func (a Archiver) Big(ctx context.Context) error {
 	for _, t := range finder.targets {
 		err := keepItemError(ctx, t.Path, a.archiveBig(ctx, t))
 		errs = append(errs, err)
-		if errors.Is(err, errLivenessUnknown) {
+		if errors.As(err, &LivenessError{}) {
 			break
 		}
 	}
@@ -240,7 +241,7 @@ func (a Archiver) archiveBig(
 		return a.moveBig(ctx, t, s0, backup)
 	case bigTranscript:
 	default:
-		return fmt.Errorf("unknown big target kind %d", t.Kind)
+		return UnknownValueError{Kind: "big target kind", Value: int(t.Kind)}
 	}
 	outcome, err := a.tryReplace(ctx, t, s0, backup)
 	if err != nil {
@@ -252,7 +253,7 @@ func (a Archiver) archiveBig(
 	case replaceMoveOnly:
 		return a.moveBig(ctx, t, s0, backup)
 	default:
-		return fmt.Errorf("unknown replace outcome %d", outcome)
+		return UnknownValueError{Kind: "replace outcome", Value: int(outcome)}
 	}
 }
 
@@ -339,7 +340,7 @@ func (a Archiver) bigLive(
 	case bigShrinkBackup:
 		return a.Live.FileLive(t.Path)
 	default:
-		return "", fmt.Errorf("unknown big target kind %d", t.Kind)
+		return "", UnknownValueError{Kind: "big target kind", Value: int(t.Kind)}
 	}
 }
 
@@ -389,7 +390,7 @@ func buildCandidate(path string) (string, Reason, error) {
 	}
 	var rejection Reason
 	err = writeCandidate(src, tmp)
-	if errors.Is(err, errNotCompactable) {
+	if errors.As(err, &NotCompactableError{}) {
 		rejection, err = Reason(err.Error()), nil
 	}
 	if err == nil && rejection == "" {
@@ -451,4 +452,18 @@ func (a Archiver) publishCandidate(
 	logger.Infof(ctx, "replaced %s (%d -> %d bytes), original at %s, preserved %d blob names", t.Path, s0.Size,
 		info.Size(), dst, n)
 	return replaceDone, nil
+}
+
+// StatTypeError is a file whose stat result carries no syscall.Stat_t, so its inode cannot be compared.
+//
+// Example: StatTypeError{Path: "/s/p/x.jsonl"}.
+type StatTypeError struct {
+	Path string
+}
+
+// Error names the path.
+//
+// Example: `stat "/s/p/x.jsonl": no syscall.Stat_t`.
+func (e StatTypeError) Error() string {
+	return "stat " + strconv.Quote(e.Path) + ": no syscall.Stat_t"
 }

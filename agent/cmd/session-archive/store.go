@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -90,7 +89,7 @@ func NewStore(
 	}
 	for _, dir := range []string{s.AgentDir, s.Sessions, s.Blobs} {
 		if pathWithin(s.Backup, dir) || pathWithin(dir, s.Backup) {
-			return Store{}, fmt.Errorf("backup root %q and %q contain each other", s.Backup, dir)
+			return Store{}, RootOverlapError{Backup: s.Backup, Dir: dir}
 		}
 	}
 	same, err := sameFilesystem(s.Sessions, s.Backup)
@@ -98,8 +97,7 @@ func NewStore(
 		return Store{}, err
 	}
 	if !same {
-		return Store{}, fmt.Errorf("backup root %q is not on the sessions root's filesystem %q; session moves must stay atomic renames",
-			s.Backup, s.Sessions)
+		return Store{}, RootFilesystemError{Backup: s.Backup, Sessions: s.Sessions}
 	}
 	return s, nil
 }
@@ -187,7 +185,7 @@ func pathWithin(
 // Example: s.SessionBackupPath(s.Sessions + "/p/x.jsonl") is s.Backup + "/sessions/p/x.jsonl".
 func (s Store) SessionBackupPath(path string) (string, error) {
 	if path == s.Sessions || !pathWithin(path, s.Sessions) {
-		return "", fmt.Errorf("%q is not below sessions root %q", path, s.Sessions)
+		return "", OutsideStoreError{Path: path, Sessions: s.Sessions}
 	}
 	return filepath.Join(s.Backup, sessionsDirName, strings.TrimPrefix(path, s.Sessions+string(filepath.Separator))), nil
 }
@@ -324,7 +322,7 @@ func (s Store) GroupOf(path string) (Group, error) {
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
 	if len(parts) < 2 || parts[0] == ".." {
-		return Group{}, fmt.Errorf("%q is not inside a project dir of %q", path, s.Sessions)
+		return Group{}, OutsideStoreError{Path: path, Sessions: s.Sessions, InProject: true}
 	}
 	project := filepath.Join(s.Sessions, parts[0])
 	info, err := os.Lstat(filepath.Join(project, parts[1]))
@@ -344,7 +342,7 @@ func (s Store) RelistGroup(key GroupKey) (Group, error) {
 		return Group{}, err
 	}
 	if len(groups) != 1 {
-		return Group{}, fmt.Errorf("group %s in %q: %w", key.Name, key.Project, fs.ErrNotExist)
+		return Group{}, GroupGoneError{Name: key.Name, Project: key.Project}
 	}
 	return groups[0], nil
 }
@@ -561,8 +559,10 @@ func (k RootKind) String() string {
 		return "sessions root"
 	case rootBlobs:
 		return "blob store"
-	default:
+	case rootBackup:
 		return "backup root"
+	default:
+		return "RootKind(" + strconv.Itoa(int(k)) + ")"
 	}
 }
 
@@ -591,4 +591,77 @@ func (e RootError) Error() string {
 // Example: errors.Is(err, fs.ErrNotExist).
 func (e RootError) Unwrap() error {
 	return e.Err
+}
+
+// RootOverlapError is a backup root and Dir (agent dir, sessions root or blob store) that contain each other.
+//
+// Example: RootOverlapError{Backup: "/a/backup", Dir: "/a"}.
+type RootOverlapError struct {
+	Backup string
+	Dir    string
+}
+
+// Error names both roots.
+//
+// Example: `backup root "/a/backup" and "/a" contain each other`.
+func (e RootOverlapError) Error() string {
+	return "backup root " + strconv.Quote(e.Backup) + " and " + strconv.Quote(e.Dir) + " contain each other"
+}
+
+// RootFilesystemError is a backup root on another filesystem than the sessions root.
+//
+// Example: RootFilesystemError{Backup: "/proc/b", Sessions: "/s"}.
+type RootFilesystemError struct {
+	Backup   string
+	Sessions string
+}
+
+// Error names both roots and why they must share a filesystem.
+//
+// Example: `backup root "/proc/b" is not on the sessions root's filesystem "/s"; session moves must stay atomic renames`.
+func (e RootFilesystemError) Error() string {
+	return "backup root " + strconv.Quote(e.Backup) + " is not on the sessions root's filesystem " +
+		strconv.Quote(e.Sessions) + "; session moves must stay atomic renames"
+}
+
+// OutsideStoreError is a Path not below the Sessions root or, with InProject, not inside one of its project dirs.
+//
+// Example: OutsideStoreError{Path: "/x", Sessions: "/s"}.
+type OutsideStoreError struct {
+	Path      string
+	Sessions  string
+	InProject bool
+}
+
+// Error names the path and the sessions root.
+//
+// Example: `"/x" is not below sessions root "/s"`.
+func (e OutsideStoreError) Error() string {
+	if e.InProject {
+		return strconv.Quote(e.Path) + " is not inside a project dir of " + strconv.Quote(e.Sessions)
+	}
+	return strconv.Quote(e.Path) + " is not below sessions root " + strconv.Quote(e.Sessions)
+}
+
+// GroupGoneError is a group that is no longer listed in its project dir; it wraps fs.ErrNotExist, so the run reads
+// it as a vanished item.
+//
+// Example: GroupGoneError{Name: "2026-12-06T10-42-14-474Z_01a2", Project: "/s/p"}.
+type GroupGoneError struct {
+	Name    string
+	Project string
+}
+
+// Error names the group and its project.
+//
+// Example: `group x in "/s/p": file does not exist`.
+func (e GroupGoneError) Error() string {
+	return "group " + e.Name + " in " + strconv.Quote(e.Project) + ": " + fs.ErrNotExist.Error()
+}
+
+// Unwrap returns fs.ErrNotExist.
+//
+// Example: errors.Is(err, fs.ErrNotExist).
+func (e GroupGoneError) Unwrap() error {
+	return fs.ErrNotExist
 }

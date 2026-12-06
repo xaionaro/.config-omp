@@ -81,7 +81,7 @@ func TestCompactionRefusals(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			_, err := compactBytes(t, lines)
-			require.ErrorIs(t, err, errNotCompactable)
+			require.ErrorAs(t, err, &NotCompactableError{})
 		})
 	}
 	// The same journal without the defect compacts, so each refusal is caused by its defect.

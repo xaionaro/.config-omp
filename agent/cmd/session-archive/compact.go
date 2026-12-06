@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"strconv"
@@ -95,11 +94,118 @@ func carriesState(t EntryType) bool {
 	}
 }
 
-// errNotCompactable marks a transcript whose structure admits no tail-keep candidate; the caller moves it without
-// replacement.
+// NotCompactableProblem names why a transcript's structure admits no tail-keep candidate.
 //
-// Example: errors.Is(err, errNotCompactable) for a transcript without a summarized compaction.
-var errNotCompactable = errors.New("transcript is not compactable")
+// Example: noSummaryProblem.
+type NotCompactableProblem int
+
+const (
+	// noHeaderProblem is no session header within headerRecordLimit records.
+	//
+	// Example: NotCompactableError{Problem: noHeaderProblem}.
+	noHeaderProblem NotCompactableProblem = iota
+	// noSummaryProblem is no compaction with a non-empty summary.
+	//
+	// Example: NotCompactableError{Problem: noSummaryProblem}.
+	noSummaryProblem
+	// startBeforeHeaderProblem is a retained start at or before the header.
+	//
+	// Example: NotCompactableError{Problem: startBeforeHeaderProblem}.
+	startBeforeHeaderProblem
+	// missingEntryProblem is a compaction naming entry ID, which the transcript lacks.
+	//
+	// Example: NotCompactableError{Problem: missingEntryProblem, ID: "a1"}.
+	missingEntryProblem
+	// noKeptEntryProblem is no compaction naming any kept entry.
+	//
+	// Example: NotCompactableError{Problem: noKeptEntryProblem}.
+	noKeptEntryProblem
+	// lineDecodeProblem is the line at Offset not decoding; Err is the JSON cause.
+	//
+	// Example: NotCompactableError{Problem: lineDecodeProblem, Offset: 42, Err: err}.
+	lineDecodeProblem
+	// duplicateIDProblem is entry ID kept twice.
+	//
+	// Example: NotCompactableError{Problem: duplicateIDProblem, ID: "a1"}.
+	duplicateIDProblem
+	// parentNotStringProblem is a parentId value ParentID that is not a string; Err is the JSON cause.
+	//
+	// Example: NotCompactableError{Problem: parentNotStringProblem, ParentID: json.RawMessage("7"), Err: err}.
+	parentNotStringProblem
+	// parentNotKeptProblem is a parentId ID that the candidate does not keep.
+	//
+	// Example: NotCompactableError{Problem: parentNotKeptProblem, ID: "a1"}.
+	parentNotKeptProblem
+	// tooLargeProblem is a candidate of Size bytes, at or above compactLimit.
+	//
+	// Example: NotCompactableError{Problem: tooLargeProblem, Size: 11 << 20}.
+	tooLargeProblem
+	// notObjectProblem is an entry that is not a JSON object.
+	//
+	// Example: NotCompactableError{Problem: notObjectProblem}.
+	notObjectProblem
+	// noParentIDProblem is an entry without a top-level parentId.
+	//
+	// Example: NotCompactableError{Problem: noParentIDProblem}.
+	noParentIDProblem
+)
+
+// NotCompactableError marks a transcript whose structure admits no tail-keep candidate; the caller moves it without
+// replacement. Problem names why; ID, Offset, ParentID and Size carry the value the problem names, Err the JSON
+// cause of a decode problem.
+//
+// Example: errors.As(err, &NotCompactableError{}) for a transcript without a summarized compaction.
+type NotCompactableError struct {
+	Problem  NotCompactableProblem
+	ID       EntryID
+	Offset   int64
+	ParentID json.RawMessage
+	Size     int64
+	Err      error
+}
+
+// Error names the problem and its value.
+//
+// Example: "transcript is not compactable: duplicate id a1".
+func (e NotCompactableError) Error() string {
+	prefix := "transcript is not compactable: "
+	switch e.Problem {
+	case noHeaderProblem:
+		return prefix + "no session header in the first " + strconv.Itoa(headerRecordLimit) + " records"
+	case noSummaryProblem:
+		return prefix + "no compaction with a summary"
+	case startBeforeHeaderProblem:
+		return prefix + "retained start precedes the header"
+	case missingEntryProblem:
+		return prefix + "a compaction names missing entry " + string(e.ID)
+	case noKeptEntryProblem:
+		return prefix + "no compaction names a kept entry"
+	case lineDecodeProblem:
+		return prefix + "line at offset " + strconv.FormatInt(e.Offset, 10) + ": " + e.Err.Error()
+	case duplicateIDProblem:
+		return prefix + "duplicate id " + string(e.ID)
+	case parentNotStringProblem:
+		return prefix + "parentId " + string(e.ParentID) + " is not a string: " + e.Err.Error()
+	case parentNotKeptProblem:
+		return prefix + "parentId " + string(e.ID) + " is not kept"
+	case tooLargeProblem:
+		return prefix + "candidate would be " + strconv.FormatInt(e.Size, 10) + " bytes, limit " +
+			strconv.Itoa(compactLimit)
+	case notObjectProblem:
+		return prefix + "entry is not a JSON object"
+	case noParentIDProblem:
+		return prefix + "entry has no parentId"
+	default:
+		return prefix + "NotCompactableProblem(" + strconv.Itoa(int(e.Problem)) + ")"
+	}
+}
+
+// Unwrap returns the JSON cause of a decode problem, nil otherwise.
+//
+// Example: var se *json.SyntaxError; errors.As(err, &se).
+func (e NotCompactableError) Unwrap() error {
+	return e.Err
+}
 
 // entryRecord is the subset of a transcript line's JSON that this tool reads.
 //
@@ -177,7 +283,7 @@ type CompactionPlan struct {
 // PlanCompaction scans transcript r (one JSON record per line) and plans its tail-keep candidate: the boundary is
 // the newest compaction with a non-empty string summary; the retained start is the earliest entry named as kept by
 // the boundary or any later compaction; the candidate keeps the title slot and header, the newest pre-start state
-// entry per (type, customType) and every line from the retained start on. It returns errNotCompactable when no
+// entry per (type, customType) and every line from the retained start on. It returns a NotCompactableError when no
 // boundary or retained start exists.
 //
 // Example: plan, err := PlanCompaction(f).
@@ -194,7 +300,7 @@ func PlanCompaction(r io.Reader) (CompactionPlan, error) {
 		}
 	}
 	if header < 0 {
-		return CompactionPlan{}, fmt.Errorf("%w: no session header in the first %d records", errNotCompactable, headerRecordLimit)
+		return CompactionPlan{}, NotCompactableError{Problem: noHeaderProblem}
 	}
 	boundary := -1
 	for i := len(entries) - 1; i > header; i-- {
@@ -204,14 +310,14 @@ func PlanCompaction(r io.Reader) (CompactionPlan, error) {
 		}
 	}
 	if boundary < 0 {
-		return CompactionPlan{}, fmt.Errorf("%w: no compaction with a summary", errNotCompactable)
+		return CompactionPlan{}, NotCompactableError{Problem: noSummaryProblem}
 	}
 	start, err := retainedStart(entries, boundary)
 	if err != nil {
 		return CompactionPlan{}, err
 	}
 	if start <= header {
-		return CompactionPlan{}, fmt.Errorf("%w: retained start precedes the header", errNotCompactable)
+		return CompactionPlan{}, NotCompactableError{Problem: startBeforeHeaderProblem}
 	}
 
 	last := entries[len(entries)-1]
@@ -244,7 +350,7 @@ func PlanCompaction(r io.Reader) (CompactionPlan, error) {
 }
 
 // retainedStart returns the earliest index named as kept by the compaction at boundary or any later compaction; a
-// named id missing from the transcript, or no named id at all, is errNotCompactable.
+// named id missing from the transcript, or no named id at all, is a NotCompactableError.
 //
 // Example: start, err := retainedStart(entries, boundary).
 func retainedStart(
@@ -265,18 +371,18 @@ func retainedStart(
 	for _, id := range named {
 		j, ok := index[id]
 		if !ok {
-			return 0, fmt.Errorf("%w: a compaction names missing entry %s", errNotCompactable, id)
+			return 0, NotCompactableError{Problem: missingEntryProblem, ID: id}
 		}
 		start = min(start, j)
 	}
 	if start == len(entries) {
-		return 0, fmt.Errorf("%w: no compaction names a kept entry", errNotCompactable)
+		return 0, NotCompactableError{Problem: noKeptEntryProblem}
 	}
 	return start, nil
 }
 
-// scanEntries reads every line of r and returns its metadata; a line that is not a JSON object is
-// errNotCompactable.
+// scanEntries reads every line of r and returns its metadata; a line that is not a JSON object is a
+// NotCompactableError.
 //
 // Example: entries, err := scanEntries(f).
 func scanEntries(r io.Reader) ([]entryMeta, error) {
@@ -295,7 +401,7 @@ func scanEntries(r io.Reader) ([]entryMeta, error) {
 		}
 		var rec entryRecord
 		if uerr := json.Unmarshal(line, &rec); uerr != nil {
-			return nil, EntryDecodeError{Offset: offset, Err: uerr}
+			return nil, NotCompactableError{Problem: lineDecodeProblem, Offset: offset, Err: uerr}
 		}
 		meta := entryMeta{
 			Offset:     offset,
@@ -341,7 +447,7 @@ func (p CompactionPlan) Validate() error {
 	kept := make(map[EntryID]struct{}, len(p.keptIDs))
 	for _, id := range p.keptIDs {
 		if _, dup := kept[id]; dup {
-			return fmt.Errorf("%w: duplicate id %s", errNotCompactable, id)
+			return NotCompactableError{Problem: duplicateIDProblem, ID: id}
 		}
 		kept[id] = struct{}{}
 	}
@@ -365,17 +471,17 @@ func checkParent(
 	}
 	var id EntryID
 	if err := json.Unmarshal(raw, &id); err != nil {
-		return EntryDecodeError{ParentID: raw, Err: err}
+		return NotCompactableError{Problem: parentNotStringProblem, ParentID: raw, Err: err}
 	}
 	if _, ok := kept[id]; !ok {
-		return fmt.Errorf("%w: parentId %s is not kept", errNotCompactable, id)
+		return NotCompactableError{Problem: parentNotKeptProblem, ID: id}
 	}
 	return nil
 }
 
 // Write writes the planned candidate from transcript src to w: prefix lines byte-identical, state lines and the
 // retained start with only their top-level parentId relinked into one chain, then the rest byte-identical. It fails
-// with errNotCompactable, before copying the tail, when the candidate would reach compactLimit.
+// with a NotCompactableError, before copying the tail, when the candidate would reach compactLimit.
 //
 // Example: err := plan.Write(f, tmp).
 func (p CompactionPlan) Write(
@@ -411,14 +517,14 @@ func (p CompactionPlan) Write(
 	}
 	tailRest := p.Tail.Offset + p.Tail.Length
 	if size := written + p.Size - tailRest; size >= compactLimit {
-		return fmt.Errorf("%w: candidate would be %d bytes, limit %d", errNotCompactable, size, compactLimit)
+		return NotCompactableError{Problem: tooLargeProblem, Size: size}
 	}
 	_, err := io.Copy(w, io.NewSectionReader(src, tailRest, p.Size-tailRest))
 	return err
 }
 
 // setParentID returns line with its top-level parentId value replaced by parent and every other byte unchanged; a
-// line without a top-level parentId is errNotCompactable.
+// line without a top-level parentId is a NotCompactableError.
 //
 // Example: setParentID([]byte(`{"id":"b","parentId":"a"}`), json.RawMessage("null")) is `{"id":"b","parentId":null}`.
 func setParentID(
@@ -427,7 +533,7 @@ func setParentID(
 ) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(line))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return nil, fmt.Errorf("%w: entry is not a JSON object", errNotCompactable)
+		return nil, NotCompactableError{Problem: notObjectProblem}
 	}
 	for dec.More() {
 		key, err := dec.Token()
@@ -448,7 +554,7 @@ func setParentID(
 		out = append(out, parent...)
 		return append(out, line[end:]...), nil
 	}
-	return nil, fmt.Errorf("%w: entry has no parentId", errNotCompactable)
+	return nil, NotCompactableError{Problem: noParentIDProblem}
 }
 
 // writeCandidate plans, validates and writes the tail-keep candidate of transcript src into dst.
@@ -469,40 +575,4 @@ func writeCandidate(
 		return err
 	}
 	return plan.Write(src, dst)
-}
-
-// EntryDecodeError is a journal value that does not decode: the line at Offset, or, when ParentID is set, that
-// parentId value; Err is the JSON cause. It matches errNotCompactable (errors.Is), so the transcript is moved
-// without a replacement.
-//
-// Example: EntryDecodeError{Offset: 42, Err: err}.
-type EntryDecodeError struct {
-	Offset   int64
-	ParentID json.RawMessage
-	Err      error
-}
-
-// Error formats the sentinel, the value's location and the cause.
-//
-// Example: "transcript is not compactable: line at offset 42: unexpected end of JSON input".
-func (e EntryDecodeError) Error() string {
-	prefix := errNotCompactable.Error() + ": "
-	if e.ParentID != nil {
-		return prefix + "parentId " + string(e.ParentID) + " is not a string: " + e.Err.Error()
-	}
-	return prefix + "line at offset " + strconv.FormatInt(e.Offset, 10) + ": " + e.Err.Error()
-}
-
-// Is reports errNotCompactable.
-//
-// Example: errors.Is(EntryDecodeError{Err: err}, errNotCompactable) is true.
-func (e EntryDecodeError) Is(target error) bool {
-	return target == errNotCompactable
-}
-
-// Unwrap returns the JSON cause.
-//
-// Example: var se *json.SyntaxError; errors.As(err, &se).
-func (e EntryDecodeError) Unwrap() error {
-	return e.Err
 }

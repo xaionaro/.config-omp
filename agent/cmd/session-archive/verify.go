@@ -284,7 +284,7 @@ func readResponses(r io.Reader) (map[string]any, error) {
 		switch {
 		case err == nil:
 		case errors.Is(err, io.EOF) && len(responses) < len(want):
-			return nil, fmt.Errorf("omp closed stdout after %d of %d responses", len(responses), len(want))
+			return nil, ResponseCountError{Got: len(responses), Want: len(want)}
 		case errors.Is(err, io.EOF):
 		default:
 			return nil, err
@@ -309,7 +309,7 @@ func collectResponse(
 		return nil
 	}
 	if !frame.Success {
-		return fmt.Errorf("omp RPC request %s failed: %s", frame.ID, bytes.TrimSpace(line))
+		return RequestFailedError{ID: frame.ID, Line: string(bytes.TrimSpace(line))}
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal(line, &decoded); err != nil {
@@ -415,4 +415,34 @@ func (e CloneError) Error() string {
 // Example: errors.Is(err, unix.EOPNOTSUPP).
 func (e CloneError) Unwrap() error {
 	return e.Err
+}
+
+// ResponseCountError is omp closing stdout after Got of the Want responses the gate requested.
+//
+// Example: ResponseCountError{Got: 1, Want: 2}.
+type ResponseCountError struct {
+	Got  int
+	Want int
+}
+
+// Error names both counts.
+//
+// Example: "omp closed stdout after 1 of 2 responses".
+func (e ResponseCountError) Error() string {
+	return "omp closed stdout after " + strconv.Itoa(e.Got) + " of " + strconv.Itoa(e.Want) + " responses"
+}
+
+// RequestFailedError is an omp RPC response with success false: ID is the request, Line the trimmed response.
+//
+// Example: RequestFailedError{ID: "1", Line: `{"type":"response","id":"1","success":false}`}.
+type RequestFailedError struct {
+	ID   string
+	Line string
+}
+
+// Error names the request and the response.
+//
+// Example: `omp RPC request 1 failed: {"type":"response","id":"1","success":false}`.
+func (e RequestFailedError) Error() string {
+	return "omp RPC request " + e.ID + " failed: " + e.Line
 }

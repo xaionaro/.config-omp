@@ -50,6 +50,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -125,7 +127,7 @@ func parseSubcommand(name string) (subcommand, error) {
 	case "all":
 		return subcommandAll, nil
 	default:
-		return 0, fmt.Errorf("unknown subcommand %q, want unused, big or all: %w", name, flag.ErrHelp)
+		return 0, UsageError{Problem: unknownSubcommandProblem, Name: name}
 	}
 }
 
@@ -138,7 +140,7 @@ func run(
 	args []string,
 ) (_err error) {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: session-archive {unused|big|all} [flags]: %w", flag.ErrHelp)
+		return UsageError{Problem: missingSubcommandProblem}
 	}
 	cmd, err := parseSubcommand(args[0])
 	if err != nil {
@@ -157,13 +159,13 @@ func run(
 		return err
 	}
 	if fset.NArg() > 0 {
-		return fmt.Errorf("unexpected arguments %v: %w", fset.Args(), flag.ErrHelp)
+		return UsageError{Problem: extraArgumentsProblem, Args: fset.Args()}
 	}
 
 	lock, err := AcquireRunLock(os.Getenv("XDG_RUNTIME_DIR"))
 	switch {
 	case err == nil:
-	case errors.Is(err, errLockHeld):
+	case errors.As(err, &LockHeldError{}):
 		logger.Infof(ctx, "%v; exiting", err)
 		return nil
 	default:
@@ -222,6 +224,60 @@ func (a Archiver) runDuty(
 	case subcommandAll:
 		return a.All(ctx)
 	default:
-		return fmt.Errorf("unknown subcommand %d", cmd)
+		return UnknownValueError{Kind: "subcommand", Value: int(cmd)}
 	}
+}
+
+// UsageProblem names how the command line is wrong.
+//
+// Example: unknownSubcommandProblem.
+type UsageProblem int
+
+const (
+	// missingSubcommandProblem is a command line without a subcommand.
+	//
+	// Example: UsageError{Problem: missingSubcommandProblem}.
+	missingSubcommandProblem UsageProblem = iota
+	// unknownSubcommandProblem is subcommand Name, which is not unused, big or all.
+	//
+	// Example: UsageError{Problem: unknownSubcommandProblem, Name: "gc"}.
+	unknownSubcommandProblem
+	// extraArgumentsProblem is positional Args after the flags.
+	//
+	// Example: UsageError{Problem: extraArgumentsProblem, Args: []string{"x"}}.
+	extraArgumentsProblem
+)
+
+// UsageError is a wrong command line: Problem names it, Name and Args carry the offending input. It matches
+// flag.ErrHelp through Is, the condition main reports with exit status 2, as for -h.
+//
+// Example: UsageError{Problem: unknownSubcommandProblem, Name: "gc"}.
+type UsageError struct {
+	Problem UsageProblem
+	Name    string
+	Args    []string
+}
+
+// Error names the problem, the input and flag.ErrHelp.
+//
+// Example: `unknown subcommand "gc", want unused, big or all: flag: help requested`.
+func (e UsageError) Error() string {
+	suffix := ": " + flag.ErrHelp.Error()
+	switch e.Problem {
+	case missingSubcommandProblem:
+		return "usage: session-archive {unused|big|all} [flags]" + suffix
+	case unknownSubcommandProblem:
+		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big or all" + suffix
+	case extraArgumentsProblem:
+		return "unexpected arguments [" + strings.Join(e.Args, " ") + "]" + suffix
+	default:
+		return "UsageProblem(" + strconv.Itoa(int(e.Problem)) + ")" + suffix
+	}
+}
+
+// Is reports flag.ErrHelp, the condition run's contract exposes for a wrong command line.
+//
+// Example: errors.Is(UsageError{}, flag.ErrHelp) is true.
+func (e UsageError) Is(target error) bool {
+	return target == flag.ErrHelp
 }

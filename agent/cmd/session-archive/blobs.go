@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -154,7 +155,7 @@ func (a Archiver) preserveBlobs(
 	}
 	names, err := blobStoreNames(a.Store.Blobs)
 	if err != nil {
-		return 0, BlobError{Op: blobList, Err: err}
+		return 0, BlobError{Step: listingBlobsStep, Err: err}
 	}
 	preserved := 0
 	for _, h := range slices.Sorted(maps.Keys(refs)) {
@@ -181,50 +182,52 @@ func (a Archiver) preserveBlobs(
 func (a Archiver) preserveBlob(names []string) error {
 	first := a.Store.BlobBackupPath(names[0])
 	if err := a.Mover.PreserveBlob(filepath.Join(a.Store.Blobs, names[0]), first); err != nil {
-		return BlobError{Op: blobPreserve, Name: names[0], Err: err}
+		return BlobError{Step: preservingBlobStep, Name: names[0], Err: err}
 	}
 	for _, name := range names[1:] {
 		if err := a.Mover.PreserveBlob(first, a.Store.BlobBackupPath(name)); err != nil {
-			return BlobError{Op: blobPreserve, Name: name, Err: err}
+			return BlobError{Step: preservingBlobStep, Name: name, Err: err}
 		}
 	}
 	return nil
 }
 
-// BlobOp names a blob-preservation step.
+// BlobStep names a blob-preservation step.
 //
-// Example: blobPreserve.String() is "preserving blob".
-type BlobOp int
+// Example: preservingBlobStep.String() is "preserving blob".
+type BlobStep int
 
 const (
-	// blobList is listing the blob store.
+	// listingBlobsStep is listing the blob store.
 	//
-	// Example: BlobError{Op: blobList, Err: err}.
-	blobList BlobOp = iota
-	// blobPreserve is preserving one blob-store name.
+	// Example: BlobError{Step: listingBlobsStep, Err: err}.
+	listingBlobsStep BlobStep = iota
+	// preservingBlobStep is preserving one blob-store name.
 	//
-	// Example: BlobError{Op: blobPreserve, Name: "<h>", Err: err}.
-	blobPreserve
+	// Example: BlobError{Step: preservingBlobStep, Name: "<h>", Err: err}.
+	preservingBlobStep
 )
 
 // String names the step as messages show it.
 //
-// Example: blobList.String() is "listing blob store".
-func (o BlobOp) String() string {
+// Example: listingBlobsStep.String() is "listing blob store".
+func (o BlobStep) String() string {
 	switch o {
-	case blobList:
+	case listingBlobsStep:
 		return "listing blob store"
-	default:
+	case preservingBlobStep:
 		return "preserving blob"
+	default:
+		return "BlobStep(" + strconv.Itoa(int(o)) + ")"
 	}
 }
 
-// BlobError is a failed blob-preservation step: Op names it, Name the blob-store name (blobPreserve only), Err the
-// cause.
+// BlobError is a failed blob-preservation step: Step names it, Name the blob-store name (preservingBlobStep only),
+// Err the cause.
 //
-// Example: BlobError{Op: blobPreserve, Name: "<h>.png", Err: fs.ErrPermission}.
+// Example: BlobError{Step: preservingBlobStep, Name: "<h>.png", Err: fs.ErrPermission}.
 type BlobError struct {
-	Op   BlobOp
+	Step BlobStep
 	Name string
 	Err  error
 }
@@ -233,10 +236,14 @@ type BlobError struct {
 //
 // Example: "preserving blob <h>.png: permission denied".
 func (e BlobError) Error() string {
-	if e.Op == blobList {
-		return e.Op.String() + ": " + e.Err.Error()
+	switch e.Step {
+	case preservingBlobStep:
+		return e.Step.String() + " " + e.Name + ": " + e.Err.Error()
+	case listingBlobsStep:
+		return e.Step.String() + ": " + e.Err.Error()
+	default:
+		return e.Step.String() + ": " + e.Err.Error()
 	}
-	return e.Op.String() + " " + e.Name + ": " + e.Err.Error()
 }
 
 // Unwrap returns the cause.

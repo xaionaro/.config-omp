@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -26,10 +27,84 @@ const (
 	staleTempAge = time.Hour
 )
 
-// errLockHeld reports that another session-archive run holds the run lock.
+// LockHeldError reports that another session-archive run holds the run lock; main ends the run successfully on it.
 //
-// Example: errors.Is(err, errLockHeld) makes main exit 0.
-var errLockHeld = errors.New("another session-archive run holds the lock")
+// Example: errors.As(err, &LockHeldError{}) makes main exit 0.
+type LockHeldError struct{}
+
+// Error implements error.
+//
+// Example: "another session-archive run holds the lock".
+func (LockHeldError) Error() string {
+	return "another session-archive run holds the lock"
+}
+
+// ConfigProblem names an invalid Archiver or run setting.
+//
+// Example: minAgeProblem.
+type ConfigProblem int
+
+const (
+	// minAgeProblem is a non-positive -min-age.
+	//
+	// Example: ConfigError{Problem: minAgeProblem, MinAge: 0}.
+	minAgeProblem ConfigProblem = iota
+	// bigLimitProblem is a non-positive size limit.
+	//
+	// Example: ConfigError{Problem: bigLimitProblem, BigLimit: 0}.
+	bigLimitProblem
+	// nowProblem is an unset reference time.
+	//
+	// Example: ConfigError{Problem: nowProblem}.
+	nowProblem
+	// runtimeDirProblem is an unset XDG_RUNTIME_DIR.
+	//
+	// Example: ConfigError{Problem: runtimeDirProblem}.
+	runtimeDirProblem
+)
+
+// ConfigError is an invalid setting: Problem names it, MinAge and BigLimit carry the rejected value.
+//
+// Example: ConfigError{Problem: minAgeProblem, MinAge: -time.Second}.
+type ConfigError struct {
+	Problem  ConfigProblem
+	MinAge   time.Duration
+	BigLimit int64
+}
+
+// Error names the setting and the rejected value.
+//
+// Example: "-min-age must be positive, got 0s".
+func (e ConfigError) Error() string {
+	switch e.Problem {
+	case minAgeProblem:
+		return "-min-age must be positive, got " + e.MinAge.String()
+	case bigLimitProblem:
+		return "size limit must be positive, got " + strconv.FormatInt(e.BigLimit, 10)
+	case nowProblem:
+		return "reference time is not set"
+	case runtimeDirProblem:
+		return "XDG_RUNTIME_DIR is not set"
+	default:
+		return "ConfigProblem(" + strconv.Itoa(int(e.Problem)) + ")"
+	}
+}
+
+// UnknownValueError is a value outside its enum's constants, a programming error: Kind names the enum as messages
+// show it, Value is the value.
+//
+// Example: UnknownValueError{Kind: "replace outcome", Value: 7}.
+type UnknownValueError struct {
+	Kind  string
+	Value int
+}
+
+// Error names the enum and the value.
+//
+// Example: "unknown replace outcome 7".
+func (e UnknownValueError) Error() string {
+	return "unknown " + e.Kind + " " + strconv.Itoa(e.Value)
+}
 
 // Archiver moves omp session files from a Store's sessions root into its backup root. Validate owns its config
 // invariants; Run and every duty check them before any side effect.
@@ -57,13 +132,13 @@ type Archiver struct {
 func (a Archiver) Validate() error {
 	var errs []error
 	if a.MinAge <= 0 {
-		errs = append(errs, fmt.Errorf("-min-age must be positive, got %v", a.MinAge))
+		errs = append(errs, ConfigError{Problem: minAgeProblem, MinAge: a.MinAge})
 	}
 	if a.BigLimit <= 0 {
-		errs = append(errs, fmt.Errorf("size limit must be positive, got %d", a.BigLimit))
+		errs = append(errs, ConfigError{Problem: bigLimitProblem, BigLimit: a.BigLimit})
 	}
 	if a.Now.IsZero() {
-		errs = append(errs, errors.New("reference time is not set"))
+		errs = append(errs, ConfigError{Problem: nowProblem})
 	}
 	return errors.Join(errs...)
 }
@@ -77,7 +152,7 @@ func (a Archiver) All(ctx context.Context) error {
 		return err
 	}
 	unusedErr := a.Unused(ctx)
-	if errors.Is(unusedErr, errLivenessUnknown) {
+	if errors.As(unusedErr, &LivenessError{}) {
 		return unusedErr
 	}
 	return errors.Join(unusedErr, a.Big(ctx))
@@ -98,9 +173,9 @@ func (e ItemError) Error() string {
 	return e.Item + ": " + e.Err.Error()
 }
 
-// Unwrap returns the item's cause, so errors.Is sees errLivenessUnknown through it.
+// Unwrap returns the item's cause, so errors.As finds a LivenessError through it.
 //
-// Example: errors.Is(ItemError{Err: errLivenessUnknown}, errLivenessUnknown) is true.
+// Example: errors.As(ItemError{Err: LivenessError{Step: procfsScanStep, Err: err}}, &LivenessError{}) is true.
 func (e ItemError) Unwrap() error {
 	return e.Err
 }
@@ -112,7 +187,7 @@ func (e ItemError) Unwrap() error {
 // failure that is not a vanished path must hide an ENOENT cause (as OmpStartError does). It logs nothing else: the
 // run's caller reports kept errors.
 //
-// Example: err := keepItemError(ctx, t.Path, a.archiveBig(ctx, t)); if errors.Is(err, errLivenessUnknown) { break }.
+// Example: err := keepItemError(ctx, t.Path, a.archiveBig(ctx, t)); if errors.As(err, &LivenessError{}) { break }.
 func keepItemError(
 	ctx context.Context,
 	item string,
@@ -121,7 +196,7 @@ func keepItemError(
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, errLivenessUnknown):
+	case errors.As(err, &LivenessError{}):
 		return ItemError{Item: item, Err: err}
 	case onlyNotExist(err):
 		logSkip(ctx, item, Reason(fmt.Sprintf("%s: %v", reasonChanged, err)))
@@ -270,13 +345,13 @@ type RunLock struct {
 	file *os.File
 }
 
-// AcquireRunLock takes a non-blocking exclusive flock on runtimeDir/session-archive.lock; it returns errLockHeld when
+// AcquireRunLock takes a non-blocking exclusive flock on runtimeDir/session-archive.lock; it returns LockHeldError when
 // another run holds it, and an error when runtimeDir is empty.
 //
 // Example: lock, err := AcquireRunLock(os.Getenv("XDG_RUNTIME_DIR")).
 func AcquireRunLock(runtimeDir string) (*RunLock, error) {
 	if runtimeDir == "" {
-		return nil, errors.New("XDG_RUNTIME_DIR is not set")
+		return nil, ConfigError{Problem: runtimeDirProblem}
 	}
 	f, err := os.OpenFile(filepath.Join(runtimeDir, runLockName), os.O_RDWR|os.O_CREATE, privateFilePerm)
 	if err != nil {
@@ -287,7 +362,7 @@ func AcquireRunLock(runtimeDir string) (*RunLock, error) {
 	case err == nil:
 		return &RunLock{file: f}, nil
 	case errors.Is(err, unix.EWOULDBLOCK):
-		err = errLockHeld
+		err = LockHeldError{}
 		closeJoin(&err, f)
 		return nil, err
 	default:

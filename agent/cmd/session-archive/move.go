@@ -4,12 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -188,7 +188,7 @@ func (m Mover) candidates(
 	case collisionPreserved:
 		return []string{dst}, nil
 	default:
-		return nil, fmt.Errorf("unknown collision policy %d", policy)
+		return nil, UnknownValueError{Kind: "collision policy", Value: int(policy)}
 	}
 }
 
@@ -215,7 +215,7 @@ func (m Mover) place(
 			return placed, err
 		}
 	}
-	return "", fmt.Errorf("placing %q: every destination %v exists: %w", src, cands, fs.ErrExist)
+	return "", CollisionError{Src: src, Candidates: cands}
 }
 
 // placeAt places src at one candidate: the same-filesystem primitive; on collision a directory merge (first
@@ -243,7 +243,7 @@ func (m Mover) placeAt(
 	case errors.Is(err, unix.EXDEV) && policy == collisionPreserved && op == placeLink:
 		return m.copyBlob(src, cand)
 	default:
-		return "", PlacementError{Op: placementPlace, Src: src, Dst: cand, Err: err}
+		return "", PlacementError{Step: placingStep, Src: src, Dst: cand, Err: err}
 	}
 }
 
@@ -331,7 +331,7 @@ func (m Mover) direct(
 	case placeLink:
 		return m.FS.Link(src, dst)
 	default:
-		return fmt.Errorf("unknown placement %d", op)
+		return UnknownValueError{Kind: "placement", Value: int(op)}
 	}
 }
 
@@ -346,7 +346,7 @@ func (m Mover) copyBlob(
 ) (_ string, _err error) {
 	want, ok := blobNameHash(filepath.Base(dst))
 	if !ok {
-		return "", fmt.Errorf("blob name %q has no sha256", filepath.Base(dst))
+		return "", BlobNameError{Name: filepath.Base(dst)}
 	}
 	if err := os.MkdirAll(m.Scratch, backupDirPerm); err != nil {
 		return "", err
@@ -359,10 +359,10 @@ func (m Mover) copyBlob(
 	got, err := copyFile(src, tmp)
 	closeJoin(&err, tmp)
 	if err != nil {
-		return "", PlacementError{Op: placementCopy, Src: src, Err: err}
+		return "", PlacementError{Step: copyingStep, Src: src, Err: err}
 	}
 	if got != want {
-		return "", fmt.Errorf("copy of blob %q has sha256 %s", src, got)
+		return "", BlobDigestError{Src: src, Got: got}
 	}
 	err = renameNoReplace(tmp.Name(), dst)
 	switch {
@@ -371,7 +371,7 @@ func (m Mover) copyBlob(
 	case errors.Is(err, unix.EEXIST):
 		return dst, nil
 	default:
-		return "", PlacementError{Op: placementPublish, Src: src, Dst: dst, Err: err}
+		return "", PlacementError{Step: publishingStep, Src: src, Dst: dst, Err: err}
 	}
 }
 
@@ -398,7 +398,7 @@ func copyFile(
 		return "", err
 	}
 	if n != info.Size() {
-		return "", fmt.Errorf("copied %d bytes of %q, expected %d", n, src, info.Size())
+		return "", ShortCopyError{Src: src, Copied: n, Want: info.Size()}
 	}
 	if err := out.Chmod(info.Mode().Perm()); err != nil {
 		return "", err
@@ -448,59 +448,65 @@ func removeJoin(
 	}
 }
 
-// PlacementOp names a placement step.
+// PlacementStep names a placement step.
 //
-// Example: placementCopy.String() is "copying".
-type PlacementOp int
+// Example: copyingStep.String() is "copying".
+type PlacementStep int
 
 const (
-	// placementPlace is renaming or linking src at a destination.
+	// placingStep is renaming or linking src at a destination.
 	//
-	// Example: PlacementError{Op: placementPlace, Src: "/s/a", Dst: "/b/a", Err: err}.
-	placementPlace PlacementOp = iota
-	// placementCopy is copying a blob into a scratch temp.
+	// Example: PlacementError{Step: placingStep, Src: "/s/a", Dst: "/b/a", Err: err}.
+	placingStep PlacementStep = iota
+	// copyingStep is copying a blob into a scratch temp.
 	//
-	// Example: PlacementError{Op: placementCopy, Src: "/s/<h>", Err: err}.
-	placementCopy
-	// placementPublish is renaming the verified copy to its destination.
+	// Example: PlacementError{Step: copyingStep, Src: "/s/<h>", Err: err}.
+	copyingStep
+	// publishingStep is renaming the verified copy to its destination.
 	//
-	// Example: PlacementError{Op: placementPublish, Src: "/s/<h>", Dst: "/b/blobs/<h>", Err: err}.
-	placementPublish
+	// Example: PlacementError{Step: publishingStep, Src: "/s/<h>", Dst: "/b/blobs/<h>", Err: err}.
+	publishingStep
 )
 
 // String names the step as messages show it.
 //
-// Example: placementPublish.String() is "publishing copy of".
-func (o PlacementOp) String() string {
+// Example: publishingStep.String() is "publishing copy of".
+func (o PlacementStep) String() string {
 	switch o {
-	case placementPlace:
+	case placingStep:
 		return "placing"
-	case placementCopy:
+	case copyingStep:
 		return "copying"
-	default:
+	case publishingStep:
 		return "publishing copy of"
+	default:
+		return "PlacementStep(" + strconv.Itoa(int(o)) + ")"
 	}
 }
 
-// PlacementError reports a failed placement step of Src: Op names it, Dst is its destination (empty for
-// placementCopy), Err is the cause.
+// PlacementError reports a failed placement step of Src: Step names it, Dst is its destination (empty for
+// copyingStep), Err is the cause.
 //
-// Example: PlacementError{Op: placementPlace, Src: "/s/p/a.jsonl", Dst: "/b/sessions/p/a.jsonl", Err: unix.EACCES}.
+// Example: PlacementError{Step: placingStep, Src: "/s/p/a.jsonl", Dst: "/b/sessions/p/a.jsonl", Err: unix.EACCES}.
 type PlacementError struct {
-	Op  PlacementOp
-	Src string
-	Dst string
-	Err error
+	Step PlacementStep
+	Src  string
+	Dst  string
+	Err  error
 }
 
 // Error formats the step, the paths and the cause.
 //
 // Example: `placing "/s/a" at "/b/a": permission denied`.
 func (e PlacementError) Error() string {
-	if e.Op == placementCopy {
-		return e.Op.String() + " " + strconv.Quote(e.Src) + ": " + e.Err.Error()
+	switch e.Step {
+	case placingStep, publishingStep:
+		return e.Step.String() + " " + strconv.Quote(e.Src) + " at " + strconv.Quote(e.Dst) + ": " + e.Err.Error()
+	case copyingStep:
+		return e.Step.String() + " " + strconv.Quote(e.Src) + ": " + e.Err.Error()
+	default:
+		return e.Step.String() + " " + strconv.Quote(e.Src) + ": " + e.Err.Error()
 	}
-	return e.Op.String() + " " + strconv.Quote(e.Src) + " at " + strconv.Quote(e.Dst) + ": " + e.Err.Error()
 }
 
 // Unwrap returns the cause.
@@ -508,4 +514,73 @@ func (e PlacementError) Error() string {
 // Example: errors.Is(err, unix.EACCES).
 func (e PlacementError) Unwrap() error {
 	return e.Err
+}
+
+// CollisionError reports that every candidate destination of Src exists; it wraps fs.ErrExist.
+//
+// Example: CollisionError{Src: "/s/p/a.jsonl", Candidates: []string{"/b/a.jsonl", "/b/a.jsonl.20261206T111201Z"}}.
+type CollisionError struct {
+	Src        string
+	Candidates []string
+}
+
+// Error names the source and the taken destinations.
+//
+// Example: `placing "/s/a": every destination [/b/a /b/a.x] exists: file already exists`.
+func (e CollisionError) Error() string {
+	return "placing " + strconv.Quote(e.Src) + ": every destination [" + strings.Join(e.Candidates, " ") +
+		"] exists: " + fs.ErrExist.Error()
+}
+
+// Unwrap returns fs.ErrExist.
+//
+// Example: errors.Is(err, fs.ErrExist).
+func (e CollisionError) Unwrap() error {
+	return fs.ErrExist
+}
+
+// BlobNameError is a blob-store name that carries no sha256, so its copy cannot be verified.
+//
+// Example: BlobNameError{Name: "notes.txt"}.
+type BlobNameError struct {
+	Name string
+}
+
+// Error names the blob.
+//
+// Example: `blob name "notes.txt" has no sha256`.
+func (e BlobNameError) Error() string {
+	return "blob name " + strconv.Quote(e.Name) + " has no sha256"
+}
+
+// BlobDigestError is a blob copy whose sha256 Got differs from its name.
+//
+// Example: BlobDigestError{Src: "/s/blobs/<h>", Got: "<other>"}.
+type BlobDigestError struct {
+	Src string
+	Got BlobHash
+}
+
+// Error names the source and the digest it copied to.
+//
+// Example: `copy of blob "/s/blobs/<h>" has sha256 <other>`.
+func (e BlobDigestError) Error() string {
+	return "copy of blob " + strconv.Quote(e.Src) + " has sha256 " + string(e.Got)
+}
+
+// ShortCopyError is a copy of Src that wrote Copied bytes where Src had Want.
+//
+// Example: ShortCopyError{Src: "/s/blobs/<h>", Copied: 10, Want: 12}.
+type ShortCopyError struct {
+	Src    string
+	Copied int64
+	Want   int64
+}
+
+// Error names the source and both sizes.
+//
+// Example: `copied 10 bytes of "/s/blobs/<h>", expected 12`.
+func (e ShortCopyError) Error() string {
+	return "copied " + strconv.FormatInt(e.Copied, 10) + " bytes of " + strconv.Quote(e.Src) + ", expected " +
+		strconv.FormatInt(e.Want, 10)
 }

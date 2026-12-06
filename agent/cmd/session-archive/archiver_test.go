@@ -34,12 +34,12 @@ var old = testNow.Add(-8 * 24 * time.Hour)
 // testBigLimit stands in for bigLimit so oversized fixtures stay small; real-size proof is the E2E.
 const testBigLimit = 64 << 10
 
-// fakeLeases reports ids in Held/Unknown; Fail fails every query with errLivenessUnknown; OnQuery runs first.
+// fakeLeases reports ids in Held/Unknown; Fail fails every query with a LivenessError; OnQuery runs first.
 type fakeLeases struct {
 	Held    map[SessionID]bool
 	Unknown map[SessionID]bool
 	Fail    bool
-	// FailCause, when set with Fail, is wrapped beside errLivenessUnknown, as a failed exec of omp would be.
+	// FailCause, when set with Fail, is the LivenessError's cause, as a failed exec of omp would be.
 	FailCause error
 	OnQuery   func()
 }
@@ -51,9 +51,9 @@ func (f fakeLeases) Query(_ context.Context, ids []SessionID) (LeaseReport, erro
 	if f.Fail {
 		cause := f.FailCause
 		if cause == nil {
-			cause = errors.New("fake lease failure")
+			cause = testError{Msg: "fake lease failure"}
 		}
-		return LeaseReport{}, LivenessError{Step: livenessLeaseRun, Err: cause}
+		return LeaseReport{}, LivenessError{Step: leaseRunStep, Err: cause}
 	}
 	report := LeaseReport{Held: []SessionID{}, Unknown: []SessionID{}}
 	for _, id := range ids {
@@ -67,10 +67,23 @@ func (f fakeLeases) Query(_ context.Context, ids []SessionID) (LeaseReport, erro
 	return report, nil
 }
 
-// errTestRejection, passed as the archiver's verifyErr, makes fakeVerifier reject the candidate with no own error.
-var errTestRejection = errors.New("rejected")
+// testError is an own failure the tests inject.
+type testError struct {
+	Msg string
+}
 
-// fakeVerifier returns Rejection and Err and counts calls; Err == errTestRejection is a bare rejection.
+func (e testError) Error() string {
+	return e.Msg
+}
+
+// testRejectionError, passed as the archiver's verifyErr, makes fakeVerifier reject the candidate with no own error.
+type testRejectionError struct{}
+
+func (testRejectionError) Error() string {
+	return "rejected"
+}
+
+// fakeVerifier returns Rejection and Err and counts calls; a testRejectionError Err is a bare rejection.
 type fakeVerifier struct {
 	Rejection Reason
 	Err       error
@@ -79,7 +92,7 @@ type fakeVerifier struct {
 
 func (f fakeVerifier) Verify(context.Context, string, string) (Reason, error) {
 	*f.Calls++
-	if errors.Is(f.Err, errTestRejection) {
+	if errors.As(f.Err, &testRejectionError{}) {
 		return "responses differ", nil
 	}
 	return f.Rejection, f.Err
@@ -272,7 +285,7 @@ func TestLivenessFailureAborts(t *testing.T) {
 		e.group(t, "a", old, "")
 		e.group(t, "b", old, "")
 		err := e.archiver(t, fakeLeases{Fail: true, FailCause: fs.ErrNotExist}, nil, false).All(e.ctx())
-		require.ErrorIs(t, err, errLivenessUnknown, "a missing omp is a liveness failure, not a vanished item")
+		require.ErrorAs(t, err, &LivenessError{}, "a missing omp is a liveness failure, not a vanished item")
 		assert.Nil(t, tree(t, e.Backup))
 	})
 
@@ -282,7 +295,7 @@ func TestLivenessFailureAborts(t *testing.T) {
 		e.group(t, "a", old, "")
 		e.group(t, "b", old, "")
 		err := e.archiver(t, failing, nil, false).Unused(e.ctx())
-		require.ErrorIs(t, err, errLivenessUnknown)
+		require.ErrorAs(t, err, &LivenessError{})
 		assert.Nil(t, tree(t, e.Backup), "nothing moves after the failure")
 	})
 	t.Run("big", func(t *testing.T) {
@@ -291,7 +304,7 @@ func TestLivenessFailureAborts(t *testing.T) {
 		e.sparse(t, "p/a.jsonl", header("A"), testBigLimit+1, old)
 		e.sparse(t, "p/b.jsonl.shrink-1.bak", "x", testBigLimit+1, old)
 		err := e.archiver(t, failing, nil, false).Big(e.ctx())
-		require.ErrorIs(t, err, errLivenessUnknown)
+		require.ErrorAs(t, err, &LivenessError{})
 		assert.Nil(t, tree(t, e.Backup), "the later shrink backup stays")
 	})
 	t.Run("all never runs big", func(t *testing.T) {
@@ -300,7 +313,7 @@ func TestLivenessFailureAborts(t *testing.T) {
 		e.group(t, "a", old, "")
 		e.sparse(t, "q/b.jsonl.shrink-1.bak", "x", testBigLimit+1, old)
 		err := e.archiver(t, failing, nil, false).All(e.ctx())
-		require.ErrorIs(t, err, errLivenessUnknown)
+		require.ErrorAs(t, err, &LivenessError{})
 		assert.Nil(t, tree(t, e.Backup))
 	})
 	t.Run("lease CLI", func(t *testing.T) {
@@ -309,10 +322,14 @@ func TestLivenessFailureAborts(t *testing.T) {
 			"exit-status": "echo boom >&2\nexit 3\n",
 			"bad-json":    "echo '{\"held\":'\n",
 			"extra-field": "echo '{\"held\":[],\"unknown\":[],\"busy\":[\"x\"]}'\n",
+			"no-unknown":  "echo '{\"held\":[]}'\n",
 		} {
 			omp := fakeBinary(t, script)
 			_, err := OmpLeaseQuery{Binary: omp}.Query(context.Background(), []SessionID{"x"})
-			require.ErrorIs(t, err, errLivenessUnknown, name)
+			require.ErrorAs(t, err, &LivenessError{}, name)
+			if name == "bad-json" || name == "no-unknown" {
+				assert.Contains(t, err.Error(), `{\"held\":`, "the error carries omp's whole stdout")
+			}
 		}
 		ok := fakeBinary(t, "echo '{\"held\":[\"x\"],\"unknown\":[]}'\n")
 		report, err := OmpLeaseQuery{Binary: ok}.Query(context.Background(), []SessionID{"x"})
@@ -339,7 +356,7 @@ func TestGroupLocalErrorSkipsOnlyThatGroup(t *testing.T) {
 	e := unreadableGroups(t)
 	err := e.archiver(t, fakeLeases{}, nil, false).Unused(e.ctx())
 	require.Error(t, err)
-	require.NotErrorIs(t, err, errLivenessUnknown)
+	require.False(t, errors.As(err, &LivenessError{}))
 	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/b.jsonl"), "the other group moves")
 	assert.FileExists(t, filepath.Join(e.Sessions, "p/a.jsonl"), "the failing group stays")
 }
@@ -527,7 +544,7 @@ func TestUnreadableSubtreeStaysLocal(t *testing.T) {
 
 	err := e.archiver(t, fakeLeases{}, nil, false).Run(e.ctx(), subcommandAll)
 	require.Error(t, err)
-	require.NotErrorIs(t, err, errLivenessUnknown)
+	require.False(t, errors.As(err, &LivenessError{}))
 	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/notes.txt"), "unused still moved")
 	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "q/y.jsonl.shrink-1.bak"), "big still archived")
 }
@@ -538,8 +555,8 @@ func TestOwnErrorsFailTheItem(t *testing.T) {
 		verifier fakeVerifier
 		moved    bool
 	}{
-		"own error":                {fakeVerifier{Err: errors.New("scratch dir unwritable")}, false},
-		"rejection plus own error": {fakeVerifier{Rejection: "differs", Err: errors.New("scratch removal failed")}, false},
+		"own error":                {fakeVerifier{Err: testError{Msg: "scratch dir unwritable"}}, false},
+		"rejection plus own error": {fakeVerifier{Rejection: "differs", Err: testError{Msg: "scratch removal failed"}}, false},
 		"gate rejection":           {fakeVerifier{Rejection: "differs"}, true},
 	}
 	for name, tc := range cases {
@@ -604,7 +621,7 @@ func TestKeepItemError(t *testing.T) {
 	ctx := context.Background()
 	assert.NoError(t, keepItemError(ctx, "x", &fs.PathError{Op: "open", Path: "x", Err: syscall.ENOENT}), "vanished")
 	assert.Error(t, keepItemError(ctx, "x", errors.Join(fs.ErrNotExist, syscall.EACCES)), "ENOENT beside an own failure")
-	assert.ErrorIs(t, keepItemError(ctx, "x", LivenessError{Err: fs.ErrNotExist}), errLivenessUnknown)
+	assert.ErrorAs(t, keepItemError(ctx, "x", LivenessError{Step: procfsScanStep, Err: fs.ErrNotExist}), &LivenessError{})
 	assert.Error(t, keepItemError(ctx, "x", OmpStartError{Binary: "omp", err: syscall.ENOENT}), "missing omp is an own failure")
 }
 
@@ -800,7 +817,7 @@ func TestBigReplacesOnlyVerifiedCandidate(t *testing.T) {
 		replacement bool
 	}{
 		"gate match":    {nil, true},
-		"gate mismatch": {errTestRejection, false},
+		"gate mismatch": {testRejectionError{}, false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -976,7 +993,7 @@ func TestSecondRunExitsOnLock(t *testing.T) {
 	first, err := AcquireRunLock(dir)
 	require.NoError(t, err)
 	_, err = AcquireRunLock(dir)
-	require.ErrorIs(t, err, errLockHeld)
+	require.ErrorAs(t, err, &LockHeldError{})
 	require.NoError(t, first.Close())
 	again, err := AcquireRunLock(dir)
 	require.NoError(t, err)

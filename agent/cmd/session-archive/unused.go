@@ -33,7 +33,7 @@ func (a Archiver) Unused(ctx context.Context) error {
 	for _, g := range groups {
 		err := keepItemError(ctx, fmt.Sprint(g.Members), a.archiveUnusedGroup(ctx, g, cutoff))
 		errs = append(errs, err)
-		if errors.Is(err, errLivenessUnknown) {
+		if errors.As(err, &LivenessError{}) {
 			break
 		}
 	}
