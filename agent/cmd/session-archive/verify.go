@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -24,10 +26,25 @@ const (
 	// Example: a resume still running after resumeTimeout is killed and the gate fails.
 	resumeTimeout = 10 * time.Minute
 
-	// verifyScratchPattern names the private scratch dir the gate creates under the backup root.
+	// verifyScratchPattern names the gate's private scratch dir inside the tool's scratch dir.
 	//
-	// Example: "<backup>/.session-archive-verify-123456".
-	verifyScratchPattern = ".session-archive-verify-*"
+	// Example: "<backup>/.session-archive-tmp/verify-123456".
+	verifyScratchPattern = "verify-*"
+
+	// rpcResponseType is the "type" of an omp RPC response frame.
+	//
+	// Example: {"id":"1","type":"response","success":true}.
+	rpcResponseType = "response"
+
+	// rpcDataKey is the response field holding the command's result.
+	//
+	// Example: data.sessionFile.
+	rpcDataKey = "data"
+
+	// sessionFileKey is the response data field naming the resumed file.
+	//
+	// Example: "sessionFile": "/scratch/0.jsonl".
+	sessionFileKey = "sessionFile"
 )
 
 // resumeRequests are the RPC commands whose responses must match between original and candidate.
@@ -46,18 +63,22 @@ type ResumeVerifier interface {
 	// file.
 	//
 	// Example: if err := v.Verify(ctx, orig, cand); err != nil { move without replacement }.
-	Verify(ctx context.Context, original string, candidate string) error
+	Verify(
+		ctx context.Context,
+		original string,
+		candidate string,
+	) error
 }
 
 // OmpResumeVerifier resumes private copies of both transcripts with `omp --mode rpc` and compares their
 // get_session_stats and get_state responses, ignoring only data.sessionFile. Copies are needed because a resume
 // appends records to the file it resumes.
 //
-// Example: OmpResumeVerifier{Binary: "omp", ScratchParent: s.Backup}.Verify(ctx, orig, cand).
+// Example: OmpResumeVerifier{Binary: "omp", Scratch: s.Scratch()}.Verify(ctx, orig, cand).
 type OmpResumeVerifier struct {
 	Binary string
-	// ScratchParent holds the private scratch dir; it is on the backup filesystem so copies can be reflinks.
-	ScratchParent string
+	// Scratch holds the private scratch dir; it is on the backup filesystem so copies can be reflinks.
+	Scratch string
 }
 
 // Verify implements ResumeVerifier; it removes its scratch copies before returning.
@@ -68,10 +89,10 @@ func (v OmpResumeVerifier) Verify(
 	original string,
 	candidate string,
 ) (_err error) {
-	if err := os.MkdirAll(v.ScratchParent, backupDirPerm); err != nil {
+	if err := os.MkdirAll(v.Scratch, backupDirPerm); err != nil {
 		return err
 	}
-	scratch, err := os.MkdirTemp(v.ScratchParent, verifyScratchPattern)
+	scratch, err := os.MkdirTemp(v.Scratch, verifyScratchPattern)
 	if err != nil {
 		return err
 	}
@@ -85,7 +106,7 @@ func (v OmpResumeVerifier) Verify(
 		if err := cloneFile(src, copyPath); err != nil {
 			return err
 		}
-		resp, err := v.resume(ctx, copyPath, filepath.Join(scratch, fmt.Sprintf("sessions-%d", i)))
+		resp, err := v.resume(ctx, copyPath, filepath.Join(scratch, fmt.Sprintf("%s-%d", sessionsDirName, i)))
 		if err != nil {
 			return fmt.Errorf("resuming %q: %w", src, err)
 		}
@@ -94,8 +115,8 @@ func (v OmpResumeVerifier) Verify(
 
 	var differing []string
 	for _, req := range resumeRequests {
-		if !reflect.DeepEqual(responses[0][req.ID], responses[1][req.ID]) {
-			differing = append(differing, fmt.Sprintf("%s: %v", req.Type, diffKeys(responses[0][req.ID], responses[1][req.ID])))
+		if keys := diffKeys(responses[0][req.ID], responses[1][req.ID]); len(keys) > 0 {
+			differing = append(differing, fmt.Sprintf("%s: %v", req.Type, keys))
 		}
 	}
 	if len(differing) > 0 {
@@ -115,18 +136,15 @@ func diffKeys(
 	bm, _ := b.(map[string]any)
 	var keys []string
 	for _, k := range unionKeys(am, bm) {
-		if k == "data" {
-			ad, _ := am[k].(map[string]any)
-			bd, _ := bm[k].(map[string]any)
-			for _, dk := range unionKeys(ad, bd) {
-				if !reflect.DeepEqual(ad[dk], bd[dk]) {
-					keys = append(keys, "data."+dk)
-				}
-			}
-			continue
-		}
-		if !reflect.DeepEqual(am[k], bm[k]) {
+		if k != rpcDataKey && !reflect.DeepEqual(am[k], bm[k]) {
 			keys = append(keys, k)
+		}
+	}
+	ad, _ := am[rpcDataKey].(map[string]any)
+	bd, _ := bm[rpcDataKey].(map[string]any)
+	for _, k := range unionKeys(ad, bd) {
+		if !reflect.DeepEqual(ad[k], bd[k]) {
+			keys = append(keys, rpcDataKey+"."+k)
 		}
 	}
 	return keys
@@ -139,19 +157,9 @@ func unionKeys(
 	a map[string]any,
 	b map[string]any,
 ) []string {
-	set := map[string]struct{}{}
-	for k := range a {
-		set[k] = struct{}{}
-	}
-	for k := range b {
-		set[k] = struct{}{}
-	}
-	keys := make([]string, 0, len(set))
-	for k := range set {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	keys := slices.AppendSeq(slices.Collect(maps.Keys(a)), maps.Keys(b))
+	slices.Sort(keys)
+	return slices.Compact(keys)
 }
 
 // rpcRequest is one omp RPC command line written to omp's stdin.
@@ -173,7 +181,11 @@ type rpcFrame struct {
 
 // resume runs omp in RPC mode on transcript, sends resumeRequests and returns each response by request id with
 // data.sessionFile removed. It reads stdout frames until every response arrived, then closes stdin and waits for
-// omp to exit, all bounded by resumeTimeout.
+// omp to exit, all bounded by resumeTimeout; WaitDelay keeps a descendant holding a pipe from extending the wait.
+//
+// TODO: the gate's resume holds the original session id's lease while it runs (a concurrent user resume forks to a
+// new file) and leaves two custom-session-files markers per run; run the gate under an isolated PI_CODING_AGENT_DIR
+// once a PoC shows equivalence still holds.
 //
 // Example: resp, err := v.resume(ctx, "/scratch/0.jsonl", "/scratch/sessions-0").
 func (v OmpResumeVerifier) resume(
@@ -190,6 +202,7 @@ func (v OmpResumeVerifier) resume(
 	)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	cmd.WaitDelay = childWaitDelay
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -202,11 +215,15 @@ func (v OmpResumeVerifier) resume(
 		return nil, err
 	}
 	defer func() {
-		_ = stdin.Close()
-		werr := cmd.Wait()
-		if _err == nil && werr != nil {
-			_err = fmt.Errorf("omp exited: %w (stderr: %s)", werr, bytes.TrimSpace(stderr.Bytes()))
+		cerr := stdin.Close()
+		if errors.Is(cerr, os.ErrClosed) || errors.Is(cerr, syscall.EPIPE) {
+			cerr = nil
 		}
+		werr := cmd.Wait()
+		if werr != nil {
+			werr = fmt.Errorf("omp exited: %w (stderr: %s)", werr, bytes.TrimSpace(stderr.Bytes()))
+		}
+		_err = errors.Join(_err, cerr, werr)
 	}()
 
 	enc := json.NewEncoder(stdin)
@@ -215,11 +232,7 @@ func (v OmpResumeVerifier) resume(
 			return nil, err
 		}
 	}
-	responses, err := readResponses(stdout)
-	if err != nil {
-		return nil, fmt.Errorf("%w (stderr: %s)", err, bytes.TrimSpace(stderr.Bytes()))
-	}
-	return responses, nil
+	return readResponses(stdout)
 }
 
 // readResponses reads omp RPC stdout lines until a successful response for every resumeRequests id arrived, and
@@ -232,13 +245,11 @@ func readResponses(r io.Reader) (map[string]any, error) {
 		want[req.ID] = struct{}{}
 	}
 	responses := map[string]any{}
-	br := bufio.NewReaderSize(r, 1<<20)
+	br := bufio.NewReaderSize(r, lineReadBuffer)
 	for len(responses) < len(want) {
 		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			if ferr := collectResponse(line, want, responses); ferr != nil {
-				return nil, ferr
-			}
+		if ferr := collectResponse(line, want, responses); ferr != nil {
+			return nil, ferr
 		}
 		switch {
 		case err == nil:
@@ -261,7 +272,7 @@ func collectResponse(
 	responses map[string]any,
 ) error {
 	var frame rpcFrame
-	if json.Unmarshal(line, &frame) != nil || frame.Type != "response" {
+	if json.Unmarshal(line, &frame) != nil || frame.Type != rpcResponseType {
 		return nil
 	}
 	if _, ok := want[frame.ID]; !ok {
@@ -274,8 +285,8 @@ func collectResponse(
 	if err := json.Unmarshal(line, &decoded); err != nil {
 		return err
 	}
-	if data, ok := decoded["data"].(map[string]any); ok {
-		delete(data, "sessionFile")
+	if data, ok := decoded[rpcDataKey].(map[string]any); ok {
+		delete(data, sessionFileKey)
 	}
 	responses[frame.ID] = decoded
 	return nil
@@ -283,7 +294,7 @@ func collectResponse(
 
 // cloneFile makes dst a reflink of src (FICLONE), or a byte copy when the filesystem cannot reflink.
 //
-// Example: err := cloneFile("/s/p/x.jsonl", "/b/.session-archive-verify-1/0.jsonl").
+// Example: err := cloneFile("/s/p/x.jsonl", "/b/.session-archive-tmp/verify-1/0.jsonl").
 func cloneFile(
 	src string,
 	dst string,
@@ -292,8 +303,10 @@ func cloneFile(
 	if err != nil {
 		return err
 	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	defer func() {
+		_err = errors.Join(_err, in.Close())
+	}()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFilePerm)
 	if err != nil {
 		return err
 	}

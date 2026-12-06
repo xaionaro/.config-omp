@@ -1,13 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
-	"fmt"
-	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/facebookincubator/go-belt/tool/logger"
 	"golang.org/x/sys/unix"
 )
 
@@ -16,6 +18,12 @@ const (
 	//
 	// Example: "/run/user/1000/session-archive.lock".
 	runLockName = "session-archive.lock"
+
+	// staleTempAge is how old an own temp (candidate beside a transcript, or scratch entry) must be before a run
+	// removes it as abandoned by a killed run.
+	//
+	// Example: a ".x.jsonl.session-archive-1.tmp" from a crash two hours ago is removed.
+	staleTempAge = time.Hour
 )
 
 // errLockHeld reports that another session-archive run holds the run lock.
@@ -25,7 +33,7 @@ var errLockHeld = errors.New("another session-archive run holds the lock")
 
 // Archiver moves omp session files from a Store's sessions root into its backup root.
 //
-// Example: Archiver{Store: s, Live: LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}, Out: os.Stdout}.Unused(ctx, d).
+// Example: Archiver{Store: s, Live: LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}, Mover: m}.Unused(ctx, d).
 type Archiver struct {
 	Store    Store
 	Live     LiveCheck
@@ -33,20 +41,114 @@ type Archiver struct {
 	Verifier ResumeVerifier
 	// Now is the run's reference time for age checks.
 	Now time.Time
-	// DryRun prints planned actions and changes nothing.
+	// DryRun logs planned actions and changes nothing.
 	DryRun bool
-	// Out receives one line per action taken or planned.
-	Out io.Writer
 }
 
-// report writes one action line to a.Out.
+// All runs Unused then Big and joins their errors, so a failure in one duty never stops the other; only a liveness
+// failure in Unused stops Big.
 //
-// Example: a.report("moved %s -> %s", src, dst).
-func (a Archiver) report(
-	format string,
-	args ...any,
+// Example: err := a.All(ctx, defaultMinAge).
+func (a Archiver) All(
+	ctx context.Context,
+	minAge time.Duration,
+) error {
+	unusedErr := a.Unused(ctx, minAge)
+	if errors.Is(unusedErr, errLivenessUnknown) {
+		return unusedErr
+	}
+	return errors.Join(unusedErr, a.Big(ctx))
+}
+
+// SweepStale removes own temps older than staleTempAge left by a killed run: candidate files beside transcripts and
+// entries of the scratch dir.
+//
+// Example: err := a.SweepStale(ctx).
+func (a Archiver) SweepStale(ctx context.Context) error {
+	sweeper := staleSweeper{now: a.Now}
+	walkErr := filepath.WalkDir(a.Store.Sessions, sweeper.visitCandidate)
+	scratchErr := sweeper.sweepScratch(a.Store.Scratch())
+	for _, path := range sweeper.removed {
+		logger.Infof(ctx, "stale temp removed: %s", path)
+	}
+	return errors.Join(append(sweeper.errs, walkErr, scratchErr)...)
+}
+
+// staleSweeper removes stale own temps and collects per-entry errors.
+//
+// Example: filepath.WalkDir(root, s.visitCandidate).
+type staleSweeper struct {
+	removed []string
+	now     time.Time
+	errs    []error
+}
+
+// visitCandidate removes a stale candidate temp beside a transcript.
+//
+// Example: filepath.WalkDir(root, s.visitCandidate).
+func (s *staleSweeper) visitCandidate(
+	path string,
+	d fs.DirEntry,
+	err error,
+) error {
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	default:
+		return err
+	}
+	name := d.Name()
+	if !d.Type().IsRegular() || !strings.HasPrefix(name, ".") || !strings.Contains(name, candidateMarker) ||
+		!strings.HasSuffix(name, candidateSuffix) {
+		return nil
+	}
+	s.removeIfStale(path, d)
+	return nil
+}
+
+// sweepScratch removes stale entries of the scratch dir.
+//
+// Example: err := s.sweepScratch(store.Scratch()).
+func (s *staleSweeper) sweepScratch(scratch string) error {
+	entries, err := os.ReadDir(scratch)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	default:
+		return err
+	}
+	for _, e := range entries {
+		s.removeIfStale(filepath.Join(scratch, e.Name()), e)
+	}
+	return nil
+}
+
+// removeIfStale removes path (file or tree) when its mtime is older than staleTempAge.
+//
+// Example: s.removeIfStale("/b/.session-archive-tmp/copy-1", d).
+func (s *staleSweeper) removeIfStale(
+	path string,
+	d fs.DirEntry,
 ) {
-	fmt.Fprintf(a.Out, format+"\n", args...)
+	info, err := d.Info()
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		return
+	default:
+		s.errs = append(s.errs, err)
+		return
+	}
+	if s.now.Sub(info.ModTime()) < staleTempAge {
+		return
+	}
+	if err := os.RemoveAll(path); err != nil {
+		s.errs = append(s.errs, err)
+		return
+	}
+	s.removed = append(s.removed, path)
 }
 
 // RunLock is the held per-user run lock; Release frees it.
@@ -64,7 +166,7 @@ func AcquireRunLock(runtimeDir string) (*RunLock, error) {
 	if runtimeDir == "" {
 		return nil, errors.New("XDG_RUNTIME_DIR is not set")
 	}
-	f, err := os.OpenFile(filepath.Join(runtimeDir, runLockName), os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(filepath.Join(runtimeDir, runLockName), os.O_RDWR|os.O_CREATE, privateFilePerm)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +183,7 @@ func AcquireRunLock(runtimeDir string) (*RunLock, error) {
 
 // Release unlocks and closes the run lock.
 //
-// Example: defer lock.Release().
+// Example: defer func() { _err = errors.Join(_err, lock.Release()) }().
 func (l *RunLock) Release() error {
 	return l.file.Close()
 }

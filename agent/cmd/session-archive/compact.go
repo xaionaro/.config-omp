@@ -10,12 +10,89 @@ import (
 	"os"
 )
 
+// Tail-keep compaction replaced per-string truncation: truncation rewrote compaction summaries, ids and provider
+// replay payloads, so omp resumed a different context; tail-keep keeps every byte omp's resume reads.
+
 const (
 	// compactLimit is the size a compacted replacement transcript must stay below.
 	//
 	// Example: a 12 MiB candidate is discarded and the original is moved without replacement.
 	compactLimit = 10 << 20
+
+	// lineReadBuffer is the read buffer for line-by-line scans of large files.
+	//
+	// Example: bufio.NewReaderSize(f, lineReadBuffer).
+	lineReadBuffer = 1 << 20
+
+	// parentIDKey is the top-level JSON key compaction relinks.
+	//
+	// Example: {"id":"b","parentId":"a"}.
+	parentIDKey = "parentId"
+
+	// jsonNull is the JSON null literal.
+	//
+	// Example: the first kept state entry gets "parentId":null.
+	jsonNull = "null"
 )
+
+// EntryID is the id of one transcript entry, referenced by parentId and compaction fields.
+//
+// Example: EntryID("2501bb78").
+type EntryID string
+
+// EntryType is a transcript entry's "type".
+//
+// Example: EntryType("model_change").
+type EntryType string
+
+const (
+	// entrySession is the transcript header.
+	//
+	// Example: {"type":"session","id":"01a2..."}.
+	entrySession EntryType = "session"
+	// entryTitle is the title slot or a title record.
+	//
+	// Example: {"type":"title","title":"t"}.
+	entryTitle EntryType = "title"
+	// entryCompaction is a context compaction with its summary and kept-entry ids.
+	//
+	// Example: {"type":"compaction","summary":"...","firstKeptEntryId":"9f"}.
+	entryCompaction EntryType = "compaction"
+	// entryMessage is a conversation message.
+	//
+	// Example: {"type":"message","message":{"role":"user"}}.
+	entryMessage EntryType = "message"
+	// entryCustomMessage is an extension-injected conversation message.
+	//
+	// Example: {"type":"custom_message"}.
+	entryCustomMessage EntryType = "custom_message"
+	// entryBranchSummary summarizes an abandoned branch.
+	//
+	// Example: {"type":"branch_summary"}.
+	entryBranchSummary EntryType = "branch_summary"
+	// entryModelUsage records token usage.
+	//
+	// Example: {"type":"model_usage"}.
+	entryModelUsage EntryType = "model_usage"
+	// entryLabel labels an entry.
+	//
+	// Example: {"type":"label"}.
+	entryLabel EntryType = "label"
+)
+
+// carriesState reports whether an entry of type t restores session state (model, thinking level, mode, extension
+// state) and so must survive from before the retained start; conversation content and records omp rebuilds do not.
+//
+// Example: carriesState("model_change") is true; carriesState("message") is false.
+func carriesState(t EntryType) bool {
+	switch t {
+	case entryMessage, entryCustomMessage, entryCompaction, entryBranchSummary, entryModelUsage, entryLabel,
+		entryTitle, entrySession:
+		return false
+	default:
+		return true
+	}
+}
 
 // errNotCompactable marks a transcript whose structure admits no tail-keep candidate; the caller moves it without
 // replacement.
@@ -23,19 +100,32 @@ const (
 // Example: errors.Is(err, errNotCompactable) for a transcript without a summarized compaction.
 var errNotCompactable = errors.New("transcript is not compactable")
 
-// droppedStateTypes are entry types never carried over from before the retained start: conversation content and
-// records omp rebuilds or does not need to restore session state.
+// entryRecord is the subset of a transcript line's JSON that this tool reads.
 //
-// Example: a pre-tail `message` entry is dropped; the newest pre-tail `model_change` is kept.
-var droppedStateTypes = map[string]struct{}{
-	"message":        {},
-	"custom_message": {},
-	"compaction":     {},
-	"branch_summary": {},
-	"model_usage":    {},
-	"label":          {},
-	"title":          {},
-	"session":        {},
+// Example: {"type":"compaction","id":"a1","parentId":"a0","summary":"...","firstKeptEntryId":"9f"}.
+type entryRecord struct {
+	Type                         EntryType       `json:"type"`
+	CustomType                   string          `json:"customType"`
+	ID                           EntryID         `json:"id"`
+	ParentID                     json.RawMessage `json:"parentId"`
+	Summary                      json.RawMessage `json:"summary"`
+	FirstKeptEntryID             EntryID         `json:"firstKeptEntryId"`
+	ProviderReplayThroughEntryID EntryID         `json:"providerReplayThroughEntryId"`
+}
+
+// isSessionHeader reports whether r is a transcript's session header.
+//
+// Example: {"type":"session","id":"01a2..."} is a header.
+func (r entryRecord) isSessionHeader() bool {
+	return r.Type == entrySession && r.ID != ""
+}
+
+// summarized reports whether r is a compaction whose summary is a non-empty string.
+//
+// Example: {"type":"compaction","summary":"s"} is summarized; "summary":{} is not.
+func (r entryRecord) summarized() bool {
+	var summary string
+	return r.Type == entryCompaction && json.Unmarshal(r.Summary, &summary) == nil && summary != ""
 }
 
 // entryMeta is what compaction needs to know about one transcript line, without its payload.
@@ -44,35 +134,24 @@ var droppedStateTypes = map[string]struct{}{
 type entryMeta struct {
 	Offset     int64
 	Length     int64
-	Type       string
+	Type       EntryType
 	CustomType string
-	ID         string
+	ID         EntryID
 	// ParentID is the raw top-level parentId value; nil when the key is absent.
 	ParentID json.RawMessage
+	// Header is true for the session header.
+	Header bool
 	// Summarized is true for a compaction whose summary is a non-empty string.
-	Summarized     bool
-	FirstKept      string
-	ProviderReplay string
-}
-
-// entryRecord is the subset of a transcript line's JSON that compaction reads.
-//
-// Example: {"type":"compaction","id":"a1","parentId":"a0","summary":"...","firstKeptEntryId":"9f"}.
-type entryRecord struct {
-	Type                         string          `json:"type"`
-	CustomType                   string          `json:"customType"`
-	ID                           string          `json:"id"`
-	ParentID                     json.RawMessage `json:"parentId"`
-	Summary                      json.RawMessage `json:"summary"`
-	FirstKeptEntryID             string          `json:"firstKeptEntryId"`
-	ProviderReplayThroughEntryID string          `json:"providerReplayThroughEntryId"`
+	Summarized bool
+	// Kept are the ids a compaction names as kept (firstKeptEntryId, providerReplayThroughEntryId), when set.
+	Kept []EntryID
 }
 
 // stateKey groups pre-tail state entries; only the newest entry per key is carried over.
 //
 // Example: stateKey{Type: "custom", CustomType: "mode-state"}.
 type stateKey struct {
-	Type       string
+	Type       EntryType
 	CustomType string
 }
 
@@ -84,21 +163,21 @@ type CompactionPlan struct {
 	Prefix []entryMeta
 	// State are the newest pre-tail state entries per stateKey, in original order; their parentId is relinked.
 	State []entryMeta
-	// Tail is the retained-start entry R; every line from it to EOF is kept, only R's parentId is relinked.
+	// Tail is the retained-start entry; every line from it to EOF is kept, only its parentId is relinked.
 	Tail entryMeta
 	// Size is the total size of the transcript the plan was made from.
 	Size int64
 	// keptIDs are the ids of State and of every entry from Tail on, in file order.
-	keptIDs []string
+	keptIDs []EntryID
 	// tailParents are the raw parentIds of every entry after Tail.
 	tailParents []json.RawMessage
 }
 
-// PlanCompaction scans transcript r (one JSON record per line) and plans its tail-keep candidate:
-// B = newest compaction with a non-empty string summary (C1); R = earliest entry named by firstKeptEntryId or
-// providerReplayThroughEntryId of B or any later compaction (C2); the candidate keeps the title slot and header, the
-// newest pre-R state entry per (type, customType) and every line from R on (C3). It returns errNotCompactable when no
-// such B or R exists.
+// PlanCompaction scans transcript r (one JSON record per line) and plans its tail-keep candidate: the boundary is
+// the newest compaction with a non-empty string summary; the retained start is the earliest entry named as kept by
+// the boundary or any later compaction; the candidate keeps the title slot and header, the newest pre-start state
+// entry per (type, customType) and every line from the retained start on. It returns errNotCompactable when no
+// boundary or retained start exists.
 //
 // Example: plan, err := PlanCompaction(f).
 func PlanCompaction(r io.Reader) (CompactionPlan, error) {
@@ -106,21 +185,19 @@ func PlanCompaction(r io.Reader) (CompactionPlan, error) {
 	if err != nil {
 		return CompactionPlan{}, err
 	}
-
 	header := -1
-	for i := 0; i < len(entries) && i < 2; i++ {
-		if entries[i].Type == "session" {
+	for i := 0; i < len(entries) && i < headerRecordLimit; i++ {
+		if entries[i].Header {
 			header = i
 			break
 		}
 	}
 	if header < 0 {
-		return CompactionPlan{}, fmt.Errorf("%w: no session header in the first two records", errNotCompactable)
+		return CompactionPlan{}, fmt.Errorf("%w: no session header in the first %d records", errNotCompactable, headerRecordLimit)
 	}
-
 	boundary := -1
 	for i := len(entries) - 1; i > header; i-- {
-		if entries[i].Type == "compaction" && entries[i].Summarized {
+		if entries[i].Summarized {
 			boundary = i
 			break
 		}
@@ -128,46 +205,25 @@ func PlanCompaction(r io.Reader) (CompactionPlan, error) {
 	if boundary < 0 {
 		return CompactionPlan{}, fmt.Errorf("%w: no compaction with a summary", errNotCompactable)
 	}
-
-	index := make(map[string]int, len(entries))
-	for i, e := range entries {
-		if e.ID != "" {
-			index[e.ID] = i
-		}
+	start, err := retainedStart(entries, boundary)
+	if err != nil {
+		return CompactionPlan{}, err
 	}
-	start := len(entries)
-	for i := boundary; i < len(entries); i++ {
-		if entries[i].Type != "compaction" {
-			continue
-		}
-		for _, id := range []string{entries[i].FirstKept, entries[i].ProviderReplay} {
-			if id == "" {
-				continue
-			}
-			j, ok := index[id]
-			if !ok {
-				return CompactionPlan{}, fmt.Errorf("%w: compaction %s names missing entry %s", errNotCompactable, entries[i].ID, id)
-			}
-			start = min(start, j)
-		}
-	}
-	if start >= len(entries) || start <= header {
-		return CompactionPlan{}, fmt.Errorf("%w: no retained start inside the transcript", errNotCompactable)
+	if start <= header {
+		return CompactionPlan{}, fmt.Errorf("%w: retained start precedes the header", errNotCompactable)
 	}
 
+	last := entries[len(entries)-1]
 	plan := CompactionPlan{
 		Prefix: entries[:header+1],
 		Tail:   entries[start],
+		Size:   last.Offset + last.Length,
 	}
-	last := entries[len(entries)-1]
-	plan.Size = last.Offset + last.Length
 	newest := map[stateKey]int{}
 	for i := header + 1; i < start; i++ {
-		e := entries[i]
-		if _, drop := droppedStateTypes[e.Type]; drop || e.ID == "" {
-			continue
+		if e := entries[i]; carriesState(e.Type) && e.ID != "" {
+			newest[stateKey{Type: e.Type, CustomType: e.CustomType}] = i
 		}
-		newest[stateKey{Type: e.Type, CustomType: e.CustomType}] = i
 	}
 	for i := header + 1; i < start; i++ {
 		if j, ok := newest[stateKey{Type: entries[i].Type, CustomType: entries[i].CustomType}]; ok && j == i {
@@ -186,11 +242,42 @@ func PlanCompaction(r io.Reader) (CompactionPlan, error) {
 	return plan, nil
 }
 
-// scanEntries reads every line of r and returns its metadata; a line that is not a JSON object is an error.
+// retainedStart returns the earliest index named as kept by the compaction at boundary or any later compaction; a
+// named id missing from the transcript, or no named id at all, is errNotCompactable.
+//
+// Example: start, err := retainedStart(entries, boundary).
+func retainedStart(
+	entries []entryMeta,
+	boundary int,
+) (int, error) {
+	index := make(map[EntryID]int, len(entries))
+	for i, e := range entries {
+		if e.ID != "" {
+			index[e.ID] = i
+		}
+	}
+	start := len(entries)
+	for _, e := range entries[boundary:] {
+		for _, id := range e.Kept {
+			j, ok := index[id]
+			if !ok {
+				return 0, fmt.Errorf("%w: compaction %s names missing entry %s", errNotCompactable, e.ID, id)
+			}
+			start = min(start, j)
+		}
+	}
+	if start == len(entries) {
+		return 0, fmt.Errorf("%w: no compaction names a kept entry", errNotCompactable)
+	}
+	return start, nil
+}
+
+// scanEntries reads every line of r and returns its metadata; a line that is not a JSON object is
+// errNotCompactable.
 //
 // Example: entries, err := scanEntries(f).
 func scanEntries(r io.Reader) ([]entryMeta, error) {
-	br := bufio.NewReaderSize(r, 1<<20)
+	br := bufio.NewReaderSize(r, lineReadBuffer)
 	var entries []entryMeta
 	var offset int64
 	for {
@@ -207,19 +294,24 @@ func scanEntries(r io.Reader) ([]entryMeta, error) {
 		if uerr := json.Unmarshal(line, &rec); uerr != nil {
 			return nil, fmt.Errorf("%w: line at offset %d: %v", errNotCompactable, offset, uerr)
 		}
-		var summary string
-		summarized := rec.Type == "compaction" && json.Unmarshal(rec.Summary, &summary) == nil && summary != ""
-		entries = append(entries, entryMeta{
-			Offset:         offset,
-			Length:         int64(len(line)),
-			Type:           rec.Type,
-			CustomType:     rec.CustomType,
-			ID:             rec.ID,
-			ParentID:       rec.ParentID,
-			Summarized:     summarized,
-			FirstKept:      rec.FirstKeptEntryID,
-			ProviderReplay: rec.ProviderReplayThroughEntryID,
-		})
+		meta := entryMeta{
+			Offset:     offset,
+			Length:     int64(len(line)),
+			Type:       rec.Type,
+			CustomType: rec.CustomType,
+			ID:         rec.ID,
+			ParentID:   rec.ParentID,
+			Header:     rec.isSessionHeader(),
+			Summarized: rec.summarized(),
+		}
+		if rec.Type == entryCompaction {
+			for _, id := range []EntryID{rec.FirstKeptEntryID, rec.ProviderReplayThroughEntryID} {
+				if id != "" {
+					meta.Kept = append(meta.Kept, id)
+				}
+			}
+		}
+		entries = append(entries, meta)
 		offset += int64(len(line))
 		if err != nil {
 			return entries, nil
@@ -227,12 +319,12 @@ func scanEntries(r io.Reader) ([]entryMeta, error) {
 	}
 }
 
-// Validate checks the plan's chain (C4): kept ids are unique and every parentId after the retained start is null
-// or a kept id. Write enforces the size limit.
+// Validate checks the plan's chain: kept ids are unique and every parentId after the retained start is null or a
+// kept id. Write enforces the size limit.
 //
 // Example: if err := plan.Validate(); err != nil { move without replacement }.
 func (p CompactionPlan) Validate() error {
-	kept := make(map[string]struct{}, len(p.keptIDs))
+	kept := make(map[EntryID]struct{}, len(p.keptIDs))
 	for _, id := range p.keptIDs {
 		if _, dup := kept[id]; dup {
 			return fmt.Errorf("%w: duplicate id %s", errNotCompactable, id)
@@ -252,12 +344,12 @@ func (p CompactionPlan) Validate() error {
 // Example: checkParent(json.RawMessage(`"a1"`), kept) fails unless a1 is in kept.
 func checkParent(
 	raw json.RawMessage,
-	kept map[string]struct{},
+	kept map[EntryID]struct{},
 ) error {
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+	if len(raw) == 0 || bytes.Equal(raw, []byte(jsonNull)) {
 		return nil
 	}
-	var id string
+	var id EntryID
 	if err := json.Unmarshal(raw, &id); err != nil {
 		return fmt.Errorf("%w: parentId %s is not a string: %v", errNotCompactable, raw, err)
 	}
@@ -284,7 +376,7 @@ func (p CompactionPlan) Write(
 			return err
 		}
 	}
-	parent := json.RawMessage("null")
+	parent := json.RawMessage(jsonNull)
 	for _, e := range append(append([]entryMeta(nil), p.State...), p.Tail) {
 		line := make([]byte, e.Length)
 		if _, err := src.ReadAt(line, e.Offset); err != nil {
@@ -299,11 +391,9 @@ func (p CompactionPlan) Write(
 		if err != nil {
 			return err
 		}
-		id, err := json.Marshal(e.ID)
-		if err != nil {
+		if parent, err = json.Marshal(e.ID); err != nil {
 			return err
 		}
-		parent = id
 	}
 	tailRest := p.Tail.Offset + p.Tail.Length
 	if size := written + p.Size - tailRest; size >= compactLimit {
@@ -314,7 +404,7 @@ func (p CompactionPlan) Write(
 }
 
 // setParentID returns line with its top-level parentId value replaced by parent and every other byte unchanged; a
-// line without a top-level parentId is an error.
+// line without a top-level parentId is errNotCompactable.
 //
 // Example: setParentID([]byte(`{"id":"b","parentId":"a"}`), json.RawMessage("null")) is `{"id":"b","parentId":null}`.
 func setParentID(
@@ -334,7 +424,7 @@ func setParentID(
 		if err := dec.Decode(&value); err != nil {
 			return nil, err
 		}
-		if key != "parentId" {
+		if key != parentIDKey {
 			continue
 		}
 		end := dec.InputOffset()

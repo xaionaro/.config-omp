@@ -1,10 +1,9 @@
 [Unit]
-Description=Archive unused and oversized omp session transcripts to ~/tmp/backup/omp-sessions
+Description=Archive unused and oversized omp sessions to ~/tmp/backup/omp-agent
 
 [Service]
 Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/session-archive unused
-ExecStart=%h/.local/bin/session-archive big
+ExecStart=%h/.local/bin/session-archive all
 Nice=10
 IOSchedulingClass=idle

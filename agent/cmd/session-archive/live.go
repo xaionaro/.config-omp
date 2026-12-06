@@ -4,10 +4,38 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"time"
 )
+
+const (
+	// leaseTimeout bounds one `omp session lease` query; expiry is a liveness failure, so the run aborts.
+	//
+	// Example: a hung lease query is killed after leaseTimeout.
+	leaseTimeout = time.Minute
+
+	// childWaitDelay bounds how long Wait waits for a killed child's descendants to release its output pipes.
+	//
+	// Example: cmd.WaitDelay = childWaitDelay.
+	childWaitDelay = 10 * time.Second
+
+	// procRoot is the procfs mount scanned for open file descriptors.
+	//
+	// Example: openPaths reads procRoot/<pid>/fd/<n> links.
+	procRoot = "/proc"
+)
+
+// errLivenessUnknown marks a failure to determine whether anything is in use at all; the running command returns it
+// at once and nothing further moves.
+//
+// Example: errors.Is(err, errLivenessUnknown) after the lease CLI exits non-zero.
+var errLivenessUnknown = errors.New("cannot determine whether sessions are in use")
 
 // LeaseReport is omp's answer to a session lease query: ids a running omp owns, and ids whose owner it cannot tell.
 //
@@ -28,28 +56,34 @@ func (r LeaseReport) Busy() bool {
 //
 // Example: report, err := q.Query(ctx, []SessionID{"01a2..."}).
 type LeaseQuery interface {
-	// Query returns the lease state of ids; an error means the state is unknown and nothing may move.
+	// Query returns the lease state of ids; an error wraps errLivenessUnknown and nothing may move.
 	//
 	// Example: report, err := q.Query(ctx, ids).
-	Query(ctx context.Context, ids []SessionID) (LeaseReport, error)
+	Query(
+		ctx context.Context,
+		ids []SessionID,
+	) (LeaseReport, error)
 }
 
 // OmpLeaseQuery queries leases through `omp session lease --json`, the public interface over omp's per-session
-// lock files; it is the same check omp's own gc and the subagent-archive hook use.
+// lock files; omp's own gc and the subagent-archive hook use the same check.
 //
 // Example: OmpLeaseQuery{Binary: "omp"}.Query(ctx, ids).
 type OmpLeaseQuery struct {
 	Binary string
 }
 
-// Query runs `omp session lease --json -- <ids>` and parses its {held, unknown} report; a non-zero exit or
-// unparsable output is an error.
+// Query runs `omp session lease --json -- <ids>` under leaseTimeout and parses its {held, unknown} report; a
+// non-zero exit, timeout or unparsable output wraps errLivenessUnknown.
 //
 // Example: report, err := OmpLeaseQuery{Binary: "omp"}.Query(ctx, []SessionID{"01a2..."}).
 func (q OmpLeaseQuery) Query(
 	ctx context.Context,
 	ids []SessionID,
 ) (LeaseReport, error) {
+	ctx, cancel := context.WithTimeout(ctx, leaseTimeout)
+	defer cancel()
+
 	args := []string{"session", "lease", "--json", "--"}
 	for _, id := range ids {
 		args = append(args, string(id))
@@ -57,83 +91,129 @@ func (q OmpLeaseQuery) Query(
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, q.Binary, args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.WaitDelay = childWaitDelay
 	if err := cmd.Run(); err != nil {
-		return LeaseReport{}, fmt.Errorf("omp session lease: %w (stderr: %s)", err, bytes.TrimSpace(stderr.Bytes()))
+		return LeaseReport{}, fmt.Errorf("%w: omp session lease: %w (stderr: %s)", errLivenessUnknown, err,
+			bytes.TrimSpace(stderr.Bytes()))
 	}
 	var report LeaseReport
 	dec := json.NewDecoder(&stdout)
+	// Fail closed: a field this tool does not know may be a new busy category omp added.
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&report); err != nil {
-		return LeaseReport{}, fmt.Errorf("parsing omp session lease output %q: %w", stdout.String(), err)
+		return LeaseReport{}, fmt.Errorf("%w: parsing omp session lease output %q: %w", errLivenessUnknown, stdout.String(), err)
 	}
 	if report.Held == nil || report.Unknown == nil {
-		return LeaseReport{}, fmt.Errorf("omp session lease output %q lacks held or unknown", stdout.String())
+		return LeaseReport{}, fmt.Errorf("%w: omp session lease output %q lacks held or unknown", errLivenessUnknown,
+			stdout.String())
 	}
 	return report, nil
 }
 
 // LiveCheck decides whether a session group, or a single file, is in use right now.
 //
-// Example: live, why, err := LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}.GroupLive(ctx, g).
+// Example: why, err := LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}.GroupLive(ctx, entries).
 type LiveCheck struct {
 	Leases LeaseQuery
 }
 
-// GroupLive reports whether g is live: any transcript id in it (nested included) is lease-held or unknown to omp,
-// or any path in it is open in any process. It returns a reason for logging when live. Call it immediately before
-// moving g.
+// GroupLive returns why the group with entries is live, or "" when it is not: any transcript id in it (nested
+// included) is lease-held or unknown to omp, or any path in it is open in any process. Call it immediately before
+// moving the group. A failure to determine liveness wraps errLivenessUnknown; a group-local read failure does not.
 //
-// Example: live, why, err := c.GroupLive(ctx, g).
+// Example: why, err := c.GroupLive(ctx, entries).
 func (c LiveCheck) GroupLive(
 	ctx context.Context,
-	g Group,
-) (bool, string, error) {
-	ids, err := g.TranscriptIDs()
+	entries []groupEntry,
+) (string, error) {
+	ids, err := transcriptIDs(entries)
 	if err != nil {
-		return false, "", err
+		return "", err
 	}
 	if len(ids) > 0 {
 		report, err := c.Leases.Query(ctx, ids)
 		if err != nil {
-			return false, "", err
+			return "", err
 		}
 		if report.Busy() {
-			return true, fmt.Sprintf("lease held %v unknown %v", report.Held, report.Unknown), nil
+			return fmt.Sprintf("lease held %v unknown %v", report.Held, report.Unknown), nil
 		}
 	}
-
 	open, err := openPaths()
 	if err != nil {
-		return false, "", fmt.Errorf("listing open files: %w", err)
+		return "", err
 	}
-	var openPath string
-	err = g.Walk(func(path string, _ fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for _, e := range entries {
+		if _, busy := open[e.Path]; busy {
+			return fmt.Sprintf("%q is open", e.Path), nil
 		}
-		if _, busy := open[path]; busy {
-			openPath = path
-			return fs.SkipAll
-		}
-		return nil
-	})
-	if err != nil {
-		return false, "", err
 	}
-	if openPath != "" {
-		return true, fmt.Sprintf("%q is open", openPath), nil
-	}
-	return false, "", nil
+	return "", nil
 }
 
-// fileOpen reports whether path is open in any process.
+// FileLive returns why path is live ("is open"), or "" when no process has it open.
 //
-// Example: busy, err := fileOpen("/s/p/x.jsonl.shrink-1.bak").
-func fileOpen(path string) (bool, error) {
+// Example: why, err := c.FileLive("/s/p/x.jsonl.shrink-1.bak").
+func (c LiveCheck) FileLive(path string) (string, error) {
 	open, err := openPaths()
 	if err != nil {
-		return false, fmt.Errorf("listing open files: %w", err)
+		return "", err
 	}
-	_, busy := open[path]
-	return busy, nil
+	if _, busy := open[path]; busy {
+		return fmt.Sprintf("%q is open", path), nil
+	}
+	return "", nil
+}
+
+// openPaths returns the set of cleaned absolute paths currently open by any process visible in procfs. Processes
+// that exit or deny access mid-scan are skipped because their descriptors cannot be inspected anyway; any other
+// failure wraps errLivenessUnknown.
+//
+// Example: open, err := openPaths(); _, busy := open["/x/s.jsonl"].
+func openPaths() (map[string]struct{}, error) {
+	pids, err := os.ReadDir(procRoot)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errLivenessUnknown, err)
+	}
+	open := map[string]struct{}{}
+	for _, pid := range pids {
+		if _, err := strconv.Atoi(pid.Name()); err != nil {
+			continue // not a process entry
+		}
+		if err := addOpenPaths(filepath.Join(procRoot, pid.Name(), "fd"), open); err != nil {
+			return nil, fmt.Errorf("%w: %w", errLivenessUnknown, err)
+		}
+	}
+	return open, nil
+}
+
+// addOpenPaths adds the absolute targets of every descriptor link in fdDir to open.
+//
+// Example: err := addOpenPaths("/proc/123/fd", open).
+func addOpenPaths(
+	fdDir string,
+	open map[string]struct{},
+) error {
+	fds, err := os.ReadDir(fdDir)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission):
+		return nil // process exited or belongs to another user
+	default:
+		return err
+	}
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+		switch {
+		case err == nil:
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission):
+			continue // descriptor closed or process exited mid-scan
+		default:
+			return err
+		}
+		if filepath.IsAbs(target) {
+			open[filepath.Clean(target)] = struct{}{}
+		}
+	}
+	return nil
 }

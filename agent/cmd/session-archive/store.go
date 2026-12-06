@@ -21,52 +21,92 @@ const (
 	// Example: a transcript's `{"type":"session",...}` record lies within its first headerScanLimit bytes.
 	headerScanLimit = 16 << 10
 
+	// headerRecordLimit is how many leading records may hold the session header (an optional title slot comes first).
+	//
+	// Example: line 1 title slot, line 2 session header.
+	headerRecordLimit = 2
+
 	// transcriptSuffix is the extension omp gives session transcripts.
 	//
 	// Example: ".../<project>/<stem>.jsonl" is a group's main transcript.
 	transcriptSuffix = ".jsonl"
+
+	// sessionsDirName is omp's session store inside the agent dir, mirrored in the backup root.
+	//
+	// Example: "~/.omp/agent/sessions".
+	sessionsDirName = "sessions"
+
+	// blobsDirName is omp's content-addressed blob store inside the agent dir, mirrored in the backup root.
+	//
+	// Example: "~/.omp/agent/blobs/<sha256>.png".
+	blobsDirName = "blobs"
+
+	// scratchDirName holds the tool's own temporary copies inside the backup root; a stale sweep empties it.
+	//
+	// Example: "~/tmp/backup/omp-agent/.session-archive-tmp/copy-123".
+	scratchDirName = ".session-archive-tmp"
 )
 
-// Store is a resolved omp sessions root and the backup root that mirrors it.
+// Store is the resolved omp agent dir layout and the backup root that mirrors it.
 //
-// Example: s, err := NewStore("~/.omp/agent/sessions", "~/tmp/backup/omp-sessions").
+// Example: s, err := NewStore("~/.omp/agent", "~/tmp/backup/omp-agent").
 type Store struct {
-	// Root is the sessions root with symlinks resolved, so its paths match /proc fd links.
-	Root string
-	// Backup is the absolute backup root; a path P under Root moves to Backup/rel(Root, P).
+	// AgentDir is the resolved omp agent dir.
+	AgentDir string
+	// Sessions is the resolved sessions root, so its paths match /proc fd links.
+	Sessions string
+	// Blobs is the resolved blob store; it is resolved from AgentDir, never from Sessions, which may be a symlink
+	// onto another filesystem.
+	Blobs string
+	// Backup is the absolute backup root.
 	Backup string
 }
 
-// NewStore resolves root (following symlinks) and backup to absolute paths and refuses roots that contain each
-// other.
+// NewStore resolves agentDir's sessions root and blob store (following symlinks) and the backup root, and refuses a
+// backup root that contains, or lies in, the agent dir, the sessions root or the blob store.
 //
-// Example: s, err := NewStore(filepath.Join(home, ".omp/agent/sessions"), filepath.Join(home, "tmp/backup/omp-sessions")).
+// Example: s, err := NewStore(filepath.Join(home, ".omp/agent"), filepath.Join(home, "tmp/backup/omp-agent")).
 func NewStore(
-	root string,
+	agentDir string,
 	backup string,
 ) (Store, error) {
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return Store{}, fmt.Errorf("resolving sessions root %q: %w", root, err)
+	var s Store
+	var err error
+	if s.AgentDir, err = resolveExisting(agentDir); err != nil {
+		return Store{}, fmt.Errorf("resolving agent dir %q: %w", agentDir, err)
 	}
-	resolvedRoot, err = filepath.Abs(resolvedRoot)
-	if err != nil {
-		return Store{}, err
+	if s.Sessions, err = resolveExisting(filepath.Join(agentDir, sessionsDirName)); err != nil {
+		return Store{}, fmt.Errorf("resolving sessions root: %w", err)
 	}
-	resolvedBackup, err := resolveMaybeMissing(backup)
-	if err != nil {
+	if s.Blobs, err = resolveMaybeMissing(filepath.Join(agentDir, blobsDirName)); err != nil {
+		return Store{}, fmt.Errorf("resolving blob store: %w", err)
+	}
+	if s.Backup, err = resolveMaybeMissing(backup); err != nil {
 		return Store{}, fmt.Errorf("resolving backup root %q: %w", backup, err)
 	}
-	if pathWithin(resolvedBackup, resolvedRoot) || pathWithin(resolvedRoot, resolvedBackup) {
-		return Store{}, fmt.Errorf("sessions root %q and backup root %q contain each other", resolvedRoot, resolvedBackup)
+	for _, dir := range []string{s.AgentDir, s.Sessions, s.Blobs} {
+		if pathWithin(s.Backup, dir) || pathWithin(dir, s.Backup) {
+			return Store{}, fmt.Errorf("backup root %q and %q contain each other", s.Backup, dir)
+		}
 	}
-	return Store{Root: resolvedRoot, Backup: resolvedBackup}, nil
+	return s, nil
 }
 
-// resolveMaybeMissing returns path made absolute with symlinks resolved in its longest existing prefix, so a backup
-// root that does not exist yet still compares correctly against the sessions root.
+// resolveExisting returns path absolute with symlinks resolved; path must exist.
 //
-// Example: resolveMaybeMissing("~/tmp/backup/omp-sessions") before the first move creates it.
+// Example: resolveExisting("~/.omp/agent/sessions") is "/mnt/nvme0n1/home/u/.omp/agent/sessions".
+func resolveExisting(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(resolved)
+}
+
+// resolveMaybeMissing returns path made absolute with symlinks resolved in its longest existing prefix, so a root
+// that does not exist yet still compares correctly against the others.
+//
+// Example: resolveMaybeMissing("~/tmp/backup/omp-agent") before the first move creates it.
 func resolveMaybeMissing(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -96,41 +136,69 @@ func pathWithin(
 	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
-// BackupPath returns the mirror path under s.Backup for path, which must lie below s.Root.
+// SessionBackupPath returns the mirror path under <backup>/sessions for path, which must lie below s.Sessions.
 //
-// Example: s.BackupPath(s.Root + "/p/x.jsonl") is s.Backup + "/p/x.jsonl".
-func (s Store) BackupPath(path string) (string, error) {
-	rel, err := filepath.Rel(s.Root, path)
-	if err != nil {
-		return "", err
+// Example: s.SessionBackupPath(s.Sessions + "/p/x.jsonl") is s.Backup + "/sessions/p/x.jsonl".
+func (s Store) SessionBackupPath(path string) (string, error) {
+	if path == s.Sessions || !pathWithin(path, s.Sessions) {
+		return "", fmt.Errorf("%q is not below sessions root %q", path, s.Sessions)
 	}
-	if rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
-		return "", fmt.Errorf("%q is not below sessions root %q", path, s.Root)
-	}
-	return filepath.Join(s.Backup, rel), nil
+	return filepath.Join(s.Backup, sessionsDirName, strings.TrimPrefix(path, s.Sessions+string(filepath.Separator))), nil
 }
 
-// GroupKey identifies one session group: a project directory (direct child of the sessions root) and the stem its
-// members share.
+// BlobBackupPath returns the backup path of blob-store name name.
 //
-// Example: GroupKey{Project: "/s/--proj--", Stem: "2026-12-06T10-42-14-474Z_01a2"}.
+// Example: s.BlobBackupPath("<sha256>.png") is s.Backup + "/blobs/<sha256>.png".
+func (s Store) BlobBackupPath(name string) string {
+	return filepath.Join(s.Backup, blobsDirName, name)
+}
+
+// Scratch returns the tool's own temp dir inside the backup root.
+//
+// Example: os.MkdirTemp(s.Scratch(), "copy-*").
+func (s Store) Scratch() string {
+	return filepath.Join(s.Backup, scratchDirName)
+}
+
+// GroupKind tells a session group from a lone entry that belongs to no session.
+//
+// Example: GroupSession for "<stem>.jsonl" plus "<stem>/".
+type GroupKind int
+
+const (
+	// GroupSession is a session: main transcript, artifacts dir and omp dotfiles sharing one stem.
+	//
+	// Example: {"x.jsonl", "x/", ".x.jsonl.lock.os"}.
+	GroupSession GroupKind = iota
+	// GroupSingle is one project-dir entry that belongs to no session; it moves on its own.
+	//
+	// Example: "<project>/notes.txt".
+	GroupSingle
+)
+
+// GroupKey identifies one group in a project dir (a direct child of the sessions root).
+//
+// Example: GroupKey{Project: "/s/--proj--", Name: "2026-12-06T10-42-14-474Z_01a2", Kind: GroupSession}.
 type GroupKey struct {
 	Project string
-	Stem    string
+	// Name is the session stem for GroupSession and the entry name for GroupSingle.
+	Name string
+	Kind GroupKind
 }
 
-// MemberKind orders a group's members for moving: the main transcript first, then its artifacts dir, then dotfiles,
-// so an interrupted move leaves at most an orphan artifacts dir that a later run moves to the same mirror path.
+// MemberKind orders a session's members for moving: the main transcript first, then its artifacts dir, then
+// dotfiles, so an interrupted move leaves at most an orphan artifacts dir that a later run moves to the same mirror
+// path.
 //
 // Example: a group's members sort by MemberKind before moving.
 type MemberKind int
 
 const (
-	// MemberTranscript is the group's `<stem>.jsonl`.
+	// MemberTranscript is the session's `<stem>.jsonl`.
 	//
 	// Example: "<project>/<stem>.jsonl".
 	MemberTranscript MemberKind = iota
-	// MemberArtifacts is the group's `<stem>/` directory holding subagent transcripts and artifacts.
+	// MemberArtifacts is the session's `<stem>/` directory holding subagent transcripts and artifacts.
 	//
 	// Example: "<project>/<stem>/Worker.jsonl" lies in it.
 	MemberArtifacts
@@ -138,34 +206,35 @@ const (
 	//
 	// Example: "<project>/.<stem>.jsonl.lock.os".
 	MemberDotfile
-	// MemberOther is any other project-dir entry, which forms a group on its own.
+	// MemberSingle is the only member of a GroupSingle group.
 	//
 	// Example: "<project>/notes.txt".
-	MemberOther
+	MemberSingle
 )
 
 // groupMember classifies a project-directory entry into the key and kind of the group it belongs to.
 //
-// Example: groupMember("/s/p", ".x.jsonl.lock.os", false) is ({"/s/p","x"}, MemberDotfile).
+// Example: groupMember("/s/p", ".x.jsonl.lock.os", false) is ({"/s/p", "x", GroupSession}, MemberDotfile).
 func groupMember(
 	project string,
 	name string,
 	isDir bool,
 ) (GroupKey, MemberKind) {
+	dotfileInfix := transcriptSuffix + "."
 	switch {
 	case isDir:
-		return GroupKey{Project: project, Stem: name}, MemberArtifacts
-	case strings.HasPrefix(name, ".") && strings.Contains(name, transcriptSuffix+"."):
-		stem, _, _ := strings.Cut(strings.TrimPrefix(name, "."), transcriptSuffix+".")
-		return GroupKey{Project: project, Stem: stem}, MemberDotfile
+		return GroupKey{Project: project, Name: name, Kind: GroupSession}, MemberArtifacts
+	case strings.HasPrefix(name, ".") && strings.Contains(name, dotfileInfix):
+		stem, _, _ := strings.Cut(strings.TrimPrefix(name, "."), dotfileInfix)
+		return GroupKey{Project: project, Name: stem, Kind: GroupSession}, MemberDotfile
 	case !strings.HasPrefix(name, ".") && strings.HasSuffix(name, transcriptSuffix):
-		return GroupKey{Project: project, Stem: strings.TrimSuffix(name, transcriptSuffix)}, MemberTranscript
+		return GroupKey{Project: project, Name: strings.TrimSuffix(name, transcriptSuffix), Kind: GroupSession}, MemberTranscript
 	default:
-		return GroupKey{Project: project, Stem: "\x00" + name}, MemberOther
+		return GroupKey{Project: project, Name: name, Kind: GroupSingle}, MemberSingle
 	}
 }
 
-// Group is one session as stored in a project directory; its members move together and are never split by `unused`.
+// Group is one session (or lone entry) as stored in a project directory; `unused` moves its members together.
 //
 // Example: Group{Key: k, Members: []string{".../x.jsonl", ".../x", ".../.x.jsonl.lock.os"}}.
 type Group struct {
@@ -174,12 +243,12 @@ type Group struct {
 	Members []string
 }
 
-// ListGroups returns every session group under s.Root, sorted by project then stem. Top-level non-directories in
-// the root are ignored.
+// ListGroups returns every group under s.Sessions, sorted by project then name. Top-level non-directories in the
+// sessions root are ignored.
 //
 // Example: groups, err := s.ListGroups().
 func (s Store) ListGroups() ([]Group, error) {
-	projects, err := os.ReadDir(s.Root)
+	projects, err := os.ReadDir(s.Sessions)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +258,7 @@ func (s Store) ListGroups() ([]Group, error) {
 		if !project.IsDir() {
 			continue
 		}
-		projectGroups, err := listProjectGroups(filepath.Join(s.Root, project.Name()), nil)
+		projectGroups, err := listProjectGroups(filepath.Join(s.Sessions, project.Name()), nil)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -199,19 +268,19 @@ func (s Store) ListGroups() ([]Group, error) {
 	return groups, errors.Join(errs...)
 }
 
-// GroupOf returns the group holding path, a file anywhere below a project dir of s.Root.
+// GroupOf returns the group holding path, a file anywhere below a project dir of s.Sessions.
 //
-// Example: g, err := s.GroupOf(s.Root + "/p/x/Worker.jsonl") returns group x of project p.
+// Example: g, err := s.GroupOf(s.Sessions + "/p/x/Worker.jsonl") returns session x of project p.
 func (s Store) GroupOf(path string) (Group, error) {
-	rel, err := filepath.Rel(s.Root, path)
+	rel, err := filepath.Rel(s.Sessions, path)
 	if err != nil {
 		return Group{}, err
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
 	if len(parts) < 2 || parts[0] == ".." {
-		return Group{}, fmt.Errorf("%q is not inside a project dir of %q", path, s.Root)
+		return Group{}, fmt.Errorf("%q is not inside a project dir of %q", path, s.Sessions)
 	}
-	project := filepath.Join(s.Root, parts[0])
+	project := filepath.Join(s.Sessions, parts[0])
 	info, err := os.Lstat(filepath.Join(project, parts[1]))
 	if err != nil {
 		return Group{}, err
@@ -238,6 +307,9 @@ func listProjectGroups(
 	if err != nil {
 		return nil, err
 	}
+	// member is one classified project-dir entry awaiting ordering inside its group.
+	//
+	// Example: member{kind: MemberTranscript, path: "/s/p/x.jsonl"}.
 	type member struct {
 		kind MemberKind
 		path string
@@ -264,41 +336,88 @@ func listProjectGroups(
 		}
 		groups = append(groups, g)
 	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i].Key.Stem < groups[j].Key.Stem })
+	sort.Slice(groups, func(i, j int) bool { return groups[i].Key.Name < groups[j].Key.Name })
 	return groups, nil
 }
 
-// Walk visits every file and directory of g (members and everything below them) in lexical order.
+// groupEntry is one file or directory inside a group, as collected once for all per-group checks.
 //
-// Example: err := g.Walk(func(path string, d fs.DirEntry, err error) error { ... }).
-func (g Group) Walk(fn fs.WalkDirFunc) error {
-	for _, m := range g.Members {
-		if err := filepath.WalkDir(m, fn); err != nil {
-			return err
-		}
+// Example: groupEntry{Path: "/s/p/x/Worker.jsonl", Info: info}.
+type groupEntry struct {
+	Path string
+	Info fs.FileInfo
+}
+
+// entryCollector accumulates every path a WalkDir visits.
+//
+// Example: filepath.WalkDir(root, c.visit).
+type entryCollector struct {
+	entries []groupEntry
+}
+
+// visit is the collector's WalkDir visitor.
+//
+// Example: filepath.WalkDir(member, c.visit).
+func (c *entryCollector) visit(
+	path string,
+	d fs.DirEntry,
+	err error,
+) error {
+	if err != nil {
+		return err
 	}
+	info, err := d.Info()
+	if err != nil {
+		return err
+	}
+	c.entries = append(c.entries, groupEntry{Path: path, Info: info})
 	return nil
 }
 
-// NewestModTime returns the newest mtime of any file or directory in g.
+// Entries returns every file and directory of g (members and everything below them) in lexical order.
 //
-// Example: idle := g.NewestModTime() older than now-168h.
-func (g Group) NewestModTime() (time.Time, error) {
+// Example: entries, err := g.Entries().
+func (g Group) Entries() ([]groupEntry, error) {
+	var c entryCollector
+	for _, m := range g.Members {
+		if err := filepath.WalkDir(m, c.visit); err != nil {
+			return nil, err
+		}
+	}
+	return c.entries, nil
+}
+
+// newestModTime returns the newest mtime among entries.
+//
+// Example: idle := newestModTime(entries).Before(cutoff).
+func newestModTime(entries []groupEntry) time.Time {
 	var newest time.Time
-	err := g.Walk(func(path string, d fs.DirEntry, err error) error {
+	for _, e := range entries {
+		if e.Info.ModTime().After(newest) {
+			newest = e.Info.ModTime()
+		}
+	}
+	return newest
+}
+
+// transcriptIDs returns the session ids of every transcript among entries, nested subagent transcripts included.
+//
+// Example: ids, err := transcriptIDs(entries) before querying omp session leases.
+func transcriptIDs(entries []groupEntry) ([]SessionID, error) {
+	var ids []SessionID
+	for _, e := range entries {
+		if !e.Info.Mode().IsRegular() {
+			continue
+		}
+		id, err := readTranscriptID(e.Path)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		info, err := d.Info()
-		if err != nil {
-			return err
+		if id != "" {
+			ids = append(ids, id)
 		}
-		if info.ModTime().After(newest) {
-			newest = info.ModTime()
-		}
-		return nil
-	})
-	return newest, err
+	}
+	return ids, nil
 }
 
 // SessionID is an omp session id as written in a transcript header and used by the session lease.
@@ -306,63 +425,33 @@ func (g Group) NewestModTime() (time.Time, error) {
 // Example: SessionID("01a1b3e4-a712-7360-b5ec-829e3c86bf29").
 type SessionID string
 
-// TranscriptIDs returns the session ids of every transcript in g, nested subagent transcripts included.
+// readTranscriptID returns the session id of transcript path, or "" when path is not a transcript: none of its
+// first headerRecordLimit records within headerScanLimit bytes is a session header.
 //
-// Example: ids, err := g.TranscriptIDs() before querying omp session leases.
-func (g Group) TranscriptIDs() ([]SessionID, error) {
-	var ids []SessionID
-	err := g.Walk(func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		id, ok, err := readTranscriptID(path)
-		if err != nil {
-			return err
-		}
-		if ok {
-			ids = append(ids, id)
-		}
-		return nil
-	})
-	return ids, err
-}
-
-// sessionHeader is the `{"type":"session",...}` record that starts an omp transcript (after an optional title slot).
-//
-// Example: {"type":"session","version":3,"id":"01a1...","cwd":"/src/p"}.
-type sessionHeader struct {
-	Type string    `json:"type"`
-	ID   SessionID `json:"id"`
-}
-
-// readTranscriptID reports whether path is a transcript, i.e. its first or second record within its first
-// headerScanLimit bytes is a session header with an id, and returns that id.
-//
-// Example: id, ok, err := readTranscriptID(".../x.jsonl").
-func readTranscriptID(path string) (SessionID, bool, error) {
+// Example: id, err := readTranscriptID(".../x.jsonl").
+func readTranscriptID(path string) (_ SessionID, _err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
-	defer f.Close()
+	defer func() {
+		_err = errors.Join(_err, f.Close())
+	}()
 
 	head, err := io.ReadAll(io.LimitReader(f, headerScanLimit))
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	sc := bufio.NewScanner(bytes.NewReader(head))
 	sc.Buffer(make([]byte, 0, headerScanLimit), headerScanLimit)
-	for record := 0; record < 2 && sc.Scan(); record++ {
-		var h sessionHeader
-		if json.Unmarshal(sc.Bytes(), &h) != nil {
-			return "", false, nil
+	for record := 0; record < headerRecordLimit && sc.Scan(); record++ {
+		var rec entryRecord
+		if json.Unmarshal(sc.Bytes(), &rec) != nil {
+			return "", nil
 		}
-		if h.Type == "session" && h.ID != "" {
-			return h.ID, true, nil
+		if rec.isSessionHeader() {
+			return SessionID(rec.ID), nil
 		}
 	}
-	return "", false, nil
+	return "", nil
 }

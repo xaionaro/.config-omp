@@ -4,16 +4,23 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/facebookincubator/go-belt/tool/logger"
+	logrusimpl "github.com/facebookincubator/go-belt/tool/logger/implementation/logrus"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,11 +28,14 @@ import (
 // testNow is the fixed reference time of every test run.
 var testNow = time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 
-// fakeLeases reports ids in Held as held; a non-nil Err fails every query; OnQuery runs before answering.
+// old is an mtime older than defaultMinAge at testNow.
+var old = testNow.Add(-8 * 24 * time.Hour)
+
+// fakeLeases reports ids in Held/Unknown; Fail fails every query with errLivenessUnknown; OnQuery runs first.
 type fakeLeases struct {
 	Held    map[SessionID]bool
 	Unknown map[SessionID]bool
-	Err     error
+	Fail    bool
 	OnQuery func()
 }
 
@@ -33,8 +43,8 @@ func (f fakeLeases) Query(_ context.Context, ids []SessionID) (LeaseReport, erro
 	if f.OnQuery != nil {
 		f.OnQuery()
 	}
-	if f.Err != nil {
-		return LeaseReport{}, f.Err
+	if f.Fail {
+		return LeaseReport{}, fmt.Errorf("%w: fake lease failure", errLivenessUnknown)
 	}
 	report := LeaseReport{Held: []SessionID{}, Unknown: []SessionID{}}
 	for _, id := range ids {
@@ -59,48 +69,83 @@ func (f fakeVerifier) Verify(context.Context, string, string) error {
 	return f.Err
 }
 
-// testEnv is a sessions root reached through a symlink, a backup root and an archiver over them.
-type testEnv struct {
-	Root    string // resolved sessions root
-	Backup  string
-	Out     *bytes.Buffer
-	Verifys int
+// exdevFS fails every same-filesystem primitive with EXDEV, forcing the copy path.
+type exdevFS struct{}
+
+func (exdevFS) RenameNoReplace(string, string) error { return syscall.EXDEV }
+func (exdevFS) Link(string, string) error            { return syscall.EXDEV }
+
+// syncBuffer is a goroutine-safe log sink.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
 }
 
-// newEnv builds a store whose configured root is a symlink to the real dir, so every test also covers symlinked roots.
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// testEnv is an agent dir whose sessions root is a symlink to another dir, a blob store and a backup root.
+type testEnv struct {
+	AgentDir string
+	Sessions string // resolved sessions root
+	Blobs    string
+	Backup   string
+	Log      *syncBuffer
+	Verifys  int
+}
+
 func newEnv(t *testing.T) *testEnv {
 	t.Helper()
-	base := t.TempDir()
-	real := filepath.Join(base, "real-sessions")
-	require.NoError(t, os.Mkdir(real, 0o700))
-	link := filepath.Join(base, "sessions")
-	require.NoError(t, os.Symlink(real, link))
-	resolved, err := filepath.EvalSymlinks(real)
+	base, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	backupBase, err := filepath.EvalSymlinks(base)
-	require.NoError(t, err)
-	return &testEnv{Root: resolved, Backup: filepath.Join(backupBase, "backup"), Out: &bytes.Buffer{}}
+	sessions := filepath.Join(base, "elsewhere", "sessions")
+	require.NoError(t, os.MkdirAll(sessions, 0o700))
+	agent := filepath.Join(base, "agent")
+	require.NoError(t, os.MkdirAll(filepath.Join(agent, blobsDirName), 0o700))
+	require.NoError(t, os.Symlink(sessions, filepath.Join(agent, sessionsDirName)))
+	return &testEnv{
+		AgentDir: agent,
+		Sessions: sessions,
+		Blobs:    filepath.Join(agent, blobsDirName),
+		Backup:   filepath.Join(base, "backup"),
+		Log:      &syncBuffer{},
+	}
+}
+
+func (e *testEnv) ctx() context.Context {
+	l := logrus.New()
+	l.Out = e.Log
+	l.Level = logrus.DebugLevel
+	return logger.CtxWithLogger(context.Background(), logrusimpl.New(l))
 }
 
 func (e *testEnv) archiver(t *testing.T, leases LeaseQuery, verifyErr error, dryRun bool) Archiver {
 	t.Helper()
-	store, err := NewStore(filepath.Join(filepath.Dir(e.Root), "sessions"), e.Backup)
+	store, err := NewStore(e.AgentDir, e.Backup)
 	require.NoError(t, err)
 	return Archiver{
 		Store:    store,
 		Live:     LiveCheck{Leases: leases},
-		Mover:    Mover{RunTime: testNow},
+		Mover:    Mover{FS: osFileSystem{}, RunTime: testNow, Scratch: store.Scratch()},
 		Verifier: fakeVerifier{Err: verifyErr, Calls: &e.Verifys},
 		Now:      testNow,
 		DryRun:   dryRun,
-		Out:      e.Out,
 	}
 }
 
-// write creates rel under the root with content and mtime, creating parents.
+// write creates rel under the sessions root with content and mtime, creating parents.
 func (e *testEnv) write(t *testing.T, rel string, content string, mtime time.Time) string {
 	t.Helper()
-	path := filepath.Join(e.Root, rel)
+	path := filepath.Join(e.Sessions, rel)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o640))
 	require.NoError(t, os.Chtimes(path, mtime, mtime))
@@ -140,32 +185,31 @@ func header(id string) string {
 	return fmt.Sprintf(`{"type":"title","v":1,"title":"t"}`+"\n"+`{"type":"session","version":3,"id":%q,"cwd":"/x"}`+"\n", id)
 }
 
-var old = testNow.Add(-8 * 24 * time.Hour)
-
 // group writes project p's session x: main transcript, nested subagent transcript and a lock dotfile.
-func (e *testEnv) group(t *testing.T, mtime time.Time) {
+func (e *testEnv) group(t *testing.T, stem string, mtime time.Time, nestedExtra string) {
 	t.Helper()
-	e.write(t, "p/x.jsonl", header("MAIN"), mtime)
-	e.write(t, "p/x/Worker.jsonl", header("SUB"), mtime)
-	e.write(t, "p/.x.jsonl.lock.os", "", mtime)
-	require.NoError(t, os.Chtimes(filepath.Join(e.Root, "p/x"), mtime, mtime))
+	e.write(t, "p/"+stem+".jsonl", header(strings.ToUpper(stem)), mtime)
+	e.write(t, "p/"+stem+"/Worker.jsonl", header(strings.ToUpper(stem)+"-SUB")+nestedExtra, mtime)
+	e.write(t, "p/."+stem+".jsonl.lock.os", "", mtime)
+	require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, "p", stem), mtime, mtime))
 }
 
 func TestUnusedMovesWholeGroupThroughSymlinkedRoot(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.group(t, old)
+	e.group(t, "x", old, "")
 	e.write(t, "p/y.jsonl", header("Y"), testNow.Add(-time.Hour))
 
-	require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(context.Background(), defaultMinAge))
+	require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(e.ctx(), defaultMinAge))
 
-	assert.Equal(t, []string{".", "p", "p/y.jsonl"}, tree(t, e.Root), "recent group stays")
-	assert.Equal(t, []string{".", "p", "p/.x.jsonl.lock.os", "p/x", "p/x.jsonl", "p/x/Worker.jsonl"}, tree(t, e.Backup))
-	info, err := os.Stat(filepath.Join(e.Backup, "p/x.jsonl"))
+	assert.Equal(t, []string{".", "p", "p/y.jsonl"}, tree(t, e.Sessions), "recent group stays")
+	assert.Equal(t, []string{".", "p", "p/.x.jsonl.lock.os", "p/x", "p/x.jsonl", "p/x/Worker.jsonl"},
+		tree(t, filepath.Join(e.Backup, sessionsDirName)))
+	info, err := os.Stat(filepath.Join(e.Backup, sessionsDirName, "p/x.jsonl"))
 	require.NoError(t, err)
 	assert.Equal(t, fs.FileMode(0o640), info.Mode().Perm(), "mode kept")
 	assert.True(t, info.ModTime().Equal(old), "mtime kept")
-	dir, err := os.Stat(filepath.Join(e.Backup, "p/x"))
+	dir, err := os.Stat(filepath.Join(e.Backup, sessionsDirName, "p/x"))
 	require.NoError(t, err)
 	assert.True(t, dir.ModTime().Equal(old), "dir mtime kept")
 }
@@ -173,17 +217,17 @@ func TestUnusedMovesWholeGroupThroughSymlinkedRoot(t *testing.T) {
 func TestUnusedKeepsLiveGroups(t *testing.T) {
 	t.Parallel()
 	cases := map[string]LeaseQuery{
-		"nested transcript lease held": fakeLeases{Held: map[SessionID]bool{"SUB": true}},
-		"lease unknown":                fakeLeases{Unknown: map[SessionID]bool{"MAIN": true}},
+		"nested transcript lease held": fakeLeases{Held: map[SessionID]bool{"X-SUB": true}},
+		"lease unknown":                fakeLeases{Unknown: map[SessionID]bool{"X": true}},
 	}
 	for name, leases := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t)
-			e.group(t, old)
-			require.NoError(t, e.archiver(t, leases, nil, false).Unused(context.Background(), defaultMinAge))
+			e.group(t, "x", old, "")
+			require.NoError(t, e.archiver(t, leases, nil, false).Unused(e.ctx(), defaultMinAge))
 			assert.Nil(t, tree(t, e.Backup))
-			assert.Contains(t, e.Out.String(), "skip live")
+			assert.Len(t, tree(t, e.Sessions), 6)
 		})
 	}
 }
@@ -191,76 +235,185 @@ func TestUnusedKeepsLiveGroups(t *testing.T) {
 func TestUnusedKeepsOpenGroup(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.group(t, old)
-	f, err := os.Open(filepath.Join(e.Root, "p/x/Worker.jsonl"))
+	e.group(t, "x", old, "")
+	f, err := os.Open(filepath.Join(e.Sessions, "p/x/Worker.jsonl"))
 	require.NoError(t, err)
 	defer f.Close()
 
-	require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(context.Background(), defaultMinAge))
+	require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(e.ctx(), defaultMinAge))
 	assert.Nil(t, tree(t, e.Backup))
-	assert.Contains(t, e.Out.String(), "is open")
 }
 
-func TestLeaseFailureMovesNothing(t *testing.T) {
+func TestLivenessFailureAborts(t *testing.T) {
 	t.Parallel()
-	bin := t.TempDir()
-	cases := map[string]string{
-		"exit status": "#!/bin/sh\necho boom >&2\nexit 3\n",
-		"bad json":    "#!/bin/sh\necho '{\"held\":'\n",
-	}
-	for name, script := range cases {
+	failing := fakeLeases{Fail: true}
+
+	t.Run("unused", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		e.group(t, "a", old, "")
+		e.group(t, "b", old, "")
+		err := e.archiver(t, failing, nil, false).Unused(e.ctx(), defaultMinAge)
+		require.ErrorIs(t, err, errLivenessUnknown)
+		assert.Nil(t, tree(t, e.Backup), "nothing moves after the failure")
+	})
+	t.Run("big", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		e.sparse(t, "p/a.jsonl", header("A"), bigLimit+1, old)
+		e.sparse(t, "p/b.jsonl.shrink-1.bak", "x", bigLimit+1, old)
+		err := e.archiver(t, failing, nil, false).Big(e.ctx())
+		require.ErrorIs(t, err, errLivenessUnknown)
+		assert.Nil(t, tree(t, e.Backup), "the later shrink backup stays")
+	})
+	t.Run("all never runs big", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		e.group(t, "a", old, "")
+		e.sparse(t, "q/b.jsonl.shrink-1.bak", "x", bigLimit+1, old)
+		err := e.archiver(t, failing, nil, false).All(e.ctx(), defaultMinAge)
+		require.ErrorIs(t, err, errLivenessUnknown)
+		assert.Nil(t, tree(t, e.Backup))
+	})
+	t.Run("lease CLI", func(t *testing.T) {
+		t.Parallel()
+		bin := t.TempDir()
+		for name, script := range map[string]string{
+			"exit-status": "#!/bin/sh\necho boom >&2\nexit 3\n",
+			"bad-json":    "#!/bin/sh\necho '{\"held\":'\n",
+			"extra-field": "#!/bin/sh\necho '{\"held\":[],\"unknown\":[],\"busy\":[\"x\"]}'\n",
+		} {
+			omp := filepath.Join(bin, name)
+			require.NoError(t, os.WriteFile(omp, []byte(script), 0o700))
+			_, err := OmpLeaseQuery{Binary: omp}.Query(context.Background(), []SessionID{"x"})
+			require.ErrorIs(t, err, errLivenessUnknown, name)
+		}
+		ok := filepath.Join(bin, "ok")
+		require.NoError(t, os.WriteFile(ok, []byte("#!/bin/sh\necho '{\"held\":[\"x\"],\"unknown\":[]}'\n"), 0o700))
+		report, err := OmpLeaseQuery{Binary: ok}.Query(context.Background(), []SessionID{"x"})
+		require.NoError(t, err)
+		assert.True(t, report.Busy())
+	})
+}
+
+// unreadableGroups writes idle groups a (with an unreadable nested transcript) and b, plus an oversized transcript.
+func unreadableGroups(t *testing.T) *testEnv {
+	t.Helper()
+	e := newEnv(t)
+	e.group(t, "a", old, "")
+	e.group(t, "b", old, "")
+	unreadable := filepath.Join(e.Sessions, "p/a/Worker.jsonl")
+	require.NoError(t, os.Chmod(unreadable, 0))
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+	e.sparse(t, "q/big.jsonl", header("BIG"), bigLimit+1, old)
+	return e
+}
+
+func TestGroupLocalErrorSkipsOnlyThatGroup(t *testing.T) {
+	t.Parallel()
+	e := unreadableGroups(t)
+	err := e.archiver(t, fakeLeases{}, nil, false).Unused(e.ctx(), defaultMinAge)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errLivenessUnknown)
+	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/b.jsonl"), "the other group moves")
+	assert.FileExists(t, filepath.Join(e.Sessions, "p/a.jsonl"), "the failing group stays")
+}
+
+func TestAllRunsBigAfterUnusedError(t *testing.T) {
+	t.Parallel()
+	e := unreadableGroups(t)
+	err := e.archiver(t, fakeLeases{}, nil, false).All(e.ctx(), defaultMinAge)
+	require.Error(t, err, "all reports unused's group error")
+	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "q/big.jsonl"), "big still archived")
+}
+
+func TestPlacement(t *testing.T) {
+	t.Parallel()
+	for name, fsys := range map[string]FileSystem{"same filesystem": osFileSystem{}, "EXDEV copy": exdevFS{}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			omp := filepath.Join(bin, strings.ReplaceAll(name, " ", "-"))
-			require.NoError(t, os.WriteFile(omp, []byte(script), 0o700))
-			e := newEnv(t)
-			e.group(t, old)
-			err := e.archiver(t, OmpLeaseQuery{Binary: omp}, nil, false).Unused(context.Background(), defaultMinAge)
-			require.Error(t, err)
-			assert.Nil(t, tree(t, e.Backup))
+			dir := t.TempDir()
+			m := Mover{FS: fsys, RunTime: testNow, Scratch: filepath.Join(dir, "scratch")}
+			src := filepath.Join(dir, "src")
+			require.NoError(t, os.WriteFile(src, []byte("new"), 0o640))
+			dst := filepath.Join(dir, "b", "x")
+			require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o700))
+			require.NoError(t, os.WriteFile(dst, []byte("first"), 0o600))
+
+			got, err := m.Move(src, dst, collisionSuffix)
+			require.NoError(t, err)
+			assert.Equal(t, dst+".20261206T120000Z", got)
+			assertContent(t, dst, "first")
+			assertContent(t, got, "new")
+			assert.NoFileExists(t, src)
+
+			require.NoError(t, os.WriteFile(src, []byte("third"), 0o640))
+			_, err = m.Move(src, dst, collisionSuffix)
+			require.ErrorIs(t, err, fs.ErrExist, "both names taken")
+			assertContent(t, src, "third")
+			assertContent(t, got, "new")
+			leftovers, err := os.ReadDir(m.Scratch)
+			if !errors.Is(err, fs.ErrNotExist) {
+				require.NoError(t, err)
+			}
+			assert.Empty(t, leftovers, "no temp left")
+
+			blob := filepath.Join(dir, hexSum("third"))
+			require.NoError(t, os.WriteFile(blob, []byte("third"), 0o640))
+			kept := filepath.Join(dir, "b", hexSum("third"))
+			require.NoError(t, os.WriteFile(kept, []byte("third"), 0o600))
+			got, err = m.Link(blob, kept, collisionPreserved)
+			require.NoError(t, err)
+			assert.Equal(t, kept, got)
+			assert.NoFileExists(t, kept+".20261206T120000Z", "no new name")
+			assert.FileExists(t, blob, "link keeps the source")
 		})
 	}
 }
 
-func TestMoveNeverClobbers(t *testing.T) {
+func TestExdevBlobCopyChecksHash(t *testing.T) {
 	t.Parallel()
-	e := newEnv(t)
-	e.write(t, "p/z.txt", "new", old)
-	existing := filepath.Join(e.Backup, "p/z.txt")
-	require.NoError(t, os.MkdirAll(filepath.Dir(existing), 0o700))
-	require.NoError(t, os.WriteFile(existing, []byte("first"), 0o600))
+	dir := t.TempDir()
+	m := Mover{FS: exdevFS{}, RunTime: testNow, Scratch: filepath.Join(dir, "scratch")}
+	src := filepath.Join(dir, hexSum("real"))
+	require.NoError(t, os.WriteFile(src, []byte("forged"), 0o640))
+	_, err := m.Link(src, filepath.Join(dir, "b", hexSum("real")), collisionPreserved)
+	require.Error(t, err)
+	assert.NoFileExists(t, filepath.Join(dir, "b", hexSum("real")))
+}
 
-	require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(context.Background(), defaultMinAge))
+func assertContent(t *testing.T, path string, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, want, string(got))
+}
 
-	got, err := os.ReadFile(existing)
-	require.NoError(t, err)
-	assert.Equal(t, "first", string(got), "existing backup untouched")
-	got, err = os.ReadFile(existing + ".20261206T120000Z")
-	require.NoError(t, err)
-	assert.Equal(t, "new", string(got))
+func hexSum(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
 func TestDryRunChangesNothing(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.group(t, old)
+	e.group(t, "x", old, "")
 	e.sparse(t, "p/w.jsonl", header("W"), bigLimit+1, old)
-	before := tree(t, e.Root)
+	before := tree(t, e.Sessions)
 
-	a := e.archiver(t, fakeLeases{}, nil, true)
-	require.NoError(t, a.Unused(context.Background(), defaultMinAge))
-	require.NoError(t, a.Big(context.Background()))
+	ctx := e.ctx()
+	require.NoError(t, e.archiver(t, fakeLeases{}, nil, true).All(ctx, defaultMinAge))
 
-	assert.Equal(t, before, tree(t, e.Root))
+	assert.Equal(t, before, tree(t, e.Sessions))
 	assert.Nil(t, tree(t, e.Backup))
-	assert.Contains(t, e.Out.String(), "would move")
-	assert.Contains(t, e.Out.String(), "would archive")
+	assert.Contains(t, e.Log.String(), "would move")
+	assert.Contains(t, e.Log.String(), "would archive")
 }
 
 func TestBigSelectsTargets(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	bak := e.sparse(t, "p/a.jsonl.shrink-1.bak", "garbage", bigLimit+1, old)
+	e.sparse(t, "p/a.jsonl.shrink-1.bak", "garbage", bigLimit+1, old)
 	e.sparse(t, "p/a/changes.jsonl", `{"type":"change"}`+"\n", bigLimit+1, old)
 	e.sparse(t, "p/small.jsonl", header("SMALL"), bigLimit, old)
 	e.sparse(t, "p/recent.jsonl", header("RECENT"), bigLimit+1, testNow.Add(-time.Minute))
@@ -268,27 +421,63 @@ func TestBigSelectsTargets(t *testing.T) {
 	e.sparse(t, "p/plain.jsonl", header("PLAIN"), bigLimit+1, old)
 
 	leases := fakeLeases{Held: map[SessionID]bool{"HELD": true}}
-	require.NoError(t, e.archiver(t, leases, nil, false).Big(context.Background()))
+	require.NoError(t, e.archiver(t, leases, nil, false).Big(e.ctx()))
 
-	assert.Equal(t, []string{".", "p", "p/a.jsonl.shrink-1.bak", "p/plain.jsonl"}, tree(t, e.Backup))
-	assert.NoFileExists(t, bak)
+	assert.Equal(t, []string{".", "p", "p/a.jsonl.shrink-1.bak", "p/plain.jsonl"}, tree(t, filepath.Join(e.Backup, sessionsDirName)))
 	assert.Equal(t, []string{".", "p", "p/a", "p/a/changes.jsonl", "p/held.jsonl", "p/recent.jsonl", "p/small.jsonl"},
-		tree(t, e.Root))
+		tree(t, e.Sessions))
 	assert.Zero(t, e.Verifys, "shrink backups and uncompactable transcripts never reach the gate")
 }
 
-// bigJournal is the compact_test journal with a message padded beyond bigLimit before the retained start.
-func bigJournal() string {
-	lines := append([]string(nil), journal...)
-	lines[1] = `{"type":"session","version":3,"id":"BIG","cwd":"/x"}`
-	lines[5] = `{"type":"message","id":"d","parentId":"c","message":"` + strings.Repeat("x", bigLimit) + `"}`
-	return strings.Join(lines, "\n") + "\n"
+// writeBigJournal writes the compact_test journal with session id BIG, streaming a message padded beyond bigLimit
+// before the retained start; the padded message carries extra.
+func writeBigJournal(t *testing.T, e *testEnv, rel string, extra string) string {
+	t.Helper()
+	path := e.write(t, rel, "", old)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	require.NoError(t, err)
+	for i, line := range journal {
+		switch i {
+		case 1:
+			line = `{"type":"session","version":3,"id":"BIG","cwd":"/x"}`
+		case 5:
+			_, err = io.WriteString(f, `{"type":"message","id":"d","parentId":"c","message":"`+extra)
+			require.NoError(t, err)
+			_, err = io.CopyN(f, zeroDigits{}, bigLimit)
+			require.NoError(t, err)
+			line = `"}`
+		}
+		_, err = io.WriteString(f, line+"\n")
+		require.NoError(t, err)
+	}
+	require.NoError(t, f.Close())
+	require.NoError(t, os.Chtimes(path, old, old))
+	return path
+}
+
+// zeroDigits is an endless stream of '0'.
+type zeroDigits struct{}
+
+func (zeroDigits) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = '0'
+	}
+	return len(p), nil
+}
+
+func fileSum(t *testing.T, path string) string {
+	t.Helper()
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer f.Close()
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	require.NoError(t, err)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func TestBigReplacesOnlyVerifiedCandidate(t *testing.T) {
 	t.Parallel()
-	content := bigJournal()
-	sum := sha256.Sum256([]byte(content))
 	cases := map[string]struct {
 		verifyErr   error
 		replacement bool
@@ -300,17 +489,15 @@ func TestBigReplacesOnlyVerifiedCandidate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t)
-			path := e.write(t, "p/big.jsonl", content, old)
+			path := writeBigJournal(t, e, "p/big.jsonl", "")
+			sum := fileSum(t, path)
 
-			require.NoError(t, e.archiver(t, fakeLeases{}, tc.verifyErr, false).Big(context.Background()))
+			require.NoError(t, e.archiver(t, fakeLeases{}, tc.verifyErr, false).Big(e.ctx()))
 
-			backup, err := os.ReadFile(filepath.Join(e.Backup, "p/big.jsonl"))
-			require.NoError(t, err)
-			assert.Equal(t, sum, sha256.Sum256(backup), "original bytes at the backup path")
+			assert.Equal(t, sum, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "p/big.jsonl")), "original bytes at the backup path")
 			assert.Equal(t, 1, e.Verifys)
 			if !tc.replacement {
-				assert.NoFileExists(t, path)
-				assert.Equal(t, []string{".", "p"}, tree(t, e.Root), "no candidate left behind")
+				assert.Equal(t, []string{".", "p"}, tree(t, e.Sessions), "moved, no candidate left behind")
 				return
 			}
 			info, err := os.Stat(path)
@@ -318,7 +505,7 @@ func TestBigReplacesOnlyVerifiedCandidate(t *testing.T) {
 			assert.Less(t, info.Size(), int64(compactLimit))
 			assert.True(t, info.ModTime().Equal(old), "replacement keeps the original mtime")
 			assert.Equal(t, fs.FileMode(0o640), info.Mode().Perm())
-			assert.Equal(t, []string{".", "p", "p/big.jsonl"}, tree(t, e.Root))
+			assert.Equal(t, []string{".", "p", "p/big.jsonl"}, tree(t, e.Sessions))
 		})
 	}
 }
@@ -338,28 +525,132 @@ func (appendingVerifier) Verify(_ context.Context, original string, _ string) er
 func TestBigSkipsTranscriptChangedDuringGate(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	path := e.write(t, "p/big.jsonl", bigJournal(), old)
+	path := writeBigJournal(t, e, "p/big.jsonl", "")
 	a := e.archiver(t, fakeLeases{}, nil, false)
 	a.Verifier = appendingVerifier{}
 
-	require.NoError(t, a.Big(context.Background()))
+	require.NoError(t, a.Big(e.ctx()))
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
 	assert.Greater(t, info.Size(), int64(bigLimit), "original stays in place")
 	assert.Nil(t, tree(t, e.Backup))
-	assert.Equal(t, []string{".", "p", "p/big.jsonl"}, tree(t, e.Root), "candidate removed")
+	assert.Equal(t, []string{".", "p", "p/big.jsonl"}, tree(t, e.Sessions), "candidate removed")
+}
+
+// storeBlob writes content into the blob store as <sha> and a hard-linked <sha>.png, and returns the hash.
+func (e *testEnv) storeBlob(t *testing.T, content string) string {
+	t.Helper()
+	h := hexSum(content)
+	require.NoError(t, os.WriteFile(filepath.Join(e.Blobs, h), []byte(content), 0o644))
+	require.NoError(t, os.Link(filepath.Join(e.Blobs, h), filepath.Join(e.Blobs, h+".png")))
+	return h
+}
+
+func TestBlobPreservation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unused", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		a := e.storeBlob(t, "image A")
+		missing := hexSum("image B")
+		e.group(t, "x", old, `{"type":"message","content":"blob:sha256:`+a+` and BLOB:SHA256:`+missing+`"}`+"\n")
+		e.group(t, "y", old, `{"type":"message","content":"blob:sha256:`+a+`"}`+"\n")
+
+		require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(e.ctx(), defaultMinAge))
+
+		backupBlobs := filepath.Join(e.Backup, blobsDirName)
+		assert.Equal(t, []string{".", a, a + ".png"}, tree(t, backupBlobs), "second group adds no name")
+		assert.Equal(t, a, fileSum(t, filepath.Join(backupBlobs, a)))
+		first, err := os.Stat(filepath.Join(backupBlobs, a))
+		require.NoError(t, err)
+		second, err := os.Stat(filepath.Join(backupBlobs, a+".png"))
+		require.NoError(t, err)
+		assert.True(t, os.SameFile(first, second), "one inode")
+		assert.Regexp(t, `level=warning.*`+missing, e.Log.String())
+		assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/y.jsonl"))
+		assert.FileExists(t, filepath.Join(e.Blobs, a), "the blob store keeps its blobs")
+	})
+	t.Run("big replacement keeps dropped references", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		a := e.storeBlob(t, "image A")
+		writeBigJournal(t, e, "p/big.jsonl", "blob:sha256:"+a+" ")
+
+		require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Big(e.ctx()))
+
+		replacement, err := os.ReadFile(filepath.Join(e.Sessions, "p/big.jsonl"))
+		require.NoError(t, err)
+		assert.NotContains(t, string(replacement), a, "compaction dropped the reference")
+		assert.FileExists(t, filepath.Join(e.Backup, blobsDirName, a))
+	})
+	t.Run("unwritable backup blobs", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		a := e.storeBlob(t, "image A")
+		e.group(t, "x", old, `{"content":"blob:sha256:`+a+`"}`+"\n")
+		big := writeBigJournal(t, e, "q/big.jsonl", "blob:sha256:"+a+" ")
+		bigSize, err := os.Stat(big)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(e.Backup, 0o700))
+		require.NoError(t, os.Mkdir(filepath.Join(e.Backup, blobsDirName), 0o500))
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(e.Backup, blobsDirName), 0o700) })
+
+		err = e.archiver(t, fakeLeases{}, nil, false).All(e.ctx(), defaultMinAge)
+		require.Error(t, err)
+		assert.FileExists(t, filepath.Join(e.Sessions, "p/x.jsonl"), "group not moved")
+		info, err := os.Stat(big)
+		require.NoError(t, err)
+		assert.Equal(t, bigSize.Size(), info.Size(), "transcript not replaced")
+		assert.NoDirExists(t, filepath.Join(e.Backup, sessionsDirName))
+	})
+}
+
+func TestSweepStale(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	a := e.archiver(t, fakeLeases{}, nil, false)
+	scratch := a.Store.Scratch()
+	staleDir := filepath.Join(scratch, "copy-1")
+	require.NoError(t, os.MkdirAll(filepath.Join(staleDir, "payload"), 0o700))
+	require.NoError(t, os.Chtimes(staleDir, old, old))
+	fresh := filepath.Join(scratch, "verify-2")
+	require.NoError(t, os.Mkdir(fresh, 0o700))
+	require.NoError(t, os.Chtimes(fresh, testNow, testNow))
+	staleCandidate := e.write(t, "p/.x.jsonl.session-archive-1.tmp", "c", old)
+	freshCandidate := e.write(t, "p/.y.jsonl.session-archive-2.tmp", "c", testNow)
+
+	require.NoError(t, a.SweepStale(e.ctx()))
+
+	assert.NoDirExists(t, staleDir)
+	assert.DirExists(t, fresh)
+	assert.NoFileExists(t, staleCandidate)
+	assert.FileExists(t, freshCandidate)
+}
+
+func TestDryRunRunSweepsNothing(t *testing.T) {
+	e := newEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	staleDir := filepath.Join(e.Backup, scratchDirName, "copy-1")
+	require.NoError(t, os.MkdirAll(staleDir, 0o700))
+	require.NoError(t, os.Chtimes(staleDir, old, old))
+
+	require.NoError(t, run(e.ctx(), []string{"all", "-dry-run", "-agent-dir", e.AgentDir, "-backup", e.Backup}))
+	assert.DirExists(t, staleDir)
+
+	require.NoError(t, run(e.ctx(), []string{"all", "-agent-dir", e.AgentDir, "-backup", e.Backup}))
+	assert.NoDirExists(t, staleDir)
 }
 
 func TestVanishedFileIsSkipped(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.group(t, old)
-	leases := fakeLeases{OnQuery: func() { _ = os.Remove(filepath.Join(e.Root, "p/x.jsonl")) }}
+	e.group(t, "x", old, "")
+	leases := fakeLeases{OnQuery: func() { _ = os.Remove(filepath.Join(e.Sessions, "p/x.jsonl")) }}
 
-	require.NoError(t, e.archiver(t, leases, nil, false).Unused(context.Background(), defaultMinAge))
-	assert.NotContains(t, e.Out.String(), "moved", "the changed group waits for the next run")
-	assert.DirExists(t, filepath.Join(e.Root, "p/x"))
+	require.NoError(t, e.archiver(t, leases, nil, false).Unused(e.ctx(), defaultMinAge))
+	assert.DirExists(t, filepath.Join(e.Sessions, "p/x"), "the changed group waits for the next run")
 }
 
 func TestSecondRunExitsOnLock(t *testing.T) {
@@ -376,4 +667,42 @@ func TestSecondRunExitsOnLock(t *testing.T) {
 
 	_, err = AcquireRunLock("")
 	require.Error(t, err)
+}
+
+func TestReadResponses(t *testing.T) {
+	t.Parallel()
+	ok := `{"type":"event","id":"1"}` + "\n" +
+		`{"type":"response","id":"9","success":false}` + "\n" +
+		`{"type":"response","id":"1","success":true,"data":{"sessionFile":"/a","n":1}}` + "\n" +
+		`{"type":"response","id":"2","success":true,"data":{"m":2}}` + "\n"
+	got, err := readResponses(strings.NewReader(ok))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"n": float64(1)}, got["1"].(map[string]any)["data"])
+	assert.Len(t, got, 2)
+
+	_, err = readResponses(strings.NewReader(`{"type":"response","id":"1","success":false}` + "\n" +
+		`{"type":"response","id":"2","success":true}` + "\n"))
+	require.Error(t, err, "failed response")
+	_, err = readResponses(strings.NewReader(`{"type":"response","id":"1","success":true}` + "\n"))
+	require.Error(t, err, "EOF before both responses")
+}
+
+func TestNewStoreRoots(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s, err := NewStore(e.AgentDir, e.Backup)
+	require.NoError(t, err)
+	assert.Equal(t, e.Sessions, s.Sessions)
+	assert.Equal(t, e.Blobs, s.Blobs, "blob store from the agent dir, not beside the resolved sessions root")
+
+	for name, backup := range map[string]string{
+		"inside agent dir":     filepath.Join(e.AgentDir, "bk"),
+		"inside sessions root": filepath.Join(e.Sessions, "bk"),
+		"inside blob store":    filepath.Join(e.Blobs, "bk"),
+		"holding agent dir":    filepath.Dir(e.AgentDir),
+		"holding sessions":     filepath.Dir(e.Sessions),
+	} {
+		_, err := NewStore(e.AgentDir, backup)
+		require.Error(t, err, name)
+	}
 }

@@ -21,6 +21,10 @@
 // session-relative names, so one move of the unit's entries (those present of <Name>.jsonl, <Name>.md, <Name>/)
 // restores it:
 //   cd ~/tmp/backup/agent/<session-id> && mv <Name>.jsonl <Name>.md <Name> ~/.omp/agent/sessions/<project>/<timestamp>_<session-id>/
+//
+// TODO: agent/cmd/session-archive (hourly systemd timer) now archives whole idle session groups, subagent dirs
+// included, into ~/tmp/backup/omp-agent and preserves their blobs; this hook overlaps it at subagent granularity and
+// preserves no blobs. Retire this hook or align its policy with that tool.
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { execFile } from "node:child_process";
 import { cp, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";

@@ -1,12 +1,41 @@
 // Command session-archive bounds the omp session store: it moves unused session groups and oversized transcripts
-// from ~/.omp/agent/sessions to ~/tmp/backup/omp-sessions, leaving a verified compacted replacement (<10 MiB) for an
-// oversized transcript when omp resumes it identically. It never moves anything a live omp leases or any process
-// holds open, and never deletes or overwrites session data.
+// from ~/.omp/agent/sessions to ~/tmp/backup/omp-agent, leaving a verified compacted replacement (<10 MiB) for an
+// oversized transcript when omp resumes it identically, and preserving the blobs moved sessions reference. It never
+// moves anything a live omp leases or any process holds open, and never deletes or overwrites session data.
 //
 // Subcommands:
 //
 //	unused  move session groups idle for -min-age (default 168h)
 //	big     archive transcripts and shrink backups over 100 MiB
+//	all     unused, then big, under one run lock (what the timer runs)
+//
+// Backup layout: a session path <agent-dir>/sessions/<rel> goes to <backup>/sessions/<rel>, a blob name N to
+// <backup>/blobs/N; the tool's own temps live in <backup>/.session-archive-tmp/.
+//
+// # Runbook
+//
+// Build (rebuild after any change in this directory; the timer runs this binary):
+//
+//	cd ~/.omp/agent/cmd/session-archive && go build -o ~/.local/bin/session-archive .
+//
+// Install:
+//
+//	systemctl --user link ~/.omp/agent/cmd/session-archive/systemd/session-archive.{service,timer}
+//	systemctl --user daemon-reload
+//	systemctl --user enable --now session-archive.timer
+//
+// Logs (this host has no per-user journal file; the system journal holds user-unit output):
+//
+//	journalctl --user-unit=session-archive.service
+//
+// Restore, while no omp uses that session, never overwriting:
+//   - a moved group: move each member from ~/tmp/backup/omp-agent/sessions/<rel> back to ~/.omp/agent/sessions/<rel>;
+//   - a compacted transcript's original: move the replacement into the backup, then the original back;
+//   - blobs: copy ~/tmp/backup/omp-agent/blobs/* into ~/.omp/agent/blobs/ without overwriting, keeping mtimes.
+//
+// Dependencies: ~/.local/bin/cleanup-tmp must exclude ~/tmp/backup (moves keep old atimes, so its hourly -newerat
+// delete would remove every archive); blob preservation exists because `omp gc` sweeps blobs that nothing under the
+// sessions root references.
 package main
 
 import (
@@ -28,20 +57,23 @@ const (
 	// Example: "omp session lease --json -- <id>".
 	ompBinary = "omp"
 
-	// sessionsRootInHome is the default omp sessions root relative to the home directory.
+	// agentDirInHome is the default omp agent dir relative to the home directory.
 	//
-	// Example: "~/.omp/agent/sessions".
-	sessionsRootInHome = ".omp/agent/sessions"
+	// Example: "~/.omp/agent".
+	agentDirInHome = ".omp/agent"
 
 	// backupRootInHome is the default backup root relative to the home directory.
 	//
-	// Example: "~/tmp/backup/omp-sessions".
-	backupRootInHome = "tmp/backup/omp-sessions"
+	// Example: "~/tmp/backup/omp-agent".
+	backupRootInHome = "tmp/backup/omp-agent"
 )
 
 // main runs the requested subcommand and exits non-zero on error.
 //
-// Example: session-archive unused -dry-run.
+// TODO: SIGTERM/SIGINT end the process without cancelling ctx; every publish is atomic and the stale sweep removes
+// leftovers, so convert them with signal.NotifyContext only if stop latency starts to matter.
+//
+// Example: session-archive all -dry-run.
 func main() {
 	ctx := logger.CtxWithLogger(context.Background(), logrusimpl.Default().WithLevel(logger.LevelInfo))
 	err := run(ctx, os.Args[1:])
@@ -56,38 +88,74 @@ func main() {
 	}
 }
 
-// run parses the subcommand and its flags, takes the run lock and runs the subcommand; a held lock ends the run
-// successfully.
+// subcommand is one of the tool's duties.
 //
-// Example: err := run(ctx, []string{"big", "-dry-run"}).
+// Example: subcommandAll runs on the timer.
+type subcommand int
+
+const (
+	// subcommandUnused moves idle session groups.
+	//
+	// Example: session-archive unused.
+	subcommandUnused subcommand = iota
+	// subcommandBig archives oversized transcripts.
+	//
+	// Example: session-archive big.
+	subcommandBig
+	// subcommandAll runs unused then big.
+	//
+	// Example: session-archive all.
+	subcommandAll
+)
+
+// parseSubcommand maps a subcommand name to its value.
+//
+// Example: parseSubcommand("all") is subcommandAll.
+func parseSubcommand(name string) (subcommand, error) {
+	switch name {
+	case "unused":
+		return subcommandUnused, nil
+	case "big":
+		return subcommandBig, nil
+	case "all":
+		return subcommandAll, nil
+	default:
+		return 0, fmt.Errorf("unknown subcommand %q, want unused, big or all: %w", name, flag.ErrHelp)
+	}
+}
+
+// run parses the subcommand and its flags, takes the run lock, sweeps stale temps and runs the subcommand; a held
+// lock ends the run successfully.
+//
+// Example: err := run(ctx, []string{"all", "-dry-run"}).
 func run(
 	ctx context.Context,
 	args []string,
-) error {
+) (_err error) {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: session-archive {unused|big} [flags]: %w", flag.ErrHelp)
+		return fmt.Errorf("usage: session-archive {unused|big|all} [flags]: %w", flag.ErrHelp)
+	}
+	cmd, err := parseSubcommand(args[0])
+	if err != nil {
+		return err
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
 	}
 	fset := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	root := fset.String("root", filepath.Join(home, sessionsRootInHome), "omp sessions root")
-	backup := fset.String("backup", filepath.Join(home, backupRootInHome), "backup root mirroring -root")
-	dryRun := fset.Bool("dry-run", false, "print planned actions and change nothing")
-	var minAge *time.Duration
-	switch args[0] {
-	case "unused":
-		minAge = fset.Duration("min-age", defaultMinAge, "minimum time since the newest modification in a session group")
-	case "big":
-	default:
-		return fmt.Errorf("unknown subcommand %q: %w", args[0], flag.ErrHelp)
-	}
+	agentDir := fset.String("agent-dir", filepath.Join(home, agentDirInHome), "omp agent dir holding sessions/ and blobs/")
+	backup := fset.String("backup", filepath.Join(home, backupRootInHome), "backup root mirroring the agent dir")
+	dryRun := fset.Bool("dry-run", false, "log planned actions and change nothing")
+	minAge := fset.Duration("min-age", defaultMinAge, "unused, all: minimum time since a group's newest modification")
 	if err := fset.Parse(args[1:]); err != nil {
 		return err
 	}
 	if fset.NArg() > 0 {
 		return fmt.Errorf("unexpected arguments %v: %w", fset.Args(), flag.ErrHelp)
+	}
+	if *minAge <= 0 {
+		return fmt.Errorf("-min-age must be positive, got %v", *minAge)
 	}
 
 	lock, err := AcquireRunLock(os.Getenv("XDG_RUNTIME_DIR"))
@@ -99,9 +167,11 @@ func run(
 	default:
 		return err
 	}
-	defer lock.Release()
+	defer func() {
+		_err = errors.Join(_err, lock.Release())
+	}()
 
-	store, err := NewStore(*root, *backup)
+	store, err := NewStore(*agentDir, *backup)
 	if err != nil {
 		return err
 	}
@@ -109,19 +179,24 @@ func run(
 	a := Archiver{
 		Store:    store,
 		Live:     LiveCheck{Leases: OmpLeaseQuery{Binary: ompBinary}},
-		Mover:    Mover{RunTime: now},
-		Verifier: OmpResumeVerifier{Binary: ompBinary, ScratchParent: store.Backup},
+		Mover:    Mover{FS: osFileSystem{}, RunTime: now, Scratch: store.Scratch()},
+		Verifier: OmpResumeVerifier{Binary: ompBinary, Scratch: store.Scratch()},
 		Now:      now,
 		DryRun:   *dryRun,
-		Out:      os.Stdout,
 	}
-	switch args[0] {
-	case "unused":
-		if *minAge <= 0 {
-			return fmt.Errorf("-min-age must be positive, got %v", *minAge)
+	if !a.DryRun {
+		if err := a.SweepStale(ctx); err != nil {
+			return err
 		}
+	}
+	switch cmd {
+	case subcommandUnused:
 		return a.Unused(ctx, *minAge)
-	default:
+	case subcommandBig:
 		return a.Big(ctx)
+	case subcommandAll:
+		return a.All(ctx, *minAge)
+	default:
+		return fmt.Errorf("unknown subcommand %d", cmd)
 	}
 }

@@ -1,0 +1,166 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/facebookincubator/go-belt/tool/logger"
+)
+
+// Blob preservation exists because `omp gc` unlinks every blob that nothing under the sessions root references:
+// once a session leaves the sessions root, its images would be swept unless the backup holds them too.
+
+// blobRefPattern is omp's scan pattern for blob references in transcript bytes.
+//
+// Example: "blob:sha256:<64 hex>" inside an image content part.
+var blobRefPattern = regexp.MustCompile(`(?i)\bblob:sha256:([a-f0-9]{64})\b`)
+
+// blobNamePattern is omp's blob-store name pattern: the content sha256, optionally with an extension.
+//
+// Example: "<64 hex>" and "<64 hex>.png" name one blob.
+var blobNamePattern = regexp.MustCompile(`^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$`)
+
+// BlobHash is the lowercase hex sha256 that names a blob.
+//
+// Example: BlobHash("0027471026...").
+type BlobHash string
+
+// blobRefs returns every blob hash referenced by regular files among paths' trees, streaming each file line by line.
+//
+// Example: refs, err := blobRefs([]string{"/s/p/x.jsonl", "/s/p/x"}).
+func blobRefs(paths []string) (map[BlobHash]struct{}, error) {
+	refs := map[BlobHash]struct{}{}
+	for _, root := range paths {
+		var c entryCollector
+		if err := filepath.WalkDir(root, c.visit); err != nil {
+			return nil, err
+		}
+		for _, e := range c.entries {
+			if !e.Info.Mode().IsRegular() {
+				continue
+			}
+			if err := addFileBlobRefs(e.Path, refs); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return refs, nil
+}
+
+// addFileBlobRefs adds the blob hashes referenced in file path to refs.
+//
+// Example: err := addFileBlobRefs("/s/p/x.jsonl", refs).
+func addFileBlobRefs(
+	path string,
+	refs map[BlobHash]struct{},
+) (_err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_err = errors.Join(_err, f.Close())
+	}()
+	br := bufio.NewReaderSize(f, lineReadBuffer)
+	for {
+		line, err := br.ReadBytes('\n')
+		for _, m := range blobRefPattern.FindAllSubmatch(line, -1) {
+			refs[BlobHash(strings.ToLower(string(m[1])))] = struct{}{}
+		}
+		switch {
+		case err == nil:
+		case errors.Is(err, io.EOF):
+			return nil
+		default:
+			return err
+		}
+	}
+}
+
+// blobStoreNames indexes the blob store's names by hash, each hash's names sorted with the bare hash first.
+//
+// Example: names, err := blobStoreNames(s.Blobs); names[h] is ["<h>", "<h>.png"].
+func blobStoreNames(blobs string) (map[BlobHash][]string, error) {
+	entries, err := os.ReadDir(blobs)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, nil
+	default:
+		return nil, err
+	}
+	names := map[BlobHash][]string{}
+	for _, e := range entries {
+		m := blobNamePattern.FindStringSubmatch(e.Name())
+		if m == nil || !e.Type().IsRegular() {
+			continue
+		}
+		names[BlobHash(m[1])] = append(names[BlobHash(m[1])], e.Name())
+	}
+	for h := range names {
+		slices.Sort(names[h])
+	}
+	return names, nil
+}
+
+// preserveBlobs makes the backup hold every blob that the files in paths reference, before those bytes leave the
+// sessions root, and returns how many blob names it preserved (or, in dry-run, would preserve). A referenced hash
+// absent from the blob store is a Warn; any other failure is returned and the caller must not move the files.
+//
+// Example: n, err := a.preserveBlobs(ctx, g.Members).
+func (a Archiver) preserveBlobs(
+	ctx context.Context,
+	paths []string,
+) (int, error) {
+	refs, err := blobRefs(paths)
+	if err != nil || len(refs) == 0 {
+		return 0, err
+	}
+	names, err := blobStoreNames(a.Store.Blobs)
+	if err != nil {
+		return 0, fmt.Errorf("listing blob store: %w", err)
+	}
+	preserved := 0
+	for _, h := range slices.Sorted(maps.Keys(refs)) {
+		hashNames := names[h]
+		if len(hashNames) == 0 {
+			logger.Warnf(ctx, "referenced blob %s is not in the blob store %q; nothing to preserve", h, a.Store.Blobs)
+			continue
+		}
+		preserved += len(hashNames)
+		if a.DryRun {
+			continue
+		}
+		if err := a.preserveBlob(hashNames); err != nil {
+			return 0, err
+		}
+	}
+	return preserved, nil
+}
+
+// preserveBlob links a hash's first blob-store name into the backup (a verified copy across filesystems) and each
+// further name to that backup copy, never adding a name that already exists.
+//
+// Example: err := a.preserveBlob([]string{"<h>", "<h>.png"}).
+func (a Archiver) preserveBlob(names []string) error {
+	first := a.Store.BlobBackupPath(names[0])
+	if _, err := a.Mover.Link(filepath.Join(a.Store.Blobs, names[0]), first, collisionPreserved); err != nil {
+		return fmt.Errorf("preserving blob %s: %w", names[0], err)
+	}
+	for _, name := range names[1:] {
+		if _, err := a.Mover.Link(first, a.Store.BlobBackupPath(name), collisionPreserved); err != nil {
+			return fmt.Errorf("preserving blob %s: %w", name, err)
+		}
+	}
+	return nil
+}
