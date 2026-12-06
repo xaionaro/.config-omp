@@ -84,10 +84,9 @@ const (
 func main() {
 	ctx := logger.CtxWithLogger(context.Background(), logrusimpl.Default().WithLevel(logger.LevelInfo))
 	err := run(ctx, os.Args[1:])
-	line, usage := usageLine(err)
-	switch {
+	switch line, isUsage := usageLine(err); {
 	case err == nil:
-	case usage:
+	case isUsage:
 		if line != "" {
 			fmt.Fprintln(os.Stderr, line)
 		}
@@ -294,17 +293,17 @@ func (e UsageError) Unwrap() error {
 	return e.Err
 }
 
-// usageLine reports whether err is a UsageError and returns the line main prints for it: "" when the flag package
-// already printed the error itself (every parse error except flag.ErrHelp, whose usage text it printed instead).
+// usageLine reports whether err is a UsageError and returns the line main prints for it: "" for flagsProblem,
+// because the flag package has already printed its error, or for -h only the usage text.
 //
-// Example: line, usage := usageLine(err); usage means exit status 2.
+// Example: line, isUsage := usageLine(err); isUsage means exit status 2.
 func usageLine(err error) (string, bool) {
-	var usage UsageError
-	if !errors.As(err, &usage) {
+	var usageErr UsageError
+	if !errors.As(err, &usageErr) {
 		return "", false
 	}
-	if usage.Problem == flagsProblem && usage.Err != nil && !errors.Is(usage.Err, flag.ErrHelp) {
+	if usageErr.Problem == flagsProblem {
 		return "", true
 	}
-	return usage.Error(), true
+	return usageErr.Error(), true
 }

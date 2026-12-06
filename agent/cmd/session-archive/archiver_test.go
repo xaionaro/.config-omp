@@ -636,15 +636,15 @@ func TestUsageFailure(t *testing.T) {
 		"no subcommand":      {nil, "usage: session-archive {unused|big|all} [flags]"},
 		"unknown subcommand": {[]string{"gc"}, `unknown subcommand "gc", want unused, big or all`},
 		"extra argument":     {[]string{"all", "x"}, "unexpected arguments [x]"},
-		"help flag":          {[]string{"all", "-h"}, "flag: help requested"},
+		"help flag":          {[]string{"all", "-h"}, ""},    // the flag package already printed the usage text
 		"bad flag":           {[]string{"all", "-nope"}, ""}, // the flag package already printed it
 	} {
-		line, usage := usageLine(run(ctx, tc.args))
-		assert.True(t, usage, name)
+		line, isUsage := usageLine(run(ctx, tc.args))
+		assert.True(t, isUsage, name)
 		assert.Equal(t, tc.line, line, name)
 	}
-	_, usage := usageLine(LockHeldError{})
-	assert.False(t, usage, "an own failure is not a usage failure")
+	_, isUsage := usageLine(LockHeldError{})
+	assert.False(t, isUsage, "an own failure is not a usage failure")
 	assert.Equal(t, "invalid flags", UsageError{Problem: flagsProblem}.Error(), "a nil Err never panics")
 }
 
