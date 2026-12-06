@@ -18,10 +18,10 @@ Follow [coding-common](../coding-common/SKILL.md).
 | 1 | One idea per sentence | Split compounds. Preserve necessary connections. |
 | 2 | Rule first, not reasoning | "Push only after approval" before risk explanation. |
 | 3 | Preserve intent, not wording | Rewrite the user's phrasing into a sharper explicit rule. |
-| 4 | Positive form | Lead with the action to take: "Use relative paths instead of absolute paths." |
+| 4 | Positive form | Lead with the action to take: "Use relative paths instead of absolute paths." Turn "never X", "avoid X", or "X is a violation" into the action that replaces X. |
 | 5 | Tables over prose | Rows scan; paragraphs don't. |
 | 6 | Lean wording | Cut: "It is important to", "Make sure to", "In order to" |
-| 7 | Define once; keep references resolvable where consumed | Rule in table AND prose AND red flags? Keep table. |
+| 7 | Define once; keep references resolvable where consumed | Rule in table AND prose AND red flags? Keep table. Adding a rule: widen the existing rule on that topic in place; add a line only when none covers it. |
 | 8 | Imperatives | "Tag all claims" not "All teammates should tag their claims" |
 | 9 | Specific over abstract | "Reject bare `uint64`" not "Ensure strong typing" |
 | 10 | Examples compress | One precise example replaces a paragraph. |
@@ -60,7 +60,7 @@ Test: 20%+ word reduction with same rules = better version.
 
 ## Process
 
-1. Write content. Adding or fixing a rule: find the existing rule on that topic and widen it in place; add a line only when no rule covers the topic. State each sentence as the action to take: turn "never X", "avoid X", or "X is a violation" into the action that replaces X.
+1. Write content under Principles 4 and 7.
 2. Each sentence: "Does removing this preserve supported meaning and local recoverability?" Yes -> delete.
 3. Deduplicate. Keep most scannable version (table > list > prose).
 4. 3+ parallel items -> table.
