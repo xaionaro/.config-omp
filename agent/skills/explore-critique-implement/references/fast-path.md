@@ -65,6 +65,7 @@ Main ECI establishes design and quality from original requirements and applicabl
 Evaluate viable alternatives within authorized scope for correctness, maintainability, architecture, and applicable coding policy. Explorer develops options; Step 2 independently selects the winner; implementation meets it; Step 4 applies the same quality scrutiny to retained Fast work and main-path changes.
 
 Apply the ordered [engineering priorities](../../coding-common/SKILL.md#engineering-priorities) when comparing improvements; retain impact-first delivery and security follow-ups.
+<!-- TODO: The engineering priorities order and the impact-per-remaining-minute ranking below (also contract Decisions) both claim to schedule the same improvements; nothing says how they combine. Define it once, such as the order as a tier or tie-break within impact scoring, or rename one meaning of "priority". -->
 
 Preserve useful verified discoveries, still-valid tests, and qualifying code in place. Revise or replace material deficiencies through normal ECI. Fast provenance or cosmetic preference alone does not justify a rewrite.
 
