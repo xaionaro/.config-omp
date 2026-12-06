@@ -200,11 +200,11 @@ func (f *bigTargetFinder) visit(
 		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigShrinkBackup})
 		return nil
 	}
-	id, err := readTranscriptID(path)
+	h, err := readTranscriptHeader(path)
 	if err != nil {
 		return f.entries.skip(path, d, err)
 	}
-	if id != "" {
+	if h.ID != "" {
 		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigTranscript})
 		return nil
 	}
@@ -301,7 +301,9 @@ func (a Archiver) tryReplace(
 	return outcome, err
 }
 
-// moveBig preserves t's blobs, makes the final check and moves t to backup at once.
+// moveBig preserves t's blobs, makes the final check and moves t to backup at once. Moving a transcript removes its
+// path, so the final check also keeps a transcript that a live session reaches through parentSession; a verified
+// replacement keeps the path and id, so tryReplace's publish needs no such check.
 //
 // Example: err := a.moveBig(ctx, t, s0, backup).
 func (a Archiver) moveBig(
@@ -315,6 +317,9 @@ func (a Archiver) moveBig(
 		return err
 	}
 	why, err := a.targetBlocker(ctx, t, s0)
+	if err == nil && why == "" && t.Kind == bigTranscript {
+		why, err = a.liveDescendant(ctx, []string{t.Path})
+	}
 	if err != nil || why != "" {
 		logSkip(ctx, t.Path, why)
 		return err

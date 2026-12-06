@@ -478,12 +478,12 @@ func transcriptIDs(entries []groupEntry) ([]SessionID, error) {
 		if !e.Info.Mode().IsRegular() {
 			continue
 		}
-		id, err := readTranscriptID(e.Path)
+		h, err := readTranscriptHeader(e.Path)
 		if err != nil {
 			return nil, err
 		}
-		if id != "" {
-			ids = append(ids, id)
+		if h.ID != "" {
+			ids = append(ids, h.ID)
 		}
 	}
 	return ids, nil
@@ -494,22 +494,32 @@ func transcriptIDs(entries []groupEntry) ([]SessionID, error) {
 // Example: SessionID("01a1b3e4-a712-7360-b5ec-829e3c86bf29").
 type SessionID string
 
-// readTranscriptID returns the session id of transcript path, or "" if none of its first headerRecordLimit
-// complete records within headerScanLimit bytes is a session header. A JSON syntax or type error in a complete
-// record is a normal non-transcript result; any other error is returned.
+// transcriptHeader is what a transcript's session header says: the session id, and the session it continues or
+// branches from (parentSession: an absolute transcript path or a bare session id; "" when none).
 //
-// Example: id, err := readTranscriptID(".../x.jsonl").
-func readTranscriptID(path string) (_ SessionID, _err error) {
+// Example: transcriptHeader{ID: "01a2...", Parent: "/home/u/.omp/agent/sessions/p/<ts>_01a1....jsonl"}.
+type transcriptHeader struct {
+	ID     SessionID
+	Parent string
+}
+
+// readTranscriptHeader returns the session header of transcript path, or a zero header if none of its first
+// headerRecordLimit complete records within headerScanLimit bytes is a session header. A JSON syntax or type error
+// in a complete record is a normal non-transcript result; any other error is returned. A malformed optional
+// parentSession leaves a valid header a transcript with no parent.
+//
+// Example: h, err := readTranscriptHeader(".../x.jsonl"); h.ID == "" means not a transcript.
+func readTranscriptHeader(path string) (_ transcriptHeader, _err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return transcriptHeader{}, err
 	}
 	defer closeJoin(&_err, f)
 
 	// One byte of lookahead distinguishes a newline at the boundary from a record that continues past it.
 	head, err := io.ReadAll(io.LimitReader(f, headerScanLimit+1))
 	if err != nil {
-		return "", err
+		return transcriptHeader{}, err
 	}
 	// The head is already bounded and in memory, so it is split into records directly; a line scanner would apply
 	// the bound a second time and add an error of its own.
@@ -523,15 +533,15 @@ func readTranscriptID(path string) (_ SessionID, _err error) {
 		switch err := json.Unmarshal(line, &rec); {
 		case err == nil:
 		case errors.As(err, new(*json.SyntaxError)), errors.As(err, new(*json.UnmarshalTypeError)):
-			return "", nil
+			return transcriptHeader{}, nil
 		default:
-			return "", err
+			return transcriptHeader{}, err
 		}
 		if rec.isSessionHeader() {
-			return SessionID(rec.ID), nil
+			return transcriptHeader{ID: SessionID(rec.ID), Parent: rec.parentSession()}, nil
 		}
 	}
-	return "", nil
+	return transcriptHeader{}, nil
 }
 
 // RootKind names a root the store resolves.

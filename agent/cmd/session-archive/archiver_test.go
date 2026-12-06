@@ -1245,13 +1245,110 @@ func TestReadTranscriptIDClassifies(t *testing.T) {
 		"full window":         {windowHeader("") + "\n", "H"},
 		"clipped header":      {windowHeader("") + "!\n", ""},
 		"clipped after title": {windowHeader(title) + "!\n", ""},
+		"malformed parent":    {`{"type":"session","id":"H","parentSession":5}` + "\n", "H"},
 	} {
 		path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
 		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
-		id, err := readTranscriptID(path)
+		h, err := readTranscriptHeader(path)
 		require.NoError(t, err, name)
-		assert.Equal(t, tc.id, id, name)
+		assert.Equal(t, tc.id, h.ID, name)
 	}
-	_, err := readTranscriptID(dir)
+	path := filepath.Join(dir, "with-parent")
+	require.NoError(t, os.WriteFile(path, []byte(`{"type":"session","id":"C","parentSession":"/s/p/a.jsonl"}`+"\n"), 0o600))
+	h, err := readTranscriptHeader(path)
+	require.NoError(t, err)
+	assert.Equal(t, transcriptHeader{ID: "C", Parent: "/s/p/a.jsonl"}, h)
+	_, err = readTranscriptHeader(dir)
 	require.Error(t, err, "a reader error is returned")
+}
+
+// childHeader is a transcript header for id whose parentSession is parent.
+func childHeader(id string, parent string) string {
+	return fmt.Sprintf(`{"type":"session","version":3,"id":%q,"cwd":"/x","parentSession":%q}`+"\n", id, parent)
+}
+
+// ancestryStore writes one aged cross-project chain that only a full walk resolves: the live leaf s/l/Sub.jsonl
+// (L-SUB, nested in group s/l) names t/k (K) by bare id; K names q/m (M) by the agent dir's sessions alias path; M
+// names R by bare id, which both p/r and its fork p/r2 carry. Also a recent cycle c/a <-> c/b and an unrelated
+// group u/x.
+func ancestryStore(t *testing.T, e *testEnv) {
+	t.Helper()
+	e.write(t, "p/r.jsonl", header("R"), old)
+	e.write(t, "p/r2.jsonl", header("R"), old)
+	e.write(t, "q/m.jsonl", childHeader("M", "R"), old)
+	e.write(t, "t/k.jsonl", childHeader("K", filepath.Join(e.AgentDir, sessionsDirName, "q/m.jsonl")), old)
+	e.write(t, "s/l.jsonl", header("L"), old)
+	e.write(t, "s/l/Sub.jsonl", childHeader("L-SUB", "K"), old)
+	require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, "s/l"), old, old))
+	// The cycle stays recent, so every observation walks it.
+	e.write(t, "c/a.jsonl", childHeader("A", filepath.Join(e.Sessions, "c/b.jsonl")), testNow)
+	e.write(t, "c/b.jsonl", childHeader("B", filepath.Join(e.Sessions, "c/a.jsonl")), testNow)
+	e.write(t, "u/x.jsonl", header("X"), old)
+}
+
+func TestUnusedKeepsLiveAncestry(t *testing.T) {
+	t.Parallel()
+	for name, leases := range map[string]fakeLeases{
+		"leaf held":    {Held: map[SessionID]bool{"L-SUB": true}},
+		"leaf unknown": {Unknown: map[SessionID]bool{"L-SUB": true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			ancestryStore(t, e)
+			xSum := fileSum(t, filepath.Join(e.Sessions, "u/x.jsonl"))
+
+			require.NoError(t, e.archiver(t, leases, nil, false).Unused(e.ctx()))
+
+			for _, rel := range []string{"p/r.jsonl", "p/r2.jsonl", "q/m.jsonl", "s/l.jsonl", "t/k.jsonl"} {
+				assert.FileExists(t, filepath.Join(e.Sessions, rel), "%s stays: a live session reaches it", rel)
+			}
+			assert.Equal(t, xSum, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "u/x.jsonl")), "unrelated group moves")
+			assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"))
+			assert.Regexp(t, `skip [^"]*p/r.jsonl[^"]*ancestor of a live session`, e.Log.String())
+
+			require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(e.ctx()))
+
+			for _, rel := range []string{"p/r.jsonl", "p/r2.jsonl", "q/m.jsonl", "s/l.jsonl"} {
+				assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, rel), "%s moves once released", rel)
+			}
+		})
+	}
+	t.Run("descendant turns live during preservation", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		h := e.storeBlob(t, "image")
+		e.write(t, "p/r.jsonl", header("R")+`{"content":"blob:sha256:`+h+`"}`+"\n", old)
+		e.write(t, "q/m.jsonl", childHeader("M", filepath.Join(e.Sessions, "p/r.jsonl")), old)
+		held := map[SessionID]bool{}
+		a := e.archiver(t, fakeLeases{Held: held}, nil, false)
+		a.Mover.FS = heldOnLinkFS{Held: held, ID: "M"}
+
+		require.NoError(t, a.Unused(e.ctx()))
+
+		assert.FileExists(t, filepath.Join(e.Sessions, "p/r.jsonl"), "the final check sees the descendant")
+	})
+}
+
+func TestBigMoveKeepsLiveAncestor(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	root := e.sparse(t, "p/r.jsonl", header("R"), testBigLimit+1, old)
+	e.write(t, "q/m.jsonl", childHeader("M", root), old)
+	e.sparse(t, "u/x.jsonl", header("X"), testBigLimit+1, old)
+	replaced := writeBigJournal(t, e, "v/big.jsonl", "")
+	e.write(t, "w/c.jsonl", childHeader("C", replaced), old)
+	held := fakeLeases{Held: map[SessionID]bool{"M": true, "C": true}}
+
+	require.NoError(t, e.archiver(t, held, nil, false).Big(e.ctx()))
+
+	assert.FileExists(t, root, "a move-only ancestor of a live session stays")
+	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "u/x.jsonl"), "an unrelated oversized transcript moves")
+	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "v/big.jsonl"), "a verified replacement keeps the path")
+	info, err := os.Stat(replaced)
+	require.NoError(t, err)
+	assert.Less(t, info.Size(), int64(testBigLimit), "replaced in place")
+
+	require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Big(e.ctx()))
+	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"), "moves once no live session reaches it")
 }

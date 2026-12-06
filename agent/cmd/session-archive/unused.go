@@ -87,8 +87,8 @@ func (a Archiver) archiveUnusedGroup(
 	return nil
 }
 
-// groupBlocker is unused's final check right before the move: why g may not move now (modified since cutoff, or
-// live), or "" when it may. The caller logs the reason.
+// groupBlocker is unused's final check right before the move: why g may not move now (modified since cutoff, live,
+// or the ancestor of a live session through parentSession), or "" when it may. The caller logs the reason.
 //
 // Example: why, err := a.groupBlocker(ctx, g, cutoff).
 func (a Archiver) groupBlocker(
@@ -103,5 +103,13 @@ func (a Archiver) groupBlocker(
 	if !newestModTime(entries).Before(cutoff) {
 		return reasonChanged, nil
 	}
-	return a.Live.GroupLive(ctx, entries)
+	why, err := a.Live.GroupLive(ctx, entries)
+	if err != nil || why != "" {
+		return why, err
+	}
+	paths := make([]string, len(entries))
+	for i, e := range entries {
+		paths[i] = e.Path
+	}
+	return a.liveDescendant(ctx, paths)
 }
