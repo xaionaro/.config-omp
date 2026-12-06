@@ -57,8 +57,8 @@ Achieve all applicable goals; this order governs conflicts, scheduling, and incr
 
 ### Errors and concurrency
 
-- Never swallow errors. Each error ends in exactly one of: logged, wrapped into a returned error, or a hard failure. Suppress only failures explicitly matched by type or value, and log them unless the match proves them expected and harmless.
-- A replacement error wraps the original so its cause stays inspectable. When the cause would leak internals across an abstraction boundary, add a descriptive boundary-level message and still wrap; drop the cause only where exposing it violates security or a public contract, and then log it. Without a clean resolution, prefer the descriptive error over isolation.
+- Never swallow errors. Except for a matched normal outcome below, each error ends in exactly one of: logged, propagated to the caller, or a hard failure. Propagate unknown errors through the available error channel. Suppress only errors matched by type or value, and log them unless a documented contract makes the matched condition a normal outcome, such as end of input.
+- A replacement error wraps the original so its cause stays inspectable. Describe the failure in the replacing layer's terms. When the cause is an implementation detail callers must not depend on, keep its message but hide it from type and value matching. Drop the message only where exposing it violates security, and log the original there. Without a clean resolution, prefer the descriptive error over isolation.
 - Fallbacks belong at external boundaries. Fix failures in code we own or return them. Add fallbacks only for explicit failure modes of external systems, dependencies, hardware, or environments.
 - Validate inputs with strong expectations. When there is no error channel, use an assertion or invariant.
 - Handle exactly the cases you expect and return errors for everything else. Broad comparisons must not silently accept unconsidered cases.

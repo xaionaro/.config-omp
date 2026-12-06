@@ -36,10 +36,19 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
 
 ## Error Handling
 
-- Match explicitly suppressible errors with `errors.Is`/`errors.As`. If the function returns `error`, propagate unknown errors.
-- Wrap with `fmt.Errorf("...: %w", err)`, never `%v` or `%s`, so `errors.Is`/`errors.As` reach the cause.
+- Match explicitly suppressible errors with `errors.Is`/`errors.As`.
+- Build a replacement error from a custom error type whose fields carry the context, never with `fmt.Errorf`. Define one type per failure kind and reuse it across call sites:
+  ```go
+  type DecodeError struct {
+      Offset int64
+      Err    error
+  }
+
+  func (e DecodeError) Error() string { return fmt.Sprintf("decode at offset %d: %v", e.Offset, e.Err) }
+  func (e DecodeError) Unwrap() error { return e.Err }
+  ```
 - Function signatures return `error`, never a concrete error type (`*ParseError`, `ErrFoo`). Use concrete types only for construction and `errors.As`/`errors.Is` matching.
-- Custom error types implement `Unwrap() error`.
+- Custom error types implement `Unwrap() error`, except where coding-common hides the cause from matching: omit `Unwrap` there.
 - Accumulate errors in `var errs []error`, return `errors.Join(errs...)`.
 - Switch on error type:
   ```go
@@ -48,7 +57,7 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
   case errors.As(err, &ErrNotImplemented{}):
       logger.Warnf(ctx, "...")
   default:
-      return fmt.Errorf("...: %w", err)
+      return DecodeError{Offset: offset, Err: err}
   }
   ```
 - Deferred logging with named returns:
@@ -61,7 +70,7 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
   ```go
   defer func() {
       if _err != nil {
-          _ = c.Close(ctx)
+          _err = errors.Join(_err, c.Close(ctx))
       }
   }()
   ```
