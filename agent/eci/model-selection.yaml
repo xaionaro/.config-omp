@@ -5,11 +5,11 @@ anthropic:
     model: anthropic/claude-opus-5-5
     reasoning_effort: low
   higher:
-    model: anthropic/claude-opus-5-5
+    model: anthropic/claude-fable-5-2
     reasoning_effort: medium
   max:
-    model: anthropic/claude-opus-5-5
-    reasoning_effort: xhigh
+    model: anthropic/claude-fable-5-2
+    reasoning_effort: high
 openai:
   default:
     model: openai-codex/gpt-6.2-sol
