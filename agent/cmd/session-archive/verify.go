@@ -47,13 +47,6 @@ const (
 	sessionFileKey = "sessionFile"
 )
 
-// errGateRejected marks the gate's verdict against a candidate: omp resumes it differently, or omp itself fails or
-// times out (the external boundary). The caller moves the transcript without replacement; any other Verify error is
-// the tool's own failure.
-//
-// Example: errors.Is(err, errGateRejected) after the responses differ.
-var errGateRejected = errors.New("omp resume gate rejected the candidate")
-
 // resumeRequests are the RPC commands whose responses must match between original and candidate.
 //
 // Example: {"id":"1","type":"get_session_stats"}.
@@ -64,17 +57,19 @@ var resumeRequests = []rpcRequest{
 
 // ResumeVerifier checks that omp resumes a candidate transcript into the same session state as the original.
 //
-// Example: err := v.Verify(ctx, originalPath, candidatePath).
+// Example: rejection, err := v.Verify(ctx, originalPath, candidatePath).
 type ResumeVerifier interface {
-	// Verify returns nil only when omp resumes candidate exactly as it resumes original; it must not modify either
-	// file.
+	// Verify returns the gate's verdict as a rejection reason ("" = omp resumes candidate exactly as original) and,
+	// separately, the tool's own failures (scratch dir, copies, pipes, process start, cleanup). Only an omp process
+	// outcome — its exit, a timeout, EOF or a protocol error, or differing responses — is a rejection. It must not
+	// modify either file.
 	//
-	// Example: if err := v.Verify(ctx, orig, cand); err != nil { move without replacement }.
+	// Example: rejection, err := v.Verify(ctx, orig, cand); err != nil fails the item, rejection != "" moves it only.
 	Verify(
 		ctx context.Context,
 		original string,
 		candidate string,
-	) error
+	) (string, error)
 }
 
 // OmpResumeVerifier resumes private copies of both transcripts with `omp --mode rpc` and compares their
@@ -90,18 +85,18 @@ type OmpResumeVerifier struct {
 
 // Verify implements ResumeVerifier; it removes its scratch copies before returning.
 //
-// Example: err := v.Verify(ctx, "/s/p/x.jsonl", "/s/p/.x.jsonl.session-archive-1.tmp").
+// Example: rejection, err := v.Verify(ctx, "/s/p/x.jsonl", "/s/p/.x.jsonl.session-archive-1.tmp").
 func (v OmpResumeVerifier) Verify(
 	ctx context.Context,
 	original string,
 	candidate string,
-) (_err error) {
+) (_ string, _err error) {
 	if err := os.MkdirAll(v.Scratch, backupDirPerm); err != nil {
-		return err
+		return "", err
 	}
 	scratch, err := os.MkdirTemp(v.Scratch, verifyScratchPattern)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer removeJoin(&_err, scratch)
 
@@ -109,11 +104,11 @@ func (v OmpResumeVerifier) Verify(
 	for i, src := range []string{original, candidate} {
 		copyPath := filepath.Join(scratch, fmt.Sprintf("%d%s", i, transcriptSuffix))
 		if err := cloneFile(src, copyPath); err != nil {
-			return err
+			return "", err
 		}
-		resp, err := v.resume(ctx, copyPath, filepath.Join(scratch, fmt.Sprintf("%s-%d", sessionsDirName, i)))
-		if err != nil {
-			return fmt.Errorf("%w: resuming %q: %w", errGateRejected, src, err)
+		resp, rejection, err := v.resume(ctx, copyPath, filepath.Join(scratch, fmt.Sprintf("%s-%d", sessionsDirName, i)))
+		if err != nil || rejection != "" {
+			return rejection, err
 		}
 		responses[i] = resp
 	}
@@ -125,9 +120,9 @@ func (v OmpResumeVerifier) Verify(
 		}
 	}
 	if len(differing) > 0 {
-		return fmt.Errorf("%w: omp resumes the candidate differently: %v", errGateRejected, differing)
+		return fmt.Sprintf("omp resumes the candidate differently: %v", differing), nil
 	}
-	return nil
+	return "", nil
 }
 
 // diffKeys names, for the Warn log, the top-level and data.* keys whose values differ between two decoded
@@ -195,17 +190,19 @@ type rpcFrame struct {
 // resume runs omp in RPC mode on transcript, sends resumeRequests and returns each response by request id with
 // data.sessionFile removed. It reads stdout frames until every response arrived, then closes stdin and waits for
 // omp to exit, all bounded by resumeTimeout; WaitDelay keeps a descendant holding a pipe from extending the wait.
+// omp's own outcome (a failed write to it, EOF or a protocol error, a non-zero exit, a timeout) is returned as a
+// rejection reason; pipe setup, start and stdin close failures are the tool's own errors.
 //
 // TODO: the gate's resume holds the original session id's lease while it runs (a concurrent user resume forks to a
 // new file) and leaves two custom-session-files markers per run; run the gate under an isolated PI_CODING_AGENT_DIR
 // once a PoC shows equivalence still holds.
 //
-// Example: resp, err := v.resume(ctx, "/scratch/0.jsonl", "/scratch/sessions-0").
+// Example: resp, rejection, err := v.resume(ctx, "/scratch/0.jsonl", "/scratch/sessions-0").
 func (v OmpResumeVerifier) resume(
 	ctx context.Context,
 	transcript string,
 	sessionDir string,
-) (_ map[string]any, _err error) {
+) (map[string]any, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, resumeTimeout)
 	defer cancel()
 
@@ -218,31 +215,35 @@ func (v OmpResumeVerifier) resume(
 	cmd.WaitDelay = childWaitDelay
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	// stopOmp closes omp's stdin (an already closed or broken pipe is expected) and waits for it to exit, joining
-	// both outcomes into the result.
-	//
-	// Example: deferred right after cmd.Start.
-	defer func() {
-		cerr := stdin.Close()
-		if errors.Is(cerr, os.ErrClosed) || errors.Is(cerr, syscall.EPIPE) {
-			cerr = nil
-		}
-		werr := cmd.Wait()
-		if werr != nil {
-			werr = fmt.Errorf("omp exited: %w (stderr: %s)", werr, bytes.TrimSpace(stderr.Bytes()))
-		}
-		_err = errors.Join(_err, cerr, werr)
-	}()
 
+	responses, protocolErr := sendAndRead(stdin, stdout)
+	closeErr := stdin.Close()
+	if errors.Is(closeErr, os.ErrClosed) || errors.Is(closeErr, syscall.EPIPE) {
+		closeErr = nil
+	}
+	if outcome := errors.Join(protocolErr, cmd.Wait()); outcome != nil {
+		return nil, fmt.Sprintf("omp resume of %q: %v (stderr: %s)", transcript, outcome, bytes.TrimSpace(stderr.Bytes())), closeErr
+	}
+	return responses, "", closeErr
+}
+
+// sendAndRead writes resumeRequests to omp's stdin and reads their responses from its stdout; any failure is part
+// of omp's outcome.
+//
+// Example: responses, err := sendAndRead(stdin, stdout).
+func sendAndRead(
+	stdin io.Writer,
+	stdout io.Reader,
+) (map[string]any, error) {
 	enc := json.NewEncoder(stdin)
 	for _, req := range resumeRequests {
 		if err := enc.Encode(req); err != nil {

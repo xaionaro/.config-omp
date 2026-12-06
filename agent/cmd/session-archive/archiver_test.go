@@ -61,15 +61,22 @@ func (f fakeLeases) Query(_ context.Context, ids []SessionID) (LeaseReport, erro
 	return report, nil
 }
 
-// fakeVerifier returns Err and counts calls.
+// errTestRejection, passed as the archiver's verifyErr, makes fakeVerifier reject the candidate with no own error.
+var errTestRejection = errors.New("rejected")
+
+// fakeVerifier returns Rejection and Err and counts calls; Err == errTestRejection is a bare rejection.
 type fakeVerifier struct {
-	Err   error
-	Calls *int
+	Rejection string
+	Err       error
+	Calls     *int
 }
 
-func (f fakeVerifier) Verify(context.Context, string, string) error {
+func (f fakeVerifier) Verify(context.Context, string, string) (string, error) {
 	*f.Calls++
-	return f.Err
+	if errors.Is(f.Err, errTestRejection) {
+		return "responses differ", nil
+	}
+	return f.Rejection, f.Err
 }
 
 // exdevFS fails every same-filesystem primitive with EXDEV, forcing the copy path.
@@ -341,7 +348,7 @@ func TestPlacement(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o700))
 	require.NoError(t, os.WriteFile(dst, []byte("first"), 0o600))
 
-	got, err := m.Move(src, dst, collisionSuffix)
+	got, err := m.Move(src, dst)
 	require.NoError(t, err)
 	assert.Equal(t, dst+".20261206T120000Z", got)
 	assertContent(t, dst, "first")
@@ -349,13 +356,13 @@ func TestPlacement(t *testing.T) {
 	assert.NoFileExists(t, src)
 
 	require.NoError(t, os.WriteFile(src, []byte("third"), 0o640))
-	_, err = m.Move(src, dst, collisionSuffix)
+	_, err = m.Move(src, dst)
 	require.ErrorIs(t, err, fs.ErrExist, "both names taken")
 	assertContent(t, src, "third")
 	assertContent(t, got, "new")
 
 	exdev := Mover{FS: exdevFS{}, RunTime: testNow, Scratch: m.Scratch}
-	_, err = exdev.Move(src, filepath.Join(dir, "b", "y"), collisionSuffix)
+	_, err = exdev.Move(src, filepath.Join(dir, "b", "y"))
 	require.ErrorIs(t, err, syscall.EXDEV, "session moves never copy across filesystems")
 	assertContent(t, src, "third")
 	assert.NoFileExists(t, filepath.Join(dir, "b", "y"))
@@ -372,15 +379,11 @@ func TestBlobLinkPreserved(t *testing.T) {
 			require.NoError(t, os.WriteFile(blob, []byte("blob"), 0o640))
 			dst := filepath.Join(dir, "b", hexSum("blob"))
 
-			got, err := m.Link(blob, dst, collisionPreserved)
-			require.NoError(t, err)
-			assert.Equal(t, dst, got)
+			require.NoError(t, m.PreserveBlob(blob, dst))
 			assertContent(t, dst, "blob")
 			assert.FileExists(t, blob, "link keeps the source")
 
-			got, err = m.Link(blob, dst, collisionPreserved)
-			require.NoError(t, err, "an existing destination is already preserved")
-			assert.Equal(t, dst, got)
+			require.NoError(t, m.PreserveBlob(blob, dst), "an existing destination is already preserved")
 			assert.NoFileExists(t, dst+".20261206T120000Z", "no new name")
 			leftovers, err := os.ReadDir(m.Scratch)
 			if !errors.Is(err, fs.ErrNotExist) {
@@ -397,8 +400,7 @@ func TestExdevBlobCopyChecksHash(t *testing.T) {
 	m := Mover{FS: exdevFS{}, RunTime: testNow, Scratch: filepath.Join(dir, "scratch")}
 	src := filepath.Join(dir, hexSum("real"))
 	require.NoError(t, os.WriteFile(src, []byte("forged"), 0o640))
-	_, err := m.Link(src, filepath.Join(dir, "b", hexSum("real")), collisionPreserved)
-	require.Error(t, err)
+	require.Error(t, m.PreserveBlob(src, filepath.Join(dir, "b", hexSum("real"))))
 	assert.NoFileExists(t, filepath.Join(dir, "b", hexSum("real")))
 }
 
@@ -519,11 +521,12 @@ func TestUnreadableSubtreeStaysLocal(t *testing.T) {
 func TestOwnErrorsFailTheItem(t *testing.T) {
 	t.Parallel()
 	cases := map[string]struct {
-		verifyErr error
-		moved     bool
+		verifier fakeVerifier
+		moved    bool
 	}{
-		"own error":      {errors.New("scratch dir unwritable"), false},
-		"gate rejection": {fmt.Errorf("%w: differs", errGateRejected), true},
+		"own error":                {fakeVerifier{Err: errors.New("scratch dir unwritable")}, false},
+		"rejection plus own error": {fakeVerifier{Rejection: "differs", Err: errors.New("scratch removal failed")}, false},
+		"gate rejection":           {fakeVerifier{Rejection: "differs"}, true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -532,8 +535,11 @@ func TestOwnErrorsFailTheItem(t *testing.T) {
 			path := writeBigJournal(t, e, "p/big.jsonl", "")
 			before, err := os.Stat(path)
 			require.NoError(t, err)
+			a := e.archiver(t, fakeLeases{}, nil, false)
+			tc.verifier.Calls = &e.Verifys
+			a.Verifier = tc.verifier
 
-			err = e.archiver(t, fakeLeases{}, tc.verifyErr, false).Big(e.ctx())
+			err = a.Big(e.ctx())
 
 			if tc.moved {
 				require.NoError(t, err)
@@ -581,17 +587,18 @@ func TestGateVerdict(t *testing.T) {
 		"object vs array":  {`{"a":1}`, false},
 	} {
 		v := OmpResumeVerifier{Binary: fakeOmpScript(t, tc.data), Scratch: filepath.Join(dir, "scratch")}
-		err := v.Verify(context.Background(), orig, orig)
-		if tc.pass {
-			require.NoError(t, err, name)
-			continue
-		}
-		require.ErrorIs(t, err, errGateRejected, name)
+		rejection, err := v.Verify(context.Background(), orig, orig)
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.pass, rejection == "", name)
 	}
 	failing := filepath.Join(dir, "failing")
 	require.NoError(t, os.WriteFile(failing, []byte("#!/bin/sh\nexit 1\n"), 0o700))
-	err := OmpResumeVerifier{Binary: failing, Scratch: filepath.Join(dir, "scratch")}.Verify(context.Background(), orig, orig)
-	require.ErrorIs(t, err, errGateRejected, "omp failing is the gate's verdict")
+	rejection, err := OmpResumeVerifier{Binary: failing, Scratch: filepath.Join(dir, "scratch")}.Verify(context.Background(), orig, orig)
+	require.NoError(t, err, "omp failing is not the tool's own error")
+	assert.NotEmpty(t, rejection, "omp failing is the gate's verdict")
+	rejection, err = OmpResumeVerifier{Binary: filepath.Join(dir, "missing"), Scratch: filepath.Join(dir, "scratch")}.Verify(context.Background(), orig, orig)
+	require.Error(t, err, "omp that cannot start is the tool's own error")
+	assert.Empty(t, rejection)
 }
 
 func TestBackupOnAnotherFilesystemRefused(t *testing.T) {
@@ -702,7 +709,7 @@ func TestBigReplacesOnlyVerifiedCandidate(t *testing.T) {
 		replacement bool
 	}{
 		"gate match":    {nil, true},
-		"gate mismatch": {fmt.Errorf("%w: differs", errGateRejected), false},
+		"gate mismatch": {errTestRejection, false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -732,13 +739,13 @@ func TestBigReplacesOnlyVerifiedCandidate(t *testing.T) {
 // appendingVerifier passes the gate but appends to the original meanwhile, like an omp resuming it.
 type appendingVerifier struct{}
 
-func (appendingVerifier) Verify(_ context.Context, original string, _ string) error {
+func (appendingVerifier) Verify(_ context.Context, original string, _ string) (string, error) {
 	f, err := os.OpenFile(original, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
-		return err
+		return "", err
 	}
 	_, err = f.WriteString(`{"type":"message","id":"z","parentId":"k"}` + "\n")
-	return errors.Join(err, f.Close())
+	return "", errors.Join(err, f.Close())
 }
 
 func TestBigSkipsTranscriptChangedDuringGate(t *testing.T) {
@@ -879,10 +886,10 @@ func TestSecondRunExitsOnLock(t *testing.T) {
 	require.NoError(t, err)
 	_, err = AcquireRunLock(dir)
 	require.ErrorIs(t, err, errLockHeld)
-	require.NoError(t, first.Release())
+	require.NoError(t, first.Close())
 	again, err := AcquireRunLock(dir)
 	require.NoError(t, err)
-	require.NoError(t, again.Release())
+	require.NoError(t, again.Close())
 
 	_, err = AcquireRunLock("")
 	require.Error(t, err)

@@ -63,6 +63,55 @@ func (a Archiver) All(
 	return errors.Join(unusedErr, a.Big(ctx))
 }
 
+// classifyItemError sorts one item's error for a duty loop: a liveness failure stops the duty (stop is true and keep
+// is the error); a vanished path is logged and dropped; any other error is logged and kept for the run's result.
+//
+// Example: if stop, keep := classifyItemError(ctx, t.Path, err); stop { return errors.Join(append(errs, keep)...) }.
+func classifyItemError(
+	ctx context.Context,
+	item string,
+	err error,
+) (bool, error) {
+	switch {
+	case err == nil:
+		return false, nil
+	case errors.Is(err, errLivenessUnknown):
+		return true, err
+	case errors.Is(err, fs.ErrNotExist):
+		logger.Infof(ctx, "changed during the run, skipped %s: %v", item, err)
+		return false, nil
+	default:
+		logger.Errorf(ctx, "archiving %s: %v", item, err)
+		return false, fmt.Errorf("%s: %w", item, err)
+	}
+}
+
+// walkErrors records per-entry WalkDir failures so one unreadable entry never stops a walk; vanished entries are
+// skipped silently.
+//
+// Example: if err != nil { return w.skip(path, d, err) }.
+type walkErrors struct {
+	errs []error
+}
+
+// skip records err for path (unless it vanished) and returns what makes WalkDir continue past it: SkipDir for a
+// directory, nil otherwise.
+//
+// Example: return w.skip(path, d, err).
+func (w *walkErrors) skip(
+	path string,
+	d fs.DirEntry,
+	err error,
+) error {
+	if !errors.Is(err, fs.ErrNotExist) {
+		w.errs = append(w.errs, fmt.Errorf("walking %q: %w", path, err))
+	}
+	if d != nil && d.IsDir() {
+		return fs.SkipDir
+	}
+	return nil
+}
+
 // SweepStale removes own temps older than staleTempAge left by a killed run: candidate files beside transcripts and
 // entries of the scratch dir.
 //
@@ -74,7 +123,7 @@ func (a Archiver) SweepStale(ctx context.Context) error {
 	for _, path := range sweeper.removed {
 		logger.Infof(ctx, "stale temp removed: %s", path)
 	}
-	return errors.Join(append(sweeper.errs, walkErr, scratchErr)...)
+	return errors.Join(append(sweeper.walk.errs, walkErr, scratchErr)...)
 }
 
 // staleSweeper removes stale own temps and collects per-entry errors.
@@ -83,7 +132,7 @@ func (a Archiver) SweepStale(ctx context.Context) error {
 type staleSweeper struct {
 	removed []string
 	now     time.Time
-	errs    []error
+	walk    walkErrors
 }
 
 // visitCandidate removes a stale candidate temp beside a transcript.
@@ -94,13 +143,8 @@ func (s *staleSweeper) visitCandidate(
 	d fs.DirEntry,
 	err error,
 ) error {
-	switch {
-	case err == nil:
-	case errors.Is(err, fs.ErrNotExist):
-		return skipEntry(d)
-	default:
-		s.errs = append(s.errs, fmt.Errorf("sweeping %q: %w", path, err))
-		return skipEntry(d)
+	if err != nil {
+		return s.walk.skip(path, d, err)
 	}
 	if !d.Type().IsRegular() || !isCandidateName(d.Name()) {
 		return nil
@@ -140,22 +184,22 @@ func (s *staleSweeper) removeIfStale(
 	case errors.Is(err, fs.ErrNotExist):
 		return
 	default:
-		s.errs = append(s.errs, err)
+		s.walk.errs = append(s.walk.errs, err)
 		return
 	}
 	if s.now.Sub(info.ModTime()) < staleTempAge {
 		return
 	}
 	if err := os.RemoveAll(path); err != nil {
-		s.errs = append(s.errs, err)
+		s.walk.errs = append(s.walk.errs, err)
 		return
 	}
 	s.removed = append(s.removed, path)
 }
 
-// RunLock is the held per-user run lock; Release frees it.
+// RunLock is the held per-user run lock; Close frees it.
 //
-// Example: lock, err := AcquireRunLock(os.Getenv("XDG_RUNTIME_DIR")); defer lock.Release().
+// Example: lock, err := AcquireRunLock(os.Getenv("XDG_RUNTIME_DIR")); defer closeJoin(&_err, lock).
 type RunLock struct {
 	file *os.File
 }
@@ -183,9 +227,9 @@ func AcquireRunLock(runtimeDir string) (*RunLock, error) {
 	}
 }
 
-// Release unlocks and closes the run lock.
+// Close unlocks and closes the run lock.
 //
-// Example: defer func() { _err = errors.Join(_err, lock.Release()) }().
-func (l *RunLock) Release() error {
+// Example: defer closeJoin(&_err, lock).
+func (l *RunLock) Close() error {
 	return l.file.Close()
 }

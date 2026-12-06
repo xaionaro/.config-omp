@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -32,16 +31,10 @@ func (a Archiver) Unused(
 	errs := []error{err}
 	cutoff := a.Now.Add(-minAge)
 	for _, g := range groups {
-		err := a.archiveUnusedGroup(ctx, g, cutoff)
-		switch {
-		case err == nil:
-		case errors.Is(err, errLivenessUnknown):
-			return errors.Join(append(errs, err)...)
-		case errors.Is(err, fs.ErrNotExist):
-			logger.Infof(ctx, "changed during the run, skipped %v: %v", g.Members, err)
-		default:
-			logger.Errorf(ctx, "archiving %v: %v", g.Members, err)
-			errs = append(errs, fmt.Errorf("group %v: %w", g.Members, err))
+		stop, keep := classifyItemError(ctx, fmt.Sprint(g.Members), a.archiveUnusedGroup(ctx, g, cutoff))
+		errs = append(errs, keep)
+		if stop {
+			break
 		}
 	}
 	return errors.Join(errs...)
@@ -67,9 +60,17 @@ func (a Archiver) archiveUnusedGroup(
 	if err != nil {
 		return err
 	}
-	final, ok, err := a.idleAndNotLive(ctx, g.Key, cutoff)
-	if err != nil || !ok {
+	final, err := a.Store.RelistGroup(g.Key)
+	if err != nil {
 		return err
+	}
+	why, err := a.notIdleOrLive(ctx, final, cutoff)
+	if err != nil {
+		return err
+	}
+	if why != "" {
+		logger.Infof(ctx, "skip %v: %s", final.Members, why)
+		return nil
 	}
 	if a.DryRun {
 		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", final.Members, a.Store.Backup, n)
@@ -80,7 +81,7 @@ func (a Archiver) archiveUnusedGroup(
 		if err != nil {
 			return err
 		}
-		if dst, err = a.Mover.Move(src, dst, collisionSuffix); err != nil {
+		if dst, err = a.Mover.Move(src, dst); err != nil {
 			return err
 		}
 		logger.Infof(ctx, "moved %s -> %s", src, dst)
@@ -89,38 +90,25 @@ func (a Archiver) archiveUnusedGroup(
 	return nil
 }
 
-// idleAndNotLive is unused's final check right before the move: it re-lists the group with key and reports it when
-// it is still idle before cutoff and not live.
+// notIdleOrLive is unused's final check right before the move: it returns why g may not move now (modified since
+// cutoff, or live), or "" when it may.
 //
-// Example: g, ok, err := a.idleAndNotLive(ctx, key, cutoff).
-func (a Archiver) idleAndNotLive(
+// Example: why, err := a.notIdleOrLive(ctx, g, cutoff).
+func (a Archiver) notIdleOrLive(
 	ctx context.Context,
-	key GroupKey,
+	g Group,
 	cutoff time.Time,
-) (Group, bool, error) {
-	groups, err := listProjectGroups(key.Project, &key)
-	if err != nil {
-		return Group{}, false, err
-	}
-	if len(groups) != 1 {
-		return Group{}, false, fmt.Errorf("group %s/%s: %w", key.Project, key.Name, fs.ErrNotExist)
-	}
-	g := groups[0]
+) (string, error) {
 	entries, err := g.Entries()
 	if err != nil {
-		return Group{}, false, err
+		return "", err
 	}
 	if !newestModTime(entries).Before(cutoff) {
-		logger.Infof(ctx, "changed during the run, skipped %v", g.Members)
-		return Group{}, false, nil
+		return "changed during the run", nil
 	}
 	why, err := a.Live.GroupLive(ctx, entries)
-	if err != nil {
-		return Group{}, false, err
+	if err != nil || why == "" {
+		return "", err
 	}
-	if why != "" {
-		logger.Infof(ctx, "skip live %v: %s", g.Members, why)
-		return Group{}, false, nil
-	}
-	return g, true, nil
+	return "live: " + why, nil
 }

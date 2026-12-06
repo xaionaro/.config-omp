@@ -180,11 +180,11 @@ func (a Archiver) preserveBlobs(
 // Example: err := a.preserveBlob([]string{"<h>", "<h>.png"}).
 func (a Archiver) preserveBlob(names []string) error {
 	first := a.Store.BlobBackupPath(names[0])
-	if _, err := a.Mover.Link(filepath.Join(a.Store.Blobs, names[0]), first, collisionPreserved); err != nil {
+	if err := a.Mover.PreserveBlob(filepath.Join(a.Store.Blobs, names[0]), first); err != nil {
 		return fmt.Errorf("preserving blob %s: %w", names[0], err)
 	}
 	for _, name := range names[1:] {
-		if _, err := a.Mover.Link(first, a.Store.BlobBackupPath(name), collisionPreserved); err != nil {
+		if err := a.Mover.PreserveBlob(first, a.Store.BlobBackupPath(name)); err != nil {
 			return fmt.Errorf("preserving blob %s: %w", name, err)
 		}
 	}

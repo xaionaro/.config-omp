@@ -138,30 +138,40 @@ type Mover struct {
 	Scratch string
 }
 
-// Move moves src (file or tree) to dst under policy and returns the destination used. A single rename either
-// happens or leaves the source untouched. A directory moved onto an existing directory merges child by child; a
-// failed merge leaves the children already placed at the destination and the rest in the source, all restorable,
-// and a later run completes it.
+// Move moves session path src (file or tree) to dst under the session rules (collisionSuffix) and returns the
+// destination used. A single rename either happens or leaves the source untouched. A directory moved onto an
+// existing directory merges child by child; a failed merge leaves the children already placed at the destination
+// and the rest in the source, all restorable, and a later run completes it.
 //
-// Example: dst, err := m.Move("/s/p/x.jsonl", "/b/sessions/p/x.jsonl", collisionSuffix).
+// Example: dst, err := m.Move("/s/p/x.jsonl", "/b/sessions/p/x.jsonl").
 func (m Mover) Move(
 	src string,
 	dst string,
-	policy CollisionPolicy,
 ) (string, error) {
-	return m.place(placeMove, src, dst, policy)
+	return m.place(placeMove, src, dst, collisionSuffix)
 }
 
-// Link gives regular file src a second name dst under policy (a hard link, or for a blob a verified copy across
-// filesystems) and returns the destination used; src stays.
+// Link gives session file src a second name dst under the session rules (a hard link on the same filesystem) and
+// returns the destination used; src stays.
 //
-// Example: dst, err := m.Link("/s/p/x.jsonl", "/b/sessions/p/x.jsonl", collisionSuffix).
+// Example: dst, err := m.Link("/s/p/x.jsonl", "/b/sessions/p/x.jsonl").
 func (m Mover) Link(
 	src string,
 	dst string,
-	policy CollisionPolicy,
 ) (string, error) {
-	return m.place(placeLink, src, dst, policy)
+	return m.place(placeLink, src, dst, collisionSuffix)
+}
+
+// PreserveBlob gives blob file src the content-addressed name dst (collisionPreserved): a hard link, or across
+// filesystems a sha256-verified copy; an existing dst is already preserved. src stays.
+//
+// Example: err := m.PreserveBlob("/root/.omp/agent/blobs/<h>", "/b/blobs/<h>").
+func (m Mover) PreserveBlob(
+	src string,
+	dst string,
+) error {
+	_, err := m.place(placeLink, src, dst, collisionPreserved)
+	return err
 }
 
 // candidates lists the destinations policy allows for dst, in order.
@@ -205,10 +215,15 @@ func (m Mover) place(
 			return cand, syncDir(filepath.Dir(cand))
 		case errors.Is(err, unix.EEXIST) && policy == collisionPreserved:
 			return cand, nil
-		case errors.Is(err, unix.EEXIST) && i == 0 && op == placeMove && bothDirs(src, cand):
-			return cand, m.merge(src, cand)
+		case errors.Is(err, unix.EEXIST) && i == 0 && op == placeMove:
+			merge, err := bothDirs(src, cand)
+			if err != nil {
+				return "", err
+			}
+			if merge {
+				return cand, m.merge(src, cand)
+			}
 		case errors.Is(err, unix.EEXIST):
-			continue
 		case errors.Is(err, unix.EXDEV) && policy == collisionPreserved && op == placeLink:
 			return m.copyBlob(src, cand)
 		default:
@@ -218,21 +233,30 @@ func (m Mover) place(
 	return "", fmt.Errorf("placing %q: every destination %v exists: %w", src, cands, fs.ErrExist)
 }
 
-// bothDirs reports whether a and b are both directories (not symlinks).
+// bothDirs reports whether a and b are both directories (not symlinks); a missing path means no, any other stat
+// failure is an error so a merge is never skipped silently.
 //
-// Example: bothDirs("/s/p/x", "/b/sessions/p/x").
+// Example: merge, err := bothDirs("/s/p/x", "/b/sessions/p/x").
 func bothDirs(
 	a string,
 	b string,
-) bool {
-	ai, aerr := os.Lstat(a)
-	bi, berr := os.Lstat(b)
-	return aerr == nil && berr == nil && ai.IsDir() && bi.IsDir()
+) (bool, error) {
+	for _, p := range []string{a, b} {
+		info, err := os.Lstat(p)
+		switch {
+		case err == nil && info.IsDir():
+		case err == nil, errors.Is(err, fs.ErrNotExist):
+			return false, nil
+		default:
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // merge moves every child of directory src into existing directory dst by the session rules, then removes the
 // emptied src with rmdir (a child that appeared meanwhile makes that fail; the next run continues), gives dst src's
-// mode and mtime, and fsyncs both parents.
+// mode and mtime, and fsyncs dst and src's parent.
 //
 // Example: err := m.merge("/s/p/x", "/b/sessions/p/x").
 func (m Mover) merge(
@@ -248,7 +272,7 @@ func (m Mover) merge(
 		return err
 	}
 	for _, c := range children {
-		if _, err := m.Move(filepath.Join(src, c.Name()), filepath.Join(dst, c.Name()), collisionSuffix); err != nil {
+		if _, err := m.Move(filepath.Join(src, c.Name()), filepath.Join(dst, c.Name())); err != nil {
 			return err
 		}
 	}
@@ -303,14 +327,8 @@ func (m Mover) copyBlob(
 		return "", err
 	}
 	defer removeJoin(&_err, tmp.Name())
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Remove(tmp.Name()); err != nil {
-		return "", err
-	}
-	got, err := copyFile(src, tmp.Name())
-	if err != nil {
+	got, err := copyFile(src, tmp)
+	if err = errors.Join(err, tmp.Close()); err != nil {
 		return "", fmt.Errorf("copying %q: %w", src, err)
 	}
 	if got != want {
@@ -327,13 +345,13 @@ func (m Mover) copyBlob(
 	}
 }
 
-// copyFile copies regular file src to a newly created dst (O_EXCL) with src's permission bits and mtime, fsyncs it,
-// checks the copied size against src and returns the copy's sha256.
+// copyFile copies regular file src into the open, empty file out, gives out src's permission bits and mtime, fsyncs
+// it, checks the copied size against src and returns the copy's sha256. The caller closes out.
 //
-// Example: sum, err := copyFile("/root/.omp/agent/blobs/<h>", "/b/.session-archive-tmp/copy-1").
+// Example: sum, err := copyFile("/root/.omp/agent/blobs/<h>", tmp).
 func copyFile(
 	src string,
-	dst string,
+	out *os.File,
 ) (_ BlobHash, _err error) {
 	in, err := os.Open(src)
 	if err != nil {
@@ -344,12 +362,6 @@ func copyFile(
 	if err != nil {
 		return "", err
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
-	if err != nil {
-		return "", err
-	}
-	defer closeJoin(&_err, out)
-
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(out, h), in)
 	if err != nil {
@@ -358,10 +370,13 @@ func copyFile(
 	if n != info.Size() {
 		return "", fmt.Errorf("copied %d bytes of %q, expected %d", n, src, info.Size())
 	}
+	if err := out.Chmod(info.Mode().Perm()); err != nil {
+		return "", err
+	}
 	if err := out.Sync(); err != nil {
 		return "", err
 	}
-	return BlobHash(hex.EncodeToString(h.Sum(nil))), os.Chtimes(dst, time.Time{}, info.ModTime())
+	return BlobHash(hex.EncodeToString(h.Sum(nil))), os.Chtimes(out.Name(), time.Time{}, info.ModTime())
 }
 
 // syncDir fsyncs directory dir so renames and links in it are durable.

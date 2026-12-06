@@ -33,10 +33,11 @@
 //   - a compacted transcript's original: move the replacement into the backup, then the original back;
 //   - blobs: copy ~/tmp/backup/omp-agent/blobs/* into ~/.omp/agent/blobs/ without overwriting, keeping mtimes.
 //
-// Collision suffixes: under ~/tmp/backup/omp-agent/sessions/<rel>, a name <name>.<UTC yyyymmddThhmmssZ> is a later
-// archived version of the same path. For a compacted transcript the unsuffixed file is the full original and the
-// suffixed one its compacted replacement (moved later by unused): restore the unsuffixed original to <rel> and leave
-// the replacement in the backup.
+// Collision suffixes: under ~/tmp/backup/omp-agent/sessions/<rel>, the unsuffixed name is the oldest archived
+// version of that path and each <name>.<UTC yyyymmddThhmmssZ> a later one, in timestamp order. A compacted
+// transcript's full original lands first (unsuffixed) and its compacted replacement later (suffixed, when unused
+// moves the session). To resume the newest conversation, restore the newest full-size version, never a <10 MiB
+// compacted replacement in place of the original it was cut from.
 //
 // Dependencies: ~/.local/bin/cleanup-tmp must exclude ~/tmp/backup (moves keep old atimes, so its hourly -newerat
 // delete would remove every archive); blob preservation exists because `omp gc` sweeps blobs that nothing under the
@@ -172,12 +173,7 @@ func run(
 	default:
 		return err
 	}
-	// releaseLock frees the run lock and joins its error into the result.
-	//
-	// Example: deferred right after AcquireRunLock succeeds.
-	defer func() {
-		_err = errors.Join(_err, lock.Release())
-	}()
+	defer closeJoin(&_err, lock)
 
 	store, err := NewStore(*agentDir, *backup)
 	if err != nil {

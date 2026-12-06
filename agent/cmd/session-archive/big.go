@@ -140,18 +140,12 @@ func (a Archiver) Big(ctx context.Context) error {
 	logger.Infof(ctx, "big: scanning %q", a.Store.Sessions)
 	finder := bigTargetFinder{root: a.Store.Sessions, limit: a.BigLimit}
 	errs := []error{filepath.WalkDir(a.Store.Sessions, finder.visit)}
-	errs = append(errs, finder.errs...)
+	errs = append(errs, finder.walk.errs...)
 	for _, t := range finder.targets {
-		err := a.archiveBig(ctx, t)
-		switch {
-		case err == nil:
-		case errors.Is(err, errLivenessUnknown):
-			return errors.Join(append(errs, err)...)
-		case errors.Is(err, fs.ErrNotExist):
-			logger.Infof(ctx, "disappeared during the run, skipped %s: %v", t.Path, err)
-		default:
-			logger.Errorf(ctx, "archiving %s: %v", t.Path, err)
-			errs = append(errs, fmt.Errorf("%q: %w", t.Path, err))
+		stop, keep := classifyItemError(ctx, t.Path, a.archiveBig(ctx, t))
+		errs = append(errs, keep)
+		if stop {
+			break
 		}
 	}
 	return errors.Join(errs...)
@@ -166,7 +160,7 @@ type bigTargetFinder struct {
 	root    string
 	limit   int64
 	targets []bigTarget
-	errs    []error
+	walk    walkErrors
 }
 
 // visit is the finder's WalkDir visitor; vanished paths are skipped silently, unreadable ones recorded and skipped.
@@ -178,14 +172,14 @@ func (f *bigTargetFinder) visit(
 	err error,
 ) error {
 	if err != nil {
-		return f.skip(path, d, err)
+		return f.walk.skip(path, d, err)
 	}
 	if !d.Type().IsRegular() || filepath.Dir(path) == f.root {
 		return nil
 	}
 	info, err := d.Info()
 	if err != nil {
-		return f.skip(path, d, err)
+		return f.walk.skip(path, d, err)
 	}
 	if info.Size() <= f.limit {
 		return nil
@@ -196,34 +190,10 @@ func (f *bigTargetFinder) visit(
 	}
 	id, err := readTranscriptID(path)
 	if err != nil {
-		return f.skip(path, d, err)
+		return f.walk.skip(path, d, err)
 	}
 	if id != "" {
 		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigTranscript})
-	}
-	return nil
-}
-
-// skip records err for path (unless it vanished) and tells WalkDir to continue past it.
-//
-// Example: return f.skip(path, d, err).
-func (f *bigTargetFinder) skip(
-	path string,
-	d fs.DirEntry,
-	err error,
-) error {
-	if !errors.Is(err, fs.ErrNotExist) {
-		f.errs = append(f.errs, fmt.Errorf("scanning %q: %w", path, err))
-	}
-	return skipEntry(d)
-}
-
-// skipEntry is the WalkDir result that skips d and continues: SkipDir for a directory, nil otherwise.
-//
-// Example: return skipEntry(d).
-func skipEntry(d fs.DirEntry) error {
-	if d != nil && d.IsDir() {
-		return fs.SkipDir
 	}
 	return nil
 }
@@ -286,8 +256,8 @@ func (a Archiver) archiveBig(
 }
 
 // tryReplace builds the transcript's candidate, runs the omp gate on it and publishes it. A rejected candidate
-// (errNotCompactable or the gate's verdict) yields replaceMoveOnly; any other failure is an error and the item waits
-// for the next run.
+// (errNotCompactable, or a gate rejection) yields replaceMoveOnly; any of the tool's own failures, also alongside a
+// rejection, is an error and the item waits for the next run.
 //
 // Example: outcome, err := a.tryReplace(ctx, t, s0, backup).
 func (a Archiver) tryReplace(
@@ -305,26 +275,20 @@ func (a Archiver) tryReplace(
 	default:
 		return 0, err
 	}
-	err = a.Verifier.Verify(ctx, t.Path, candidate)
-	switch {
-	case err == nil:
-		return a.publishCandidate(ctx, t, s0, candidate, backup)
-	case errors.Is(err, errGateRejected):
-		logger.Warnf(ctx, "no replacement for %s, moving it only: %v", t.Path, err)
-		return replaceMoveOnly, removeCandidateOn(nil, candidate)
-	default:
-		return 0, removeCandidateOn(err, candidate)
+	rejection, err := a.Verifier.Verify(ctx, t.Path, candidate)
+	if err != nil || rejection != "" {
+		removeJoin(&err, candidate)
+		if err != nil {
+			return 0, err
+		}
+		logger.Warnf(ctx, "no replacement for %s, moving it only: %s", t.Path, rejection)
+		return replaceMoveOnly, nil
 	}
-}
-
-// removeCandidateOn removes candidate and joins any removal error to err.
-//
-// Example: return 0, removeCandidateOn(err, candidate).
-func removeCandidateOn(
-	err error,
-	candidate string,
-) error {
-	return errors.Join(err, os.Remove(candidate))
+	outcome, err := a.publishCandidate(ctx, t, s0, candidate, backup)
+	if err != nil || outcome != replaceDone {
+		removeJoin(&err, candidate)
+	}
+	return outcome, err
 }
 
 // moveBig preserves t's blobs, makes the final liveness/unchanged check and moves t to backup at once.
@@ -344,7 +308,7 @@ func (a Archiver) moveBig(
 	if err != nil || !ok {
 		return err
 	}
-	dst, err := a.Mover.Move(t.Path, backup, collisionSuffix)
+	dst, err := a.Mover.Move(t.Path, backup)
 	if err != nil {
 		return err
 	}
@@ -408,7 +372,8 @@ func (a Archiver) unchangedAndNotLive(
 
 // buildCandidate writes the tail-keep compaction of transcript path into a new temp file beside it, with the
 // original's permission bits, fsynced; it keeps its creation mtime until publish so the stale sweep's age test
-// protects it. It returns the temp path and removes the temp file on failure.
+// protects it. On failure it removes the temp file; a failed removal is returned on its own (an own failure), never
+// joined to errNotCompactable.
 //
 // Example: candidate, err := buildCandidate("/s/p/x.jsonl").
 func buildCandidate(path string) (_ string, _err error) {
@@ -432,15 +397,18 @@ func buildCandidate(path string) (_ string, _err error) {
 	if err == nil {
 		err = tmp.Sync()
 	}
-	if err = errors.Join(err, tmp.Close()); err != nil {
-		return "", removeCandidateOn(err, tmp.Name())
+	if err = errors.Join(err, tmp.Close()); err == nil {
+		return tmp.Name(), nil
 	}
-	return tmp.Name(), nil
+	if rmErr := os.Remove(tmp.Name()); rmErr != nil {
+		return "", fmt.Errorf("removing candidate after %v: %w", err, rmErr)
+	}
+	return "", err
 }
 
 // publishCandidate replaces transcript t with verified candidate: preserve the original's blobs, make the final
 // check, then link the original inode (no-clobber) at backup, give the candidate S0's mtime and rename it over the
-// original path. The candidate is removed when the publish does not happen.
+// original path. The caller removes the candidate unless the outcome is replaceDone.
 //
 // Example: outcome, err := a.publishCandidate(ctx, t, s0, "/s/p/.x.jsonl.session-archive-1.tmp", "/b/sessions/p/x.jsonl").
 func (a Archiver) publishCandidate(
@@ -452,31 +420,31 @@ func (a Archiver) publishCandidate(
 ) (replaceOutcome, error) {
 	n, err := a.preserveBlobs(ctx, []string{t.Path})
 	if err != nil {
-		return 0, removeCandidateOn(err, candidate)
+		return 0, err
 	}
 	ok, err := a.unchangedAndNotLive(ctx, t, s0)
 	if err != nil {
-		return 0, removeCandidateOn(err, candidate)
+		return 0, err
 	}
 	if !ok {
-		return replaceSkipped, removeCandidateOn(nil, candidate)
+		return replaceSkipped, nil
 	}
-	dst, err := a.Mover.Link(t.Path, backup, collisionSuffix)
+	dst, err := a.Mover.Link(t.Path, backup)
 	if err != nil {
-		return 0, removeCandidateOn(err, candidate)
+		return 0, err
 	}
 	if err := os.Chtimes(candidate, time.Time{}, s0.MTime); err != nil {
-		return 0, removeCandidateOn(err, candidate)
+		return 0, err
 	}
 	if err := os.Rename(candidate, t.Path); err != nil {
-		return 0, removeCandidateOn(err, candidate)
+		return 0, err
 	}
 	if err := syncDir(filepath.Dir(t.Path)); err != nil {
-		return 0, err
+		return replaceDone, err
 	}
 	info, err := os.Stat(t.Path)
 	if err != nil {
-		return 0, err
+		return replaceDone, err
 	}
 	logger.Infof(ctx, "replaced %s (%d -> %d bytes), original at %s, preserved %d blob names", t.Path, s0.Size,
 		info.Size(), dst, n)

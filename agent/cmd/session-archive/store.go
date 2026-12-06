@@ -331,12 +331,19 @@ func (s Store) GroupOf(path string) (Group, error) {
 		return Group{}, err
 	}
 	key, _ := groupMember(project, parts[1], info.IsDir())
-	groups, err := listProjectGroups(project, &key)
+	return s.RelistGroup(key)
+}
+
+// RelistGroup lists the group with key afresh from its project dir; a group that no longer exists is fs.ErrNotExist.
+//
+// Example: g, err := s.RelistGroup(g.Key) right before the final check.
+func (s Store) RelistGroup(key GroupKey) (Group, error) {
+	groups, err := listProjectGroups(key.Project, &key)
 	if err != nil {
 		return Group{}, err
 	}
 	if len(groups) != 1 {
-		return Group{}, fmt.Errorf("group of %q: %w", path, fs.ErrNotExist)
+		return Group{}, fmt.Errorf("group %s in %q: %w", key.Name, key.Project, fs.ErrNotExist)
 	}
 	return groups[0], nil
 }
