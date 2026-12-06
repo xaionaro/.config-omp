@@ -60,7 +60,7 @@ Test: 20%+ word reduction with same rules = better version.
 
 ## Process
 
-1. Write content.
+1. Write content. Adding or fixing a rule: find the existing rule on that topic and widen it in place; add a line only when no rule covers the topic. State each sentence as the action to take: turn "never X", "avoid X", or "X is a violation" into the action that replaces X.
 2. Each sentence: "Does removing this preserve supported meaning and local recoverability?" Yes -> delete.
 3. Deduplicate. Keep most scannable version (table > list > prose).
 4. 3+ parallel items -> table.
