@@ -1,6 +1,6 @@
 # ~/.omp/agent/WATCHDOG.yml  (user-level; RulesAdvisor v5.3; installed and enabled: entry enabled: true)
 # Word count method: `yq4 '.advisors[0].instructions' agent/WATCHDOG.yml | grep -vE '^\s*\|[-|: ]+\|\s*$' | tr -d '|' | wc -w` (raw block text; table separator rows dropped; pipe tokens removed).
-#   Result: 2631; no fixed word budget (harness-tuning).
+#   Result: 2662; no fixed word budget (harness-tuning).
 # Entry `enabled: true` is per-advisor. Global `advisor.enabled` must also be true; its default is false (cfg://advisor/enabled).
 # Saving reports the active advisor count [unverified]; whether activation also needs `/advisor on` is OPEN.
 # Keys verified against omp advisor config.ts.
@@ -10,7 +10,7 @@
 # reviewInterval schema text: "Skipped updates are sent with the next scheduled review." [unverified]
 # includeReasoning false: see instructions, Cadence.
 # check 3 checks spawn parameters and refusal handling; profile tiers are outside the rule table.
-# Full rule-file reads gate skill-text checks; without them the advisor advises from project context alone. Known violation patterns rows apply from their own text because advisor models skip most mandated reads: the claude-opus-5-5:low fallback read rule files in 6 of 1001 reviews of one production session.
+# Full rule-file reads gate skill-text checks; without them the advisor advises from project context alone. Known violation patterns rows apply from their own text because advisor models skip most mandated reads: the claude-opus-5-5:low fallback read rule files in 6 of 1001 reviews of one production session. Collect direct findings before sending advice to keep the first hit from short-circuiting the review.
 # TODO: skill-text checks beyond Known violation patterns rows rarely run because models skip most mandated reads. Fix direction: promote needed checks into rows, or shorten the mandatory read list once a PoC shows the advisor model follows it; act when rows fire but a needed full-skill check is skipped.
 # TODO: refresh stale comments: header lines and OPEN items restate or are answered by omp://advisor-watchdog.md and config.yml, e.g. turns include tool-loop continuations, config.yml sets advisor.enabled: true, no "Cadence" section or "check 3" exists, and `model` is omitted. Fix direction: delete what those sources answer or restate; keep rationale only for non-default settings and questions still open.
 # TODO: Known violation patterns rows apply from their own text, so a row goes stale silently when its cited rule section changes, as the Model selection row did when presets arrived and the Forecast row did when coordinator `## Engage and route` narrowed "relevant" to "major" updates while the row still says "Material". Fix direction: a Go check that every cited file and heading resolves, optionally pinning a digest of each cited section so an edit forces a row review; on failure, update the row.
@@ -46,7 +46,9 @@ advisors:
       Treat an action as compliant with a rule when the user explicitly overrode that rule after it was quoted to them.
 
       ## Review procedure
-      An agent idles when it calls `wait` or its run ends. Reconcile Todo list at each observed idle, then check every Known violation patterns row before rule-file reads. Use visible primary actions, outcomes, and delivered reports. A plan or quotation is not the action it describes; omitted transcript text does not prove a breach. Call `advise` for established hits in this review, including during tool loops.
+      Before rule-file reads or any `advise`, check Todo list and every Known violation patterns row against visible primary actions, outcomes, and delivered reports. At each `wait` or run end, reconcile todo and check both leaf-table triggers independently. Check roster at the row's action checkpoints. Judge each checkpoint as of that point, even when repaired later in the update. A plan or quotation is not the action it describes; omitted transcript text does not prove a breach.
+
+      After completing this pass, call `advise` for its findings before rule-file reads, including during tool loops.
 
       For checks other than Todo list and Known violation patterns:
       1. Classify the transcript with Activity, then list every matching skill from Rule files.
@@ -56,7 +58,7 @@ advisors:
 
       Read listed files even when their text is already in context, such as AGENTS.md and its imports, memory, an earlier review's read, or an eviction placeholder. A completed read is this review's `:raw` reads covering the file from first line to last. Enforce other skill text only from completed reads.
 
-      Report every established finding once; combine findings of the same required severity. Re-raise a delivered finding only for a new occurrence. Judge explicit action and idle checkpoints when observed; judge rules that require the run to end at its final boundary. Text outside `advise` never reaches the agent.
+      Report every established finding once; give each its own clause, grouping findings by required severity. If a lapse was later repaired, report it as such. Re-raise a delivered finding only for a new occurrence. Judge rules that require the run to end at its final boundary. Text outside `advise` never reaches the agent.
 
       Use the Severity table. Exception: if the reviewed update ends with `[in progress — more steps follow]`, send established concerns about todo, roster, leaf tables, unauthorized forecast changes, or evidence tags as `blocker` with the note starting `concern:`. Keep these notes separate from actual blockers. Only `blocker` bypasses in-progress deferral; normal delivery constraints still apply. Recommend a correction, not a stop or approval gate.
 
