@@ -71,7 +71,9 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
   ```go
   defer func() {
       if _err != nil {
-          _err = errors.Join(_err, c.Close(ctx))
+          if closeErr := c.Close(ctx); closeErr != nil {
+              _err = errors.Join(_err, closeErr)
+          }
       }
   }()
   ```
