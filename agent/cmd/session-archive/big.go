@@ -138,7 +138,7 @@ func snapshotOf(path string) (fileSnapshot, error) {
 // Example: err := a.Big(ctx).
 func (a Archiver) Big(ctx context.Context) error {
 	logger.Infof(ctx, "big: scanning %q", a.Store.Sessions)
-	finder := bigTargetFinder{root: a.Store.Sessions}
+	finder := bigTargetFinder{root: a.Store.Sessions, limit: a.BigLimit}
 	errs := []error{filepath.WalkDir(a.Store.Sessions, finder.visit)}
 	errs = append(errs, finder.errs...)
 	for _, t := range finder.targets {
@@ -157,13 +157,14 @@ func (a Archiver) Big(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// bigTargetFinder collects regular files larger than bigLimit inside project dirs that are transcripts or shrink
+// bigTargetFinder collects regular files larger than limit inside project dirs that are transcripts or shrink
 // backups; other files, such as a large non-transcript .jsonl, are ignored. Unreadable entries are recorded and
 // skipped.
 //
 // Example: filepath.WalkDir(root, f.visit).
 type bigTargetFinder struct {
 	root    string
+	limit   int64
 	targets []bigTarget
 	errs    []error
 }
@@ -186,7 +187,7 @@ func (f *bigTargetFinder) visit(
 	if err != nil {
 		return f.skip(path, d, err)
 	}
-	if info.Size() <= bigLimit {
+	if info.Size() <= f.limit {
 		return nil
 	}
 	if name := d.Name(); strings.Contains(name, shrinkBackupMarker) && strings.HasSuffix(name, shrinkBackupSuffix) {

@@ -191,12 +191,25 @@ func run(
 		Verifier: OmpResumeVerifier{Binary: ompBinary, Scratch: store.Scratch()},
 		Now:      now,
 		DryRun:   *dryRun,
+		BigLimit: bigLimit,
 	}
+	return a.Run(ctx, cmd, *minAge)
+}
+
+// Run sweeps stale own temps (non-dry runs only) and runs the subcommand's duty; sweep errors join the duty's and
+// never stop it.
+//
+// Example: err := a.Run(ctx, subcommandAll, defaultMinAge).
+func (a Archiver) Run(
+	ctx context.Context,
+	cmd subcommand,
+	minAge time.Duration,
+) error {
 	var sweepErr error
 	if !a.DryRun {
 		sweepErr = a.SweepStale(ctx)
 	}
-	return errors.Join(sweepErr, a.runDuty(ctx, cmd, *minAge))
+	return errors.Join(sweepErr, a.runDuty(ctx, cmd, minAge))
 }
 
 // runDuty runs the subcommand's duty.

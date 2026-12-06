@@ -31,6 +31,9 @@ var testNow = time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 // old is an mtime older than defaultMinAge at testNow.
 var old = testNow.Add(-8 * 24 * time.Hour)
 
+// testBigLimit stands in for bigLimit so oversized fixtures stay small; real-size proof is the E2E.
+const testBigLimit = 64 << 10
+
 // fakeLeases reports ids in Held/Unknown; Fail fails every query with errLivenessUnknown; OnQuery runs first.
 type fakeLeases struct {
 	Held    map[SessionID]bool
@@ -139,6 +142,7 @@ func (e *testEnv) archiver(t *testing.T, leases LeaseQuery, verifyErr error, dry
 		Verifier: fakeVerifier{Err: verifyErr, Calls: &e.Verifys},
 		Now:      testNow,
 		DryRun:   dryRun,
+		BigLimit: testBigLimit,
 	}
 }
 
@@ -260,8 +264,8 @@ func TestLivenessFailureAborts(t *testing.T) {
 	t.Run("big", func(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t)
-		e.sparse(t, "p/a.jsonl", header("A"), bigLimit+1, old)
-		e.sparse(t, "p/b.jsonl.shrink-1.bak", "x", bigLimit+1, old)
+		e.sparse(t, "p/a.jsonl", header("A"), testBigLimit+1, old)
+		e.sparse(t, "p/b.jsonl.shrink-1.bak", "x", testBigLimit+1, old)
 		err := e.archiver(t, failing, nil, false).Big(e.ctx())
 		require.ErrorIs(t, err, errLivenessUnknown)
 		assert.Nil(t, tree(t, e.Backup), "the later shrink backup stays")
@@ -270,7 +274,7 @@ func TestLivenessFailureAborts(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t)
 		e.group(t, "a", old, "")
-		e.sparse(t, "q/b.jsonl.shrink-1.bak", "x", bigLimit+1, old)
+		e.sparse(t, "q/b.jsonl.shrink-1.bak", "x", testBigLimit+1, old)
 		err := e.archiver(t, failing, nil, false).All(e.ctx(), defaultMinAge)
 		require.ErrorIs(t, err, errLivenessUnknown)
 		assert.Nil(t, tree(t, e.Backup))
@@ -305,7 +309,7 @@ func unreadableGroups(t *testing.T) *testEnv {
 	unreadable := filepath.Join(e.Sessions, "p/a/Worker.jsonl")
 	require.NoError(t, os.Chmod(unreadable, 0))
 	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
-	e.sparse(t, "q/big.jsonl", header("BIG"), bigLimit+1, old)
+	e.sparse(t, "q/big.jsonl", header("BIG"), testBigLimit+1, old)
 	return e
 }
 
@@ -402,7 +406,7 @@ func TestMirrorMerge(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.write(t, "p/x.jsonl", header("X"), old)
-	e.sparse(t, "p/x/Worker.jsonl", header("X-SUB"), bigLimit+1, old)
+	e.sparse(t, "p/x/Worker.jsonl", header("X-SUB"), testBigLimit+1, old)
 	e.write(t, "p/x/Worker.md", "notes", old)
 	e.write(t, "p/x/Other.md", "other", old)
 	require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, "p/x"), old, old))
@@ -456,7 +460,7 @@ func TestLiveDuringPreservation(t *testing.T) {
 			return filepath.Join(e.Sessions, "p/x.jsonl")
 		},
 		"big move-only": func(t *testing.T, e *testEnv, ref string) string {
-			return e.sparse(t, "q/big.jsonl", header("BIG")+ref, bigLimit+1, old)
+			return e.sparse(t, "q/big.jsonl", header("BIG")+ref, testBigLimit+1, old)
 		},
 		"big replacement": func(t *testing.T, e *testEnv, ref string) string {
 			return writeBigJournal(t, e, "q/big.jsonl", "blob:sha256:"+strings.TrimSuffix(strings.TrimPrefix(ref, `{"content":"blob:sha256:`), "\"}\n")+" ")
@@ -495,20 +499,21 @@ func TestLiveDuringPreservation(t *testing.T) {
 }
 
 func TestUnreadableSubtreeStaysLocal(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	bad := filepath.Join(e.Sessions, "a-bad")
 	require.NoError(t, os.MkdirAll(filepath.Join(bad, "inner"), 0o700))
 	require.NoError(t, os.Chmod(bad, 0))
 	t.Cleanup(func() { _ = os.Chmod(bad, 0o700) })
 	e.write(t, "p/notes.txt", "n", old)
-	e.sparse(t, "q/.shrink/x.jsonl.shrink-1.bak", "x", bigLimit+1, old)
+	// Idle for big (past the active window) but too recent for unused, so only big can archive it.
+	e.sparse(t, "q/y.jsonl.shrink-1.bak", "x", testBigLimit+1, testNow.Add(-time.Hour))
 
-	err := run(e.ctx(), []string{"all", "-agent-dir", e.AgentDir, "-backup", e.Backup})
+	err := e.archiver(t, fakeLeases{}, nil, false).Run(e.ctx(), subcommandAll, defaultMinAge)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, errLivenessUnknown)
 	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/notes.txt"), "unused still moved")
-	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "q/.shrink/x.jsonl.shrink-1.bak"), "big still archived")
+	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "q/y.jsonl.shrink-1.bak"), "big still archived")
 }
 
 func TestOwnErrorsFailTheItem(t *testing.T) {
@@ -612,7 +617,7 @@ func TestDryRunChangesNothing(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.group(t, "x", old, "")
-	e.sparse(t, "p/w.jsonl", header("W"), bigLimit+1, old)
+	e.sparse(t, "p/w.jsonl", header("W"), testBigLimit+1, old)
 	before := tree(t, e.Sessions)
 
 	ctx := e.ctx()
@@ -627,12 +632,12 @@ func TestDryRunChangesNothing(t *testing.T) {
 func TestBigSelectsTargets(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.sparse(t, "p/a.jsonl.shrink-1.bak", "garbage", bigLimit+1, old)
-	e.sparse(t, "p/a/changes.jsonl", `{"type":"change"}`+"\n", bigLimit+1, old)
-	e.sparse(t, "p/small.jsonl", header("SMALL"), bigLimit, old)
-	e.sparse(t, "p/recent.jsonl", header("RECENT"), bigLimit+1, testNow.Add(-time.Minute))
-	e.sparse(t, "p/held.jsonl", header("HELD"), bigLimit+1, old)
-	e.sparse(t, "p/plain.jsonl", header("PLAIN"), bigLimit+1, old)
+	e.sparse(t, "p/a.jsonl.shrink-1.bak", "garbage", testBigLimit+1, old)
+	e.sparse(t, "p/a/changes.jsonl", `{"type":"change"}`+"\n", testBigLimit+1, old)
+	e.sparse(t, "p/small.jsonl", header("SMALL"), testBigLimit, old)
+	e.sparse(t, "p/recent.jsonl", header("RECENT"), testBigLimit+1, testNow.Add(-time.Minute))
+	e.sparse(t, "p/held.jsonl", header("HELD"), testBigLimit+1, old)
+	e.sparse(t, "p/plain.jsonl", header("PLAIN"), testBigLimit+1, old)
 
 	leases := fakeLeases{Held: map[SessionID]bool{"HELD": true}}
 	require.NoError(t, e.archiver(t, leases, nil, false).Big(e.ctx()))
@@ -643,7 +648,7 @@ func TestBigSelectsTargets(t *testing.T) {
 	assert.Zero(t, e.Verifys, "shrink backups and uncompactable transcripts never reach the gate")
 }
 
-// writeBigJournal writes the compact_test journal with session id BIG, streaming a message padded beyond bigLimit
+// writeBigJournal writes the compact_test journal with session id BIG, streaming a message padded beyond testBigLimit
 // before the retained start; the padded message carries extra.
 func writeBigJournal(t *testing.T, e *testEnv, rel string, extra string) string {
 	t.Helper()
@@ -657,7 +662,7 @@ func writeBigJournal(t *testing.T, e *testEnv, rel string, extra string) string 
 		case 5:
 			_, err = io.WriteString(f, `{"type":"message","id":"d","parentId":"c","message":"`+extra)
 			require.NoError(t, err)
-			_, err = io.CopyN(f, zeroDigits{}, bigLimit)
+			_, err = io.CopyN(f, zeroDigits{}, testBigLimit)
 			require.NoError(t, err)
 			line = `"}`
 		}
@@ -747,7 +752,7 @@ func TestBigSkipsTranscriptChangedDuringGate(t *testing.T) {
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	assert.Greater(t, info.Size(), int64(bigLimit), "original stays in place")
+	assert.Greater(t, info.Size(), int64(testBigLimit), "original stays in place")
 	assert.Nil(t, tree(t, e.Backup))
 	assert.Equal(t, []string{".", "p", "p/big.jsonl"}, tree(t, e.Sessions), "candidate removed")
 }

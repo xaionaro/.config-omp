@@ -39,6 +39,9 @@ type Archiver struct {
 	Live     LiveCheck
 	Mover    Mover
 	Verifier ResumeVerifier
+	// BigLimit is the size above which `big` archives a file: bigLimit in production; tests use a small value so
+	// their fixtures stay small.
+	BigLimit int64
 	// Now is the run's reference time for age checks.
 	Now time.Time
 	// DryRun logs planned actions and changes nothing.
