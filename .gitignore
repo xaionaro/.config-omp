@@ -49,3 +49,5 @@ agent/eci/tools/owned-command/owned-command
 agent/matrix-notify/
 # matrix-notify: built sender binary
 agent/cmd/matrix-notify/matrix-notify
+# session-archive: binary `go build` writes in its module dir (the installed copy lives in ~/.local/bin)
+agent/cmd/session-archive/session-archive
