@@ -63,6 +63,13 @@ func isCandidateName(name string) bool {
 	return err == nil && ok
 }
 
+// isShrinkBackupName reports whether name is an omp-shrinker backup name.
+//
+// Example: isShrinkBackupName("x.jsonl.shrink-1.bak") is true.
+func isShrinkBackupName(name string) bool {
+	return strings.Contains(name, shrinkBackupMarker) && strings.HasSuffix(name, shrinkBackupSuffix)
+}
+
 // bigKind is what `big` does with an oversized file.
 //
 // Example: bigTranscript files get a compacted replacement when possible.
@@ -106,12 +113,13 @@ const (
 	replaceMoveOnly
 )
 
-// bigTarget is one oversized file found by `big`.
+// bigTarget is one oversized file found by `big`: its kind was decided from the version Found records.
 //
-// Example: bigTarget{Path: "/s/p/x.jsonl", Kind: bigTranscript}.
+// Example: bigTarget{Path: "/s/p/x.jsonl", Kind: bigTranscript, Found: s}.
 type bigTarget struct {
-	Path string
-	Kind bigKind
+	Path  string
+	Kind  bigKind
+	Found fileSnapshot
 }
 
 // fileSnapshot identifies a file version; any change between planning and publishing aborts the publish.
@@ -132,6 +140,16 @@ func snapshotOf(path string) (fileSnapshot, error) {
 	if err != nil {
 		return fileSnapshot{}, err
 	}
+	return snapshotFromInfo(path, info)
+}
+
+// snapshotFromInfo turns path's Lstat info into a fileSnapshot.
+//
+// Example: s, err := snapshotFromInfo(path, info).
+func snapshotFromInfo(
+	path string,
+	info fs.FileInfo,
+) (fileSnapshot, error) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return fileSnapshot{}, StatTypeError{Path: path}
@@ -193,11 +211,15 @@ func (f *bigTargetFinder) visit(
 	if err != nil {
 		return f.entries.skip(path, d, err)
 	}
-	if info.Size() <= f.limit {
+	if info.Size() <= f.limit || isCandidateName(d.Name()) {
 		return nil
 	}
-	if name := d.Name(); strings.Contains(name, shrinkBackupMarker) && strings.HasSuffix(name, shrinkBackupSuffix) {
-		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigShrinkBackup})
+	found, err := snapshotFromInfo(path, info)
+	if err != nil {
+		return f.entries.skip(path, d, err)
+	}
+	if isShrinkBackupName(d.Name()) {
+		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigShrinkBackup, Found: found})
 		return nil
 	}
 	h, err := readTranscriptHeader(path)
@@ -205,16 +227,18 @@ func (f *bigTargetFinder) visit(
 		return f.entries.skip(path, d, err)
 	}
 	if h.ID != "" {
-		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigTranscript})
+		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigTranscript, Found: found})
 		return nil
 	}
-	f.targets = append(f.targets, bigTarget{Path: path, Kind: bigOtherFile})
+	f.targets = append(f.targets, bigTarget{Path: path, Kind: bigOtherFile, Found: found})
 	return nil
 }
 
 // archiveBig handles one oversized file: skips it while in use or recently modified, otherwise replaces or moves it.
+// The file must still be the version the finder classified; a replacement since (for example a transcript where an
+// other file was) is left for the next run, which classifies it afresh.
 //
-// Example: err := a.archiveBig(ctx, bigTarget{Path: p, Kind: bigTranscript}).
+// Example: err := a.archiveBig(ctx, bigTarget{Path: p, Kind: bigTranscript, Found: s}).
 func (a Archiver) archiveBig(
 	ctx context.Context,
 	t bigTarget,
@@ -222,6 +246,10 @@ func (a Archiver) archiveBig(
 	s0, err := snapshotOf(t.Path)
 	if err != nil {
 		return err
+	}
+	if s0 != t.Found {
+		logSkip(ctx, t.Path, reasonChanged)
+		return nil
 	}
 	if a.Now.Sub(s0.MTime) < activeWindow {
 		logSkip(ctx, t.Path, Reason(fmt.Sprintf("active: modified within %v", activeWindow)))
@@ -333,38 +361,18 @@ func (a Archiver) moveBig(
 // for a shrink backup, which omp never opens or leases. An other file needs the group's lease because omp appends
 // the change journal from the process that holds the session and opens it per record, so open descriptors cannot
 // show it in use, and moving it while the session runs orphans the change chain of every path the session already
-// touched; the live session also reads its local:// artifacts back. With removesPath, every session that reaches t
-// through parentSession is checked too, in the same query; their discovery comes first, so the target's own scope
-// is read and queried after it.
+// touched; the live session also reads its local:// artifacts back. includeAncestry adds every session that reaches
+// t through parentSession (groupLive).
 //
 // Example: why, err := a.bigLive(ctx, t, false).
 func (a Archiver) bigLive(
 	ctx context.Context,
 	t bigTarget,
-	removesPath bool,
+	includeAncestry bool,
 ) (Reason, error) {
 	switch t.Kind {
 	case bigTranscript, bigOtherFile:
-		var descendants liveScope
-		if removesPath {
-			var err error
-			if descendants, err = a.descendantScope([]string{t.Path}); err != nil {
-				return "", err
-			}
-		}
-		g, err := a.Store.GroupOf(t.Path)
-		if err != nil {
-			return "", err
-		}
-		entries, err := g.Entries()
-		if err != nil {
-			return "", err
-		}
-		target, _, err := groupScope(entries)
-		if err != nil {
-			return "", err
-		}
-		return a.Live.ScopeLive(ctx, target, descendants)
+		return a.groupLive(ctx, t.Path, includeAncestry)
 	case bigShrinkBackup:
 		return a.Live.FileLive(t.Path)
 	default:
@@ -372,8 +380,41 @@ func (a Archiver) bigLive(
 	}
 }
 
+// groupLive returns why the group holding path is in use, or "". With includeAncestry, the sessions that reach path
+// through parentSession are discovered first and checked in the same query, so the target's own scope is read and
+// queried after their discovery.
+//
+// Example: why, err := a.groupLive(ctx, "/s/p/x.jsonl", true).
+func (a Archiver) groupLive(
+	ctx context.Context,
+	path string,
+	includeAncestry bool,
+) (Reason, error) {
+	var descendants liveScope
+	if includeAncestry {
+		d, err := a.descendantScope([]string{path})
+		if err != nil {
+			return "", err
+		}
+		descendants = d
+	}
+	g, err := a.Store.GroupOf(path)
+	if err != nil {
+		return "", err
+	}
+	entries, err := g.Entries()
+	if err != nil {
+		return "", err
+	}
+	target, _, err := groupScope(entries)
+	if err != nil {
+		return "", err
+	}
+	return a.Live.ScopeLive(ctx, target, descendants)
+}
+
 // targetBlocker is big's final check right before placement: why t may not be placed now (live, or changed since
-// s0, checked last so a change during the liveness query counts), or "" when it may. removesPath adds the
+// s0, checked last so a change during the liveness query counts), or "" when it may. includeAncestry adds the
 // parentSession descendants to the liveness check (bigLive). The caller logs the reason. Only omp's lease query and
 // open descriptors are checked: a session that starts between this check and the move is not excluded.
 //
@@ -382,9 +423,9 @@ func (a Archiver) targetBlocker(
 	ctx context.Context,
 	t bigTarget,
 	s0 fileSnapshot,
-	removesPath bool,
+	includeAncestry bool,
 ) (Reason, error) {
-	why, err := a.bigLive(ctx, t, removesPath)
+	why, err := a.bigLive(ctx, t, includeAncestry)
 	if err != nil || why != "" {
 		return why, err
 	}

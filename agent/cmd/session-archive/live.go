@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,22 +33,22 @@ const (
 	//
 	// Example: openPaths reads procRoot/<pid>/fd/<n> links.
 	procRoot = "/proc"
+
+	// reasonChanged is the Reason for an item modified during the run.
+	//
+	// Example: a transcript appended to while its candidate was verified.
+	reasonChanged Reason = "changed during the run"
+
+	// reasonAncestor prefixes the Reason of an item kept because a live session reaches it through parentSession.
+	//
+	// Example: "ancestor of a live session: live: lease held [01a2...] unknown []".
+	reasonAncestor Reason = "ancestor of a live session: "
 )
 
 // Reason says why an item is skipped this run or why a candidate is rejected; the empty Reason means proceed.
 //
 // Example: Reason("live: lease held [01a2...]") skips a group; Reason("") lets it move.
 type Reason string
-
-// reasonChanged is the Reason for an item modified during the run.
-//
-// Example: a transcript appended to while its candidate was verified.
-const reasonChanged Reason = "changed during the run"
-
-// reasonAncestor prefixes the Reason of an item kept because a live session reaches it through parentSession.
-//
-// Example: "ancestor of a live session: live: lease held [01a2...] unknown []".
-const reasonAncestor Reason = "ancestor of a live session: "
 
 // logSkip logs that item is skipped this run for why; an empty why logs nothing.
 //
@@ -149,10 +150,19 @@ type LiveCheck struct {
 	Leases LeaseQuery
 }
 
+// liveScope is what ScopeLive covers for one side of a check: session IDs to query leases for and paths that must
+// not be open.
+//
+// Example: liveScope{IDs: []SessionID{"01a2..."}, Paths: []string{"/s/p/x.jsonl", "/s/p/x"}}.
+type liveScope struct {
+	IDs   []SessionID
+	Paths []string
+}
+
 // ScopeLive returns why target, or a descendant session that reaches it through parentSession, is in use, or ""
 // when neither is: any of their session IDs is lease-held or unknown to omp, or any of their paths is open in any
-// process. One lease query and one procfs scan cover both. A blocker that only a descendant explains reads
-// "ancestor of a live session: ...". A failure to determine liveness is a LivenessError.
+// process. One lease query and one procfs scan cover both. A blocker that target explains comes first; one only a
+// descendant explains reads "ancestor of a live session: ...". A failure to determine liveness is a LivenessError.
 //
 // Example: why, err := c.ScopeLive(ctx, target, descendants).
 func (c LiveCheck) ScopeLive(
@@ -160,19 +170,9 @@ func (c LiveCheck) ScopeLive(
 	target liveScope,
 	descendants liveScope,
 ) (Reason, error) {
-	ids := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(target.IDs), descendants.IDs...))))
-	if len(ids) > 0 {
-		report, err := c.Leases.Query(ctx, ids)
-		if err != nil {
-			return "", err
-		}
-		if report.Busy() {
-			why := Reason(fmt.Sprintf("live: lease held %v unknown %v", report.Held, report.Unknown))
-			if slices.ContainsFunc(append(slices.Clone(report.Held), report.Unknown...), target.has) {
-				return why, nil
-			}
-			return reasonAncestor + why, nil
-		}
+	why, err := c.leaseReason(ctx, target, descendants)
+	if err != nil || why != "" {
+		return why, err
 	}
 	open, err := openPaths()
 	if err != nil {
@@ -191,11 +191,50 @@ func (c LiveCheck) ScopeLive(
 	return "", nil
 }
 
-// has reports whether id is one of s's session IDs.
+// leaseReason queries the leases of every distinct ID of target and descendants once (sorted, for a stable command
+// line) and returns why one is held or unknown, or "" when none is.
 //
-// Example: slices.ContainsFunc(report.Held, target.has).
-func (s liveScope) has(id SessionID) bool {
-	return slices.Contains(s.IDs, id)
+// Example: why, err := c.leaseReason(ctx, target, descendants).
+func (c LiveCheck) leaseReason(
+	ctx context.Context,
+	target liveScope,
+	descendants liveScope,
+) (Reason, error) {
+	targetIDs := make(map[SessionID]struct{}, len(target.IDs))
+	for _, id := range target.IDs {
+		targetIDs[id] = struct{}{}
+	}
+	all := maps.Clone(targetIDs)
+	for _, id := range descendants.IDs {
+		all[id] = struct{}{}
+	}
+	if len(all) == 0 {
+		return "", nil
+	}
+	report, err := c.Leases.Query(ctx, slices.Sorted(maps.Keys(all)))
+	if err != nil || !report.Busy() {
+		return "", err
+	}
+	why := Reason(fmt.Sprintf("live: lease held %v unknown %v", report.Held, report.Unknown))
+	if anyIn(report.Held, targetIDs) || anyIn(report.Unknown, targetIDs) {
+		return why, nil
+	}
+	return reasonAncestor + why, nil
+}
+
+// anyIn reports whether any of ids is in set.
+//
+// Example: anyIn(report.Held, targetIDs).
+func anyIn(
+	ids []SessionID,
+	set map[SessionID]struct{},
+) bool {
+	for _, id := range ids {
+		if _, ok := set[id]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // FileLive returns why path is live ("is open"), or "" when no process has it open.

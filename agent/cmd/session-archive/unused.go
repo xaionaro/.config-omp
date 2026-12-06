@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -41,8 +43,10 @@ func (a Archiver) Unused(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// archiveUnusedGroup moves g when it is idle since cutoff and not live. Order: age filter, preserve the group's
-// blobs, re-list the group, then the final check (still idle, not live) and at once the move of every member.
+// archiveUnusedGroup moves g when it is idle since cutoff and not live. The group's entries are read once, and that
+// snapshot drives everything: the age filter, blob preparation, the transcripts whose removal needs the ancestry
+// check, and the one final liveness query (groupBlocker). The group is then re-listed once, and g moves only if every
+// entry is still the version that was checked; nothing is scanned after that comparison.
 //
 // Example: err := a.archiveUnusedGroup(ctx, g, now.Add(-defaultMinAge)).
 func (a Archiver) archiveUnusedGroup(
@@ -61,20 +65,16 @@ func (a Archiver) archiveUnusedGroup(
 	if err != nil {
 		return err
 	}
-	final, err := a.Store.RelistGroup(g.Key)
-	if err != nil {
-		return err
-	}
-	why, err := a.groupBlocker(ctx, final, cutoff)
+	why, err := a.groupBlocker(ctx, g, entries)
 	if err != nil || why != "" {
-		logSkip(ctx, fmt.Sprint(final.Members), why)
+		logSkip(ctx, fmt.Sprint(g.Members), why)
 		return err
 	}
 	if a.DryRun {
-		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", final.Members, a.Store.Backup, n)
+		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", g.Members, a.Store.Backup, n)
 		return nil
 	}
-	for _, src := range final.Members {
+	for _, src := range g.Members {
 		dst, err := a.Store.SessionBackupPath(src)
 		if err != nil {
 			return err
@@ -84,30 +84,23 @@ func (a Archiver) archiveUnusedGroup(
 		}
 		logger.Infof(ctx, "moved %s -> %s", src, dst)
 	}
-	logger.Infof(ctx, "preserved %d blob names for %v", n, final.Members)
+	logger.Infof(ctx, "preserved %d blob names for %v", n, g.Members)
 	return nil
 }
 
-// groupBlocker is unused's final check right before the move: why g may not move now (modified since cutoff, live,
-// or the ancestor of a live session through parentSession), or "" when it may. The group's transcripts are read
-// first: only a group that removes a transcript observes the store's ancestry. Its own and its descendants'
-// liveness is one query after that observation, and the group is re-listed last, so a member added or modified
-// during the observation or the query keeps it. A session that starts between this check and the move is not
-// excluded: omp's lease is a query, not a reservation. The caller logs the reason.
+// groupBlocker is unused's final check right before the move: why g, whose checked snapshot is entries, may not move
+// now (live, the ancestor of a live session through parentSession, or changed since entries), or "" when it may.
+// Only a group that removes a transcript observes the store's ancestry. Its own and its descendants' liveness is one
+// query after that observation; the group is re-listed last and every entry must be the same version (identity,
+// type, size, mtime and ctime), so a replacement or a new member during the observation or the query keeps it. A
+// session that starts between this check and the move is not excluded: omp's lease is a query, not a reservation.
 //
-// Example: why, err := a.groupBlocker(ctx, g, cutoff).
+// Example: why, err := a.groupBlocker(ctx, g, entries).
 func (a Archiver) groupBlocker(
 	ctx context.Context,
 	g Group,
-	cutoff time.Time,
+	entries []groupEntry,
 ) (Reason, error) {
-	entries, err := g.Entries()
-	if err != nil {
-		return "", err
-	}
-	if !newestModTime(entries).Before(cutoff) {
-		return reasonChanged, nil
-	}
 	target, transcripts, err := groupScope(entries)
 	if err != nil {
 		return "", err
@@ -130,18 +123,28 @@ func (a Archiver) groupBlocker(
 	if err != nil {
 		return "", err
 	}
-	if !slices.EqualFunc(entries, nowEntries, sameEntryPath) || !newestModTime(nowEntries).Before(cutoff) {
+	if !slices.Equal(g.Members, now.Members) || !slices.EqualFunc(entries, nowEntries, sameEntryVersion) {
 		return reasonChanged, nil
 	}
 	return "", nil
 }
 
-// sameEntryPath reports whether two group entries name the same path.
+// sameEntryVersion reports whether two group entries are the same version of the same path: same file (device and
+// inode), type and permissions, size, mtime and, where the stat exposes it, change time, which an in-place rewrite
+// that restores the mtime still moves.
 //
-// Example: slices.EqualFunc(before, after, sameEntryPath).
-func sameEntryPath(
+// Example: slices.EqualFunc(before, after, sameEntryVersion).
+func sameEntryVersion(
 	a groupEntry,
 	b groupEntry,
 ) bool {
-	return a.Path == b.Path
+	if a.Path != b.Path || !os.SameFile(a.Info, b.Info) || a.Info.Mode() != b.Info.Mode() {
+		return false
+	}
+	if a.Info.Size() != b.Info.Size() || !a.Info.ModTime().Equal(b.Info.ModTime()) {
+		return false
+	}
+	as, aok := a.Info.Sys().(*syscall.Stat_t)
+	bs, bok := b.Info.Sys().(*syscall.Stat_t)
+	return aok == bok && (!aok || as.Ctim == bs.Ctim)
 }

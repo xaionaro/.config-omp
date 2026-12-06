@@ -3,9 +3,7 @@ package main
 import (
 	"errors"
 	"io/fs"
-	"maps"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -17,9 +15,33 @@ import (
 // removing its path is blocked until no live or uncertain descendant reaches it. An observation that cannot inspect
 // a possible transcript or resolve a reference is an error, never a clear answer.
 
-// ancestryIndex is one observation of every transcript (a *.jsonl regular file with a session header; omp names
-// every transcript so) below the sessions root, keyed by path: each transcript's header id, and the transcripts that
-// name a parent by canonical path or by bare id.
+// AncestryStep names the part of an ancestry observation that failed.
+//
+// Example: ancestryHeaderStep.String() is "reading the header of".
+type AncestryStep int
+
+const (
+	// ancestryWalkStep is walking the sessions tree.
+	//
+	// Example: AncestryError{Step: ancestryWalkStep, Path: "/s/p/x", Err: syscall.EACCES}.
+	ancestryWalkStep AncestryStep = iota
+	// ancestryHeaderStep is reading a possible transcript's header.
+	//
+	// Example: AncestryError{Step: ancestryHeaderStep, Path: "/s/p/x.jsonl", Err: syscall.EACCES}.
+	ancestryHeaderStep
+	// ancestryResolveStep is resolving a transcript's parentSession path.
+	//
+	// Example: AncestryError{Step: ancestryResolveStep, Path: "/s/q/m.jsonl", Err: syscall.EACCES}.
+	ancestryResolveStep
+	// ancestryScopeStep is listing a reached descendant's project or group for its open-descriptor scope.
+	//
+	// Example: AncestryError{Step: ancestryScopeStep, Path: "/s/q", Err: syscall.EACCES}.
+	ancestryScopeStep
+)
+
+// ancestryIndex is one observation of every transcript below the sessions root (every eligible regular file whose
+// header is a session header, whatever its name), keyed by path: each transcript's header id, and the transcripts
+// that name a parent by canonical path or by bare id.
 //
 // Example: x, err := s.observeAncestry(); x.childrenByPath["/s/p/r.jsonl"] is ["/s/q/m.jsonl"].
 type ancestryIndex struct {
@@ -51,7 +73,7 @@ func (c *ancestryCollector) visit(
 	default:
 		return AncestryError{Step: ancestryWalkStep, Path: path, Err: err}
 	}
-	if !d.Type().IsRegular() || !strings.HasSuffix(path, transcriptSuffix) {
+	if !d.Type().IsRegular() || !isSessionFileName(d.Name()) {
 		return nil
 	}
 	h, err := readTranscriptHeader(path)
@@ -68,10 +90,33 @@ func (c *ancestryCollector) visit(
 	return nil
 }
 
+// realDir returns dir with every symlink resolved in filesystem order (a component before a following ".."), or ""
+// when dir does not exist (fs.ErrNotExist, or ENOTDIR for a file in its path). dirs caches each settled resolution of
+// this observation.
+//
+// Example: real, err := realDir("/home/u/.omp/agent/sessions/p/", dirs).
+func realDir(
+	dir string,
+	dirs map[string]string,
+) (string, error) {
+	if real, settled := dirs[dir]; settled {
+		return real, nil
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		real = ""
+	default:
+		return "", err
+	}
+	dirs[dir] = real
+	return real, nil
+}
+
 // resolvePath returns the indexed transcript that the absolute reference raw names, or "" when it names none: its
-// directory is resolved in filesystem order (symlinks before ".."), and the endpoint must be an indexed regular file,
-// so a lexical prefix, a basename match, an escape, a dangling reference and a final-component symlink name nothing.
-// dirs caches each settled directory resolution of this observation ("" for a directory that does not exist).
+// raw directory is resolved by realDir (never cleaned first), and the endpoint must be an indexed regular file, so a
+// lexical prefix, a basename match, an escape, a dangling reference and a final-component symlink name nothing.
 //
 // Example: c.resolvePath("/home/u/.omp/agent/sessions/p/a.jsonl", dirs) is "/mnt/.../sessions/p/a.jsonl".
 func (c *ancestryCollector) resolvePath(
@@ -79,21 +124,9 @@ func (c *ancestryCollector) resolvePath(
 	dirs map[string]string,
 ) (string, error) {
 	dir, base := filepath.Split(raw)
-	real, settled := dirs[dir]
-	if !settled {
-		resolved, err := filepath.EvalSymlinks(dir)
-		switch {
-		case err == nil:
-		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
-			resolved = ""
-		default:
-			return "", err
-		}
-		dirs[dir] = resolved
-		real = resolved
-	}
-	if real == "" || base == "" {
-		return "", nil
+	real, err := realDir(dir, dirs)
+	if err != nil || real == "" || base == "" {
+		return "", err
 	}
 	endpoint := filepath.Join(real, base)
 	if _, indexed := c.headers[endpoint]; !indexed {
@@ -121,63 +154,85 @@ func (s Store) observeAncestry() (ancestryIndex, error) {
 	dirs := map[string]string{}
 	for path, h := range c.headers {
 		x.ids[path] = h.ID
-		switch {
-		case h.Parent.Path != "":
-			parent, err := c.resolvePath(h.Parent.Path, dirs)
-			if err != nil {
-				return ancestryIndex{}, AncestryError{Step: ancestryResolveStep, Path: path, Err: err}
-			}
-			if parent != "" {
-				x.childrenByPath[parent] = append(x.childrenByPath[parent], path)
-			}
-		case h.Parent.ID != "":
-			x.childrenByID[h.Parent.ID] = append(x.childrenByID[h.Parent.ID], path)
+		if id, ok := h.Parent.ID(); ok {
+			x.childrenByID[id] = append(x.childrenByID[id], path)
+		}
+		raw, ok := h.Parent.Path()
+		if !ok {
+			continue
+		}
+		parent, err := c.resolvePath(raw, dirs)
+		if err != nil {
+			return ancestryIndex{}, AncestryError{Step: ancestryResolveStep, Path: path, Err: err}
+		}
+		if parent != "" {
+			x.childrenByPath[parent] = append(x.childrenByPath[parent], path)
 		}
 	}
 	return x, nil
 }
 
-// descendants returns, sorted, every indexed transcript outside removed that reaches a transcript in removed through
-// parentSession. One reverse walk starts from every removed transcript (nested members included, so a descendant
-// outside the group is reached through any of them): each visited transcript expands its path children, and its id's
-// bucket of bare-id children once, so the walk is O(transcripts + references) and ends on cycles.
+// reverseWalk is one walk from removed transcripts to everything that reaches them through parentSession.
 //
-// Example: d := x.descendants([]string{"/s/p/r.jsonl", "/s/p/r/Worker.jsonl"}).
-func (x ancestryIndex) descendants(removed []string) []string {
-	visited := map[string]struct{}{}
-	expandedIDs := map[SessionID]struct{}{}
-	var stack []string
-	for _, p := range removed {
-		if _, indexed := x.ids[p]; indexed {
-			visited[p] = struct{}{}
-			stack = append(stack, p)
-		}
-	}
-	for len(stack) > 0 {
-		p := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		children := x.childrenByPath[p]
-		if _, expanded := expandedIDs[x.ids[p]]; !expanded {
-			expandedIDs[x.ids[p]] = struct{}{}
-			children = append(slices.Clip(children), x.childrenByID[x.ids[p]]...)
-		}
-		for _, c := range children {
-			if _, seen := visited[c]; !seen {
-				visited[c] = struct{}{}
-				stack = append(stack, c)
-			}
-		}
-	}
-	for _, p := range removed {
-		delete(visited, p)
-	}
-	return slices.Sorted(maps.Keys(visited))
+// Example: w := reverseWalk{visited: map[string]struct{}{}}; w.push(children).
+type reverseWalk struct {
+	visited map[string]struct{}
+	stack   []string
 }
 
-// descendantScope returns the liveness scope of every live-session candidate that reaches a transcript in removed,
-// from a fresh observation: each descendant's id, and every path of its group (a transcript directly in the
-// sessions root contributes its own path), since a session also uses its group's other files. A descendant proven
-// gone contributes only its id.
+// push queues every path of children not visited yet.
+//
+// Example: w.push(x.childrenByPath[p]).
+func (w *reverseWalk) push(children []string) {
+	for _, c := range children {
+		if _, seen := w.visited[c]; !seen {
+			w.visited[c] = struct{}{}
+			w.stack = append(w.stack, c)
+		}
+	}
+}
+
+// descendants returns every indexed transcript outside removed that reaches a transcript in removed through
+// parentSession, in no particular order. One reverse walk starts from every removed transcript (nested members
+// included, so a descendant outside the group is reached through any of them): each visited transcript expands its
+// path children, and its id's bucket of bare-id children once, so the walk is O(transcripts + references) and ends
+// on cycles. A removed transcript the observation did not index is an UnobservedSeedError: it changed or vanished
+// since the caller read it.
+//
+// Example: d, err := x.descendants([]string{"/s/p/r.jsonl", "/s/p/r/Worker.jsonl"}).
+func (x ancestryIndex) descendants(removed []string) ([]string, error) {
+	w := reverseWalk{visited: make(map[string]struct{}, len(removed))}
+	for _, p := range removed {
+		if _, indexed := x.ids[p]; !indexed {
+			return nil, UnobservedSeedError{Path: p}
+		}
+	}
+	w.push(removed)
+	expandedIDs := map[SessionID]struct{}{}
+	for len(w.stack) > 0 {
+		p := w.stack[len(w.stack)-1]
+		w.stack = w.stack[:len(w.stack)-1]
+		w.push(x.childrenByPath[p])
+		if _, expanded := expandedIDs[x.ids[p]]; !expanded {
+			expandedIDs[x.ids[p]] = struct{}{}
+			w.push(x.childrenByID[x.ids[p]])
+		}
+	}
+	for _, p := range removed {
+		delete(w.visited, p)
+	}
+	found := make([]string, 0, len(w.visited))
+	for p := range w.visited {
+		found = append(found, p)
+	}
+	return found, nil
+}
+
+// descendantScope returns, from a fresh observation, the liveness scope of every session that reaches a transcript
+// in removed: each reached transcript's indexed id (kept even if its path vanished since), and the paths of its
+// whole group, since a session also uses its group's other files; a transcript directly in the sessions root
+// contributes its own path. Each reached group's key comes from its observed project entry; each reached project is
+// listed once, and each reached group's member trees are enumerated once, leaving out only entries proven gone.
 //
 // Example: scope, err := a.descendantScope(transcripts).
 func (a Archiver) descendantScope(removed []string) (liveScope, error) {
@@ -185,60 +240,82 @@ func (a Archiver) descendantScope(removed []string) (liveScope, error) {
 	if err != nil {
 		return liveScope{}, err
 	}
+	reached, err := x.descendants(removed)
+	if err != nil {
+		return liveScope{}, err
+	}
 	var scope liveScope
-	groups := map[GroupKey]struct{}{}
-	for _, d := range x.descendants(removed) {
-		scope.IDs = append(scope.IDs, x.ids[d])
-		g, err := a.Store.GroupOf(d)
-		switch {
-		case err == nil:
-		case errors.As(err, &NotInProjectError{}):
+	ids := map[SessionID]struct{}{}
+	keysByProject := map[string]map[GroupKey]struct{}{}
+	for _, d := range reached {
+		if _, seen := ids[x.ids[d]]; !seen {
+			ids[x.ids[d]] = struct{}{}
+			scope.IDs = append(scope.IDs, x.ids[d])
+		}
+		project, key, inProject := a.Store.groupKeyOf(d)
+		if !inProject {
 			scope.Paths = append(scope.Paths, d)
 			continue
-		case errors.Is(err, fs.ErrNotExist):
-			continue
-		default:
-			return liveScope{}, err
 		}
-		if _, seen := groups[g.Key]; seen {
-			continue
+		if keysByProject[project] == nil {
+			keysByProject[project] = map[GroupKey]struct{}{}
 		}
-		groups[g.Key] = struct{}{}
-		entries, err := g.Entries()
-		switch {
-		case err == nil:
-		case errors.Is(err, fs.ErrNotExist):
-			continue
-		default:
-			return liveScope{}, err
-		}
-		for _, e := range entries {
-			scope.Paths = append(scope.Paths, e.Path)
-		}
+		keysByProject[project][key] = struct{}{}
 	}
-	scope.IDs = slices.Compact(slices.Sorted(slices.Values(scope.IDs)))
+	for project, keys := range keysByProject {
+		paths, err := reachedGroupPaths(project, keys)
+		if err != nil {
+			return liveScope{}, err
+		}
+		scope.Paths = append(scope.Paths, paths...)
+	}
 	return scope, nil
 }
 
-// AncestryStep names the part of an ancestry observation that failed.
+// reachedGroupPaths lists project once and returns every path of its groups in keys; a project that vanished has
+// none. Any other failure is an AncestryError naming the project or group.
 //
-// Example: ancestryHeaderStep.String() is "reading the header of".
-type AncestryStep int
+// Example: paths, err := reachedGroupPaths("/s/q", keys).
+func reachedGroupPaths(
+	project string,
+	keys map[GroupKey]struct{},
+) ([]string, error) {
+	groups, err := listProjectGroups(project, nil)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, nil
+	default:
+		return nil, AncestryError{Step: ancestryScopeStep, Path: project, Err: err}
+	}
+	var paths []string
+	for _, g := range groups {
+		if _, reached := keys[g.Key]; !reached {
+			continue
+		}
+		members, err := memberPaths(g.Members)
+		if err != nil {
+			return nil, AncestryError{Step: ancestryScopeStep, Path: filepath.Join(project, g.Key.Name), Err: err}
+		}
+		paths = append(paths, members...)
+	}
+	return paths, nil
+}
 
-const (
-	// ancestryWalkStep is walking the sessions tree.
-	//
-	// Example: AncestryError{Step: ancestryWalkStep, Path: "/s/p/x", Err: syscall.EACCES}.
-	ancestryWalkStep AncestryStep = iota
-	// ancestryHeaderStep is reading a possible transcript's header.
-	//
-	// Example: AncestryError{Step: ancestryHeaderStep, Path: "/s/p/x.jsonl", Err: syscall.EACCES}.
-	ancestryHeaderStep
-	// ancestryResolveStep is resolving a transcript's parentSession path.
-	//
-	// Example: AncestryError{Step: ancestryResolveStep, Path: "/s/q/m.jsonl", Err: syscall.EACCES}.
-	ancestryResolveStep
-)
+// groupKeyOf returns the project and group key of a path below a project dir of s.Sessions, from its project entry
+// alone (groupMember), or false for a path directly in the sessions root.
+//
+// Example: project, key, ok := s.groupKeyOf(s.Sessions + "/p/x/Worker.jsonl") is session x of project p.
+func (s Store) groupKeyOf(path string) (string, GroupKey, bool) {
+	rel := strings.TrimPrefix(path, s.Sessions+string(filepath.Separator))
+	parts := strings.SplitN(rel, string(filepath.Separator), 3)
+	if len(parts) < 2 {
+		return "", GroupKey{}, false
+	}
+	project := filepath.Join(s.Sessions, parts[0])
+	key, _ := groupMember(project, parts[1], len(parts) > 2)
+	return project, key, true
+}
 
 // String names the step as messages show it.
 //
@@ -251,6 +328,8 @@ func (s AncestryStep) String() string {
 		return "reading the header of"
 	case ancestryResolveStep:
 		return "resolving the parentSession of"
+	case ancestryScopeStep:
+		return "listing the open-descriptor scope of"
 	default:
 		return "AncestryStep(" + strconv.Itoa(int(s)) + ")"
 	}
@@ -278,4 +357,19 @@ func (e AncestryError) Error() string {
 // Example: errors.Is(err, syscall.EACCES).
 func (e AncestryError) Unwrap() error {
 	return e.Err
+}
+
+// UnobservedSeedError is a transcript about to be removed that the fresh ancestry observation did not index: it
+// changed or vanished since it was read, so what reaches it is unknown.
+//
+// Example: UnobservedSeedError{Path: "/s/p/r.jsonl"}.
+type UnobservedSeedError struct {
+	Path string
+}
+
+// Error names the path.
+//
+// Example: `session ancestry unknown: "/s/p/r.jsonl" was not observed as a transcript`.
+func (e UnobservedSeedError) Error() string {
+	return "session ancestry unknown: " + strconv.Quote(e.Path) + " was not observed as a transcript"
 }
