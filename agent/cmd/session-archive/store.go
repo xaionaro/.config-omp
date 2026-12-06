@@ -185,7 +185,7 @@ func pathWithin(
 // Example: s.SessionBackupPath(s.Sessions + "/p/x.jsonl") is s.Backup + "/sessions/p/x.jsonl".
 func (s Store) SessionBackupPath(path string) (string, error) {
 	if path == s.Sessions || !pathWithin(path, s.Sessions) {
-		return "", OutsideStoreError{Path: path, Sessions: s.Sessions}
+		return "", NotBelowSessionsError{Path: path, Sessions: s.Sessions}
 	}
 	return filepath.Join(s.Backup, sessionsDirName, strings.TrimPrefix(path, s.Sessions+string(filepath.Separator))), nil
 }
@@ -322,7 +322,7 @@ func (s Store) GroupOf(path string) (Group, error) {
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
 	if len(parts) < 2 || parts[0] == ".." {
-		return Group{}, OutsideStoreError{Path: path, Sessions: s.Sessions, InProject: true}
+		return Group{}, NotInProjectError{Path: path, Sessions: s.Sessions}
 	}
 	project := filepath.Join(s.Sessions, parts[0])
 	info, err := os.Lstat(filepath.Join(project, parts[1]))
@@ -624,23 +624,35 @@ func (e RootFilesystemError) Error() string {
 		strconv.Quote(e.Sessions) + "; session moves must stay atomic renames"
 }
 
-// OutsideStoreError is a Path not below the Sessions root or, with InProject, not inside one of its project dirs.
+// NotBelowSessionsError is a Path that is not below the Sessions root, so it has no backup path.
 //
-// Example: OutsideStoreError{Path: "/x", Sessions: "/s"}.
-type OutsideStoreError struct {
-	Path      string
-	Sessions  string
-	InProject bool
+// Example: NotBelowSessionsError{Path: "/x", Sessions: "/s"}.
+type NotBelowSessionsError struct {
+	Path     string
+	Sessions string
 }
 
 // Error names the path and the sessions root.
 //
 // Example: `"/x" is not below sessions root "/s"`.
-func (e OutsideStoreError) Error() string {
-	if e.InProject {
-		return strconv.Quote(e.Path) + " is not inside a project dir of " + strconv.Quote(e.Sessions)
-	}
+func (e NotBelowSessionsError) Error() string {
 	return strconv.Quote(e.Path) + " is not below sessions root " + strconv.Quote(e.Sessions)
+}
+
+// NotInProjectError is a Path that is not inside a project dir of the Sessions root, e.g. a file directly in it,
+// so it belongs to no group.
+//
+// Example: NotInProjectError{Path: "/s/x.jsonl", Sessions: "/s"}.
+type NotInProjectError struct {
+	Path     string
+	Sessions string
+}
+
+// Error names the path and the sessions root.
+//
+// Example: `"/s/x.jsonl" is not inside a project dir of "/s"`.
+func (e NotInProjectError) Error() string {
+	return strconv.Quote(e.Path) + " is not inside a project dir of " + strconv.Quote(e.Sessions)
 }
 
 // GroupGoneError is a group that is no longer listed in its project dir; it wraps fs.ErrNotExist, so the run reads

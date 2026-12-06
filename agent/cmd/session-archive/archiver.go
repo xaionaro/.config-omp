@@ -90,22 +90,6 @@ func (e ConfigError) Error() string {
 	}
 }
 
-// UnknownValueError is a value outside its enum's constants, a programming error: Kind names the enum as messages
-// show it, Value is the value.
-//
-// Example: UnknownValueError{Kind: "replace outcome", Value: 7}.
-type UnknownValueError struct {
-	Kind  string
-	Value int
-}
-
-// Error names the enum and the value.
-//
-// Example: "unknown replace outcome 7".
-func (e UnknownValueError) Error() string {
-	return "unknown " + e.Kind + " " + strconv.Itoa(e.Value)
-}
-
 // Archiver moves omp session files from a Store's sessions root into its backup root. Validate owns its config
 // invariants; Run and every duty check them before any side effect.
 //

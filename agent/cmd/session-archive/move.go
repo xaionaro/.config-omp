@@ -188,7 +188,7 @@ func (m Mover) candidates(
 	case collisionPreserved:
 		return []string{dst}, nil
 	default:
-		return nil, UnknownValueError{Kind: "collision policy", Value: int(policy)}
+		return nil, UnknownValueError{Kind: collisionPolicyEnum, Value: int(policy)}
 	}
 }
 
@@ -331,7 +331,7 @@ func (m Mover) direct(
 	case placeLink:
 		return m.FS.Link(src, dst)
 	default:
-		return UnknownValueError{Kind: "placement", Value: int(op)}
+		return UnknownValueError{Kind: placeOpEnum, Value: int(op)}
 	}
 }
 

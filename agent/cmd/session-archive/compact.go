@@ -136,10 +136,10 @@ const (
 	//
 	// Example: NotCompactableError{Problem: parentNotKeptProblem, ID: "a1"}.
 	parentNotKeptProblem
-	// tooLargeProblem is a candidate of Size bytes, at or above compactLimit.
+	// candidateTooLargeProblem is a candidate of Size bytes, at or above compactLimit.
 	//
-	// Example: NotCompactableError{Problem: tooLargeProblem, Size: 11 << 20}.
-	tooLargeProblem
+	// Example: NotCompactableError{Problem: candidateTooLargeProblem, Size: 11 << 20}.
+	candidateTooLargeProblem
 	// notObjectProblem is an entry that is not a JSON object.
 	//
 	// Example: NotCompactableError{Problem: notObjectProblem}.
@@ -188,7 +188,7 @@ func (e NotCompactableError) Error() string {
 		return prefix + "parentId " + string(e.ParentID) + " is not a string: " + e.Err.Error()
 	case parentNotKeptProblem:
 		return prefix + "parentId " + string(e.ID) + " is not kept"
-	case tooLargeProblem:
+	case candidateTooLargeProblem:
 		return prefix + "candidate would be " + strconv.FormatInt(e.Size, 10) + " bytes, limit " +
 			strconv.Itoa(compactLimit)
 	case notObjectProblem:
@@ -517,7 +517,7 @@ func (p CompactionPlan) Write(
 	}
 	tailRest := p.Tail.Offset + p.Tail.Length
 	if size := written + p.Size - tailRest; size >= compactLimit {
-		return NotCompactableError{Problem: tooLargeProblem, Size: size}
+		return NotCompactableError{Problem: candidateTooLargeProblem, Size: size}
 	}
 	_, err := io.Copy(w, io.NewSectionReader(src, tailRest, p.Size-tailRest))
 	return err

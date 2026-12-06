@@ -623,6 +623,27 @@ func TestKeepItemError(t *testing.T) {
 	assert.Error(t, keepItemError(ctx, "x", errors.Join(fs.ErrNotExist, syscall.EACCES)), "ENOENT beside an own failure")
 	assert.ErrorAs(t, keepItemError(ctx, "x", LivenessError{Step: procfsScanStep, Err: fs.ErrNotExist}), &LivenessError{})
 	assert.Error(t, keepItemError(ctx, "x", OmpStartError{Binary: "omp", err: syscall.ENOENT}), "missing omp is an own failure")
+	assert.NoError(t, keepItemError(ctx, "x", GroupGoneError{Name: "g", Project: "/s/p"}), "a group gone is vanished")
+}
+
+func TestUsageFailure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		args  []string
+		usage bool
+	}{
+		"no subcommand":      {nil, true},
+		"unknown subcommand": {[]string{"gc"}, true},
+		"extra argument":     {[]string{"all", "x"}, true},
+		"help flag":          {[]string{"all", "-h"}, true},
+		"bad flag":           {[]string{"all", "-nope"}, false},
+	} {
+		err := run(ctx, tc.args)
+		require.Error(t, err, name)
+		assert.Equal(t, tc.usage, isUsageFailure(err), name)
+	}
+	assert.False(t, isUsageFailure(LockHeldError{}), "an own failure is not a usage failure")
 }
 
 // fakeRunner is an executable written once by TestMain, before any test forks: it sources the file "body" beside

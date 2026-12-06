@@ -86,7 +86,7 @@ func main() {
 	err := run(ctx, os.Args[1:])
 	switch {
 	case err == nil:
-	case errors.Is(err, flag.ErrHelp):
+	case isUsageFailure(err):
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	default:
@@ -224,7 +224,7 @@ func (a Archiver) runDuty(
 	case subcommandAll:
 		return a.All(ctx)
 	default:
-		return UnknownValueError{Kind: "subcommand", Value: int(cmd)}
+		return UnknownValueError{Kind: subcommandEnum, Value: int(cmd)}
 	}
 }
 
@@ -248,8 +248,8 @@ const (
 	extraArgumentsProblem
 )
 
-// UsageError is a wrong command line: Problem names it, Name and Args carry the offending input. It matches
-// flag.ErrHelp through Is, the condition main reports with exit status 2, as for -h.
+// UsageError is a wrong command line: Problem names it, Name and Args carry the offending input. main reports it,
+// like flag.ErrHelp from -h, with exit status 2.
 //
 // Example: UsageError{Problem: unknownSubcommandProblem, Name: "gc"}.
 type UsageError struct {
@@ -258,26 +258,26 @@ type UsageError struct {
 	Args    []string
 }
 
-// Error names the problem, the input and flag.ErrHelp.
+// Error names the problem and the input.
 //
-// Example: `unknown subcommand "gc", want unused, big or all: flag: help requested`.
+// Example: `unknown subcommand "gc", want unused, big or all`.
 func (e UsageError) Error() string {
-	suffix := ": " + flag.ErrHelp.Error()
 	switch e.Problem {
 	case missingSubcommandProblem:
-		return "usage: session-archive {unused|big|all} [flags]" + suffix
+		return "usage: session-archive {unused|big|all} [flags]"
 	case unknownSubcommandProblem:
-		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big or all" + suffix
+		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big or all"
 	case extraArgumentsProblem:
-		return "unexpected arguments [" + strings.Join(e.Args, " ") + "]" + suffix
+		return "unexpected arguments [" + strings.Join(e.Args, " ") + "]"
 	default:
-		return "UsageProblem(" + strconv.Itoa(int(e.Problem)) + ")" + suffix
+		return "UsageProblem(" + strconv.Itoa(int(e.Problem)) + ")"
 	}
 }
 
-// Is reports flag.ErrHelp, the condition run's contract exposes for a wrong command line.
+// isUsageFailure reports whether err is a wrong command line: a UsageError, or flag.ErrHelp from -h, after which
+// the flag package has already printed the usage text. A bad flag is neither and fails the run with exit status 1.
 //
-// Example: errors.Is(UsageError{}, flag.ErrHelp) is true.
-func (e UsageError) Is(target error) bool {
-	return target == flag.ErrHelp
+// Example: isUsageFailure(UsageError{Problem: missingSubcommandProblem}) is true.
+func isUsageFailure(err error) bool {
+	return errors.As(err, &UsageError{}) || errors.Is(err, flag.ErrHelp)
 }
