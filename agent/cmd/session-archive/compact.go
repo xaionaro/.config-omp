@@ -257,14 +257,16 @@ func retainedStart(
 		}
 	}
 	start := len(entries)
+	var named []EntryID
 	for _, e := range entries[boundary:] {
-		for _, id := range e.Kept {
-			j, ok := index[id]
-			if !ok {
-				return 0, fmt.Errorf("%w: compaction %s names missing entry %s", errNotCompactable, e.ID, id)
-			}
-			start = min(start, j)
+		named = append(named, e.Kept...)
+	}
+	for _, id := range named {
+		j, ok := index[id]
+		if !ok {
+			return 0, fmt.Errorf("%w: a compaction names missing entry %s", errNotCompactable, id)
 		}
+		start = min(start, j)
 	}
 	if start == len(entries) {
 		return 0, fmt.Errorf("%w: no compaction names a kept entry", errNotCompactable)
@@ -304,19 +306,30 @@ func scanEntries(r io.Reader) ([]entryMeta, error) {
 			Header:     rec.isSessionHeader(),
 			Summarized: rec.summarized(),
 		}
-		if rec.Type == entryCompaction {
-			for _, id := range []EntryID{rec.FirstKeptEntryID, rec.ProviderReplayThroughEntryID} {
-				if id != "" {
-					meta.Kept = append(meta.Kept, id)
-				}
-			}
-		}
+		meta.Kept = rec.keptIDs()
 		entries = append(entries, meta)
 		offset += int64(len(line))
 		if err != nil {
 			return entries, nil
 		}
 	}
+}
+
+// keptIDs returns the entry ids a compaction names as kept (firstKeptEntryId, providerReplayThroughEntryId), the set
+// ones only; other entry types name none.
+//
+// Example: {"type":"compaction","firstKeptEntryId":"9f"} names [9f].
+func (r entryRecord) keptIDs() []EntryID {
+	if r.Type != entryCompaction {
+		return nil
+	}
+	var ids []EntryID
+	for _, id := range []EntryID{r.FirstKeptEntryID, r.ProviderReplayThroughEntryID} {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // Validate checks the plan's chain: kept ids are unique and every parentId after the retained start is null or a

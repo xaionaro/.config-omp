@@ -29,7 +29,7 @@ interface ProviderContext {
     getDiscoverableProviders(): string[];
     getProviderDiscoveryState(id: string): { optional: boolean; status: string } | undefined;
     getDiscoveryProviderId(id: string): string | undefined;
-    getRuntimeDiscoveryFailures(): readonly { provider: string }[];
+    getRuntimeDiscoveryFailures?(): readonly { provider: string }[];
   };
   ui: {
     select(title: string, options: { label: string; description?: string }[], options2?: { initialIndex?: number }): Promise<string | undefined>;
@@ -109,7 +109,8 @@ async function showProviders<S extends ProviderSettings>(ctx: ProviderContext, s
         if (!configured(id) && catalogIds.has(id) && registry.getProviderDiscoveryState(id)?.optional !== false) continue;
         if (eligible(id)) ids.add(id);
       }
-      for (const failure of registry.getRuntimeDiscoveryFailures()) {
+      // Older registries do not expose failure-only providers.
+      for (const failure of registry.getRuntimeDiscoveryFailures?.() ?? []) {
         modelIds.add(failure.provider);
         ids.add(failure.provider);
       }

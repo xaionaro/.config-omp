@@ -1,9 +1,9 @@
 modelRoles:
-  default: openai-codex/gpt-6.2-sol:low
-  smol: openai-codex/gpt-6-luna:low
-  slow: openai-codex/gpt-6.2-sol:xhigh
-  advisor: anthropic/claude-opus-5-5:low
-  cross-review: anthropic/claude-opus-5-5:medium
+  default: anthropic/claude-opus-5-5:low
+  smol: anthropic/claude-haiku-5-5:low
+  slow: anthropic/claude-opus-5-5:xhigh
+  advisor: openai-codex/gpt-6.2-sol:low
+  cross-review: openai-codex/gpt-6.2-sol:medium
 modelPresets:
   claude:
     modelRoles:
@@ -36,7 +36,8 @@ task:
   softRequestBudget: 0
   agentSoftRequestBudget: {}
   agentIdleTtlMs: 3600000
-defaultThinkingLevel: medium
+  maxRecursionDepth: 10
+defaultThinkingLevel: low
 advisor:
   enabled: true
 dev:
@@ -103,11 +104,12 @@ retry:
     openai-codex/gpt-6.2-sol:
       - anthropic/claude-opus-5-5
 secrets:
-  enabled: true
+  enabled: on
 autoResume: true
 hideThinkingBlock: false
 disabledProviders:
   - opencode-zen
+  - github-copilot
 auth:
   accountPolicies:
     - provider: openai-codex

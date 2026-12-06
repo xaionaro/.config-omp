@@ -33,6 +33,11 @@
 //   - a compacted transcript's original: move the replacement into the backup, then the original back;
 //   - blobs: copy ~/tmp/backup/omp-agent/blobs/* into ~/.omp/agent/blobs/ without overwriting, keeping mtimes.
 //
+// Collision suffixes: under ~/tmp/backup/omp-agent/sessions/<rel>, a name <name>.<UTC yyyymmddThhmmssZ> is a later
+// archived version of the same path. For a compacted transcript the unsuffixed file is the full original and the
+// suffixed one its compacted replacement (moved later by unused): restore the unsuffixed original to <rel> and leave
+// the replacement in the backup.
+//
 // Dependencies: ~/.local/bin/cleanup-tmp must exclude ~/tmp/backup (moves keep old atimes, so its hourly -newerat
 // delete would remove every archive); blob preservation exists because `omp gc` sweeps blobs that nothing under the
 // sessions root references.
@@ -167,6 +172,9 @@ func run(
 	default:
 		return err
 	}
+	// releaseLock frees the run lock and joins its error into the result.
+	//
+	// Example: deferred right after AcquireRunLock succeeds.
 	defer func() {
 		_err = errors.Join(_err, lock.Release())
 	}()
@@ -184,18 +192,28 @@ func run(
 		Now:      now,
 		DryRun:   *dryRun,
 	}
+	var sweepErr error
 	if !a.DryRun {
-		if err := a.SweepStale(ctx); err != nil {
-			return err
-		}
+		sweepErr = a.SweepStale(ctx)
 	}
+	return errors.Join(sweepErr, a.runDuty(ctx, cmd, *minAge))
+}
+
+// runDuty runs the subcommand's duty.
+//
+// Example: err := a.runDuty(ctx, subcommandAll, defaultMinAge).
+func (a Archiver) runDuty(
+	ctx context.Context,
+	cmd subcommand,
+	minAge time.Duration,
+) error {
 	switch cmd {
 	case subcommandUnused:
-		return a.Unused(ctx, *minAge)
+		return a.Unused(ctx, minAge)
 	case subcommandBig:
 		return a.Big(ctx)
 	case subcommandAll:
-		return a.All(ctx, *minAge)
+		return a.All(ctx, minAge)
 	default:
 		return fmt.Errorf("unknown subcommand %d", cmd)
 	}

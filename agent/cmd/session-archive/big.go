@@ -25,10 +25,10 @@ const (
 	// Example: a transcript written 2 minutes ago is left alone.
 	activeWindow = 5 * time.Minute
 
-	// candidateMarker is in the name of every candidate temp file `big` writes beside a transcript.
+	// candidateInfix and candidateSuffix frame the random part of a candidate temp file name.
 	//
 	// Example: ".x.jsonl.session-archive-123.tmp".
-	candidateMarker = ".session-archive-"
+	candidateInfix = ".session-archive-"
 
 	// candidateSuffix ends every candidate temp file name.
 	//
@@ -46,6 +46,22 @@ const (
 	shrinkBackupSuffix = ".bak"
 )
 
+// candidatePattern is the one owner of candidate temp names: os.CreateTemp pattern for transcript base, and the
+// filepath.Match pattern (base "*") that the stale sweep recognizes.
+//
+// Example: candidatePattern("x.jsonl") is ".x.jsonl.session-archive-*.tmp".
+func candidatePattern(base string) string {
+	return "." + base + candidateInfix + "*" + candidateSuffix
+}
+
+// isCandidateName reports whether name is a candidate temp file name.
+//
+// Example: isCandidateName(".x.jsonl.session-archive-1.tmp") is true.
+func isCandidateName(name string) bool {
+	ok, err := filepath.Match(candidatePattern("*"), name)
+	return err == nil && ok
+}
+
 // bigKind is what `big` does with an oversized file.
 //
 // Example: bigTranscript files get a compacted replacement when possible.
@@ -60,6 +76,26 @@ const (
 	//
 	// Example: "<project>/<stem>.jsonl.shrink-1.bak".
 	bigShrinkBackup
+)
+
+// replaceOutcome is the result of trying to replace a transcript with a verified candidate.
+//
+// Example: replaceMoveOnly when the gate rejects the candidate.
+type replaceOutcome int
+
+const (
+	// replaceDone means the candidate replaced the transcript.
+	//
+	// Example: the original now lies in the backup.
+	replaceDone replaceOutcome = iota
+	// replaceSkipped means the transcript turned live or changed; it is left for the next run.
+	//
+	// Example: a resume started during the gate.
+	replaceSkipped
+	// replaceMoveOnly means the candidate was rejected (structure or gate verdict); the transcript is moved instead.
+	//
+	// Example: omp resumes the candidate differently.
+	replaceMoveOnly
 )
 
 // bigTarget is one oversized file found by `big`.
@@ -96,14 +132,15 @@ func snapshotOf(path string) (fileSnapshot, error) {
 }
 
 // Big archives every oversized transcript and shrink backup under the sessions root. A transcript that is not live
-// is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to the backup root; when no
-// verified candidate exists it is only moved. A liveness failure returns at once.
+// is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to the backup root; when its
+// candidate is rejected it is only moved. A liveness failure returns at once; an unreadable subtree is skipped.
 //
 // Example: err := a.Big(ctx).
 func (a Archiver) Big(ctx context.Context) error {
 	logger.Infof(ctx, "big: scanning %q", a.Store.Sessions)
 	finder := bigTargetFinder{root: a.Store.Sessions}
 	errs := []error{filepath.WalkDir(a.Store.Sessions, finder.visit)}
+	errs = append(errs, finder.errs...)
 	for _, t := range finder.targets {
 		err := a.archiveBig(ctx, t)
 		switch {
@@ -121,15 +158,17 @@ func (a Archiver) Big(ctx context.Context) error {
 }
 
 // bigTargetFinder collects regular files larger than bigLimit inside project dirs that are transcripts or shrink
-// backups; other files, such as a large non-transcript .jsonl, are ignored.
+// backups; other files, such as a large non-transcript .jsonl, are ignored. Unreadable entries are recorded and
+// skipped.
 //
 // Example: filepath.WalkDir(root, f.visit).
 type bigTargetFinder struct {
 	root    string
 	targets []bigTarget
+	errs    []error
 }
 
-// visit is the finder's WalkDir visitor; paths vanishing mid-walk are skipped.
+// visit is the finder's WalkDir visitor; vanished paths are skipped silently, unreadable ones recorded and skipped.
 //
 // Example: filepath.WalkDir(root, f.visit).
 func (f *bigTargetFinder) visit(
@@ -137,23 +176,15 @@ func (f *bigTargetFinder) visit(
 	d fs.DirEntry,
 	err error,
 ) error {
-	switch {
-	case err == nil:
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	default:
-		return err
+	if err != nil {
+		return f.skip(path, d, err)
 	}
 	if !d.Type().IsRegular() || filepath.Dir(path) == f.root {
 		return nil
 	}
 	info, err := d.Info()
-	switch {
-	case err == nil:
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	default:
-		return err
+	if err != nil {
+		return f.skip(path, d, err)
 	}
 	if info.Size() <= bigLimit {
 		return nil
@@ -163,15 +194,35 @@ func (f *bigTargetFinder) visit(
 		return nil
 	}
 	id, err := readTranscriptID(path)
-	switch {
-	case err == nil:
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	default:
-		return err
+	if err != nil {
+		return f.skip(path, d, err)
 	}
 	if id != "" {
 		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigTranscript})
+	}
+	return nil
+}
+
+// skip records err for path (unless it vanished) and tells WalkDir to continue past it.
+//
+// Example: return f.skip(path, d, err).
+func (f *bigTargetFinder) skip(
+	path string,
+	d fs.DirEntry,
+	err error,
+) error {
+	if !errors.Is(err, fs.ErrNotExist) {
+		f.errs = append(f.errs, fmt.Errorf("scanning %q: %w", path, err))
+	}
+	return skipEntry(d)
+}
+
+// skipEntry is the WalkDir result that skips d and continues: SkipDir for a directory, nil otherwise.
+//
+// Example: return skipEntry(d).
+func skipEntry(d fs.DirEntry) error {
+	if d != nil && d.IsDir() {
+		return fs.SkipDir
 	}
 	return nil
 }
@@ -214,44 +265,68 @@ func (a Archiver) archiveBig(
 
 	switch t.Kind {
 	case bigShrinkBackup:
+		return a.moveBig(ctx, t, s0, backup)
 	case bigTranscript:
-		replaced, err := a.tryReplace(ctx, t, s0, backup)
-		if err != nil || replaced {
-			return err
-		}
 	default:
 		return fmt.Errorf("unknown big target kind %d", t.Kind)
 	}
-	return a.moveBig(ctx, t, s0, backup)
+	outcome, err := a.tryReplace(ctx, t, s0, backup)
+	if err != nil {
+		return err
+	}
+	switch outcome {
+	case replaceDone, replaceSkipped:
+		return nil
+	case replaceMoveOnly:
+		return a.moveBig(ctx, t, s0, backup)
+	default:
+		return fmt.Errorf("unknown replace outcome %d", outcome)
+	}
 }
 
-// tryReplace builds the transcript's candidate, runs the omp gate on it and publishes it; it reports false with no
-// error when there is no verified candidate, so the caller moves the file instead.
+// tryReplace builds the transcript's candidate, runs the omp gate on it and publishes it. A rejected candidate
+// (errNotCompactable or the gate's verdict) yields replaceMoveOnly; any other failure is an error and the item waits
+// for the next run.
 //
-// Example: replaced, err := a.tryReplace(ctx, t, s0, backup).
+// Example: outcome, err := a.tryReplace(ctx, t, s0, backup).
 func (a Archiver) tryReplace(
 	ctx context.Context,
 	t bigTarget,
 	s0 fileSnapshot,
 	backup string,
-) (bool, error) {
+) (replaceOutcome, error) {
 	candidate, err := buildCandidate(t.Path)
 	switch {
 	case err == nil:
-	case errors.Is(err, fs.ErrNotExist):
-		return false, err
-	default:
+	case errors.Is(err, errNotCompactable):
 		logger.Warnf(ctx, "no replacement for %s, moving it only: %v", t.Path, err)
-		return false, nil
+		return replaceMoveOnly, nil
+	default:
+		return 0, err
 	}
-	if err := a.Verifier.Verify(ctx, t.Path, candidate); err != nil {
-		logger.Warnf(ctx, "no replacement for %s, moving it only: resume verification: %v", t.Path, err)
-		return false, os.Remove(candidate)
+	err = a.Verifier.Verify(ctx, t.Path, candidate)
+	switch {
+	case err == nil:
+		return a.publishCandidate(ctx, t, s0, candidate, backup)
+	case errors.Is(err, errGateRejected):
+		logger.Warnf(ctx, "no replacement for %s, moving it only: %v", t.Path, err)
+		return replaceMoveOnly, removeCandidateOn(nil, candidate)
+	default:
+		return 0, removeCandidateOn(err, candidate)
 	}
-	return true, a.publishCandidate(ctx, t, s0, candidate, backup)
 }
 
-// moveBig moves t to backup after re-checking it and preserving its blobs.
+// removeCandidateOn removes candidate and joins any removal error to err.
+//
+// Example: return 0, removeCandidateOn(err, candidate).
+func removeCandidateOn(
+	err error,
+	candidate string,
+) error {
+	return errors.Join(err, os.Remove(candidate))
+}
+
+// moveBig preserves t's blobs, makes the final liveness/unchanged check and moves t to backup at once.
 //
 // Example: err := a.moveBig(ctx, t, s0, backup).
 func (a Archiver) moveBig(
@@ -260,12 +335,12 @@ func (a Archiver) moveBig(
 	s0 fileSnapshot,
 	backup string,
 ) error {
-	ok, err := a.unchangedAndNotLive(ctx, t, s0)
-	if err != nil || !ok {
-		return err
-	}
 	n, err := a.preserveBlobs(ctx, []string{t.Path})
 	if err != nil {
+		return err
+	}
+	ok, err := a.unchangedAndNotLive(ctx, t, s0)
+	if err != nil || !ok {
 		return err
 	}
 	dst, err := a.Mover.Move(t.Path, backup, collisionSuffix)
@@ -302,8 +377,8 @@ func (a Archiver) bigLive(
 	}
 }
 
-// unchangedAndNotLive re-checks, right before publishing, that t still matches s0 and is not live; when it does not
-// hold, the file is skipped this run.
+// unchangedAndNotLive is the final check right before placement: t still matches s0 and is not live; when it does
+// not hold, the file is skipped this run.
 //
 // Example: ok, err := a.unchangedAndNotLive(ctx, t, s0).
 func (a Archiver) unchangedAndNotLive(
@@ -331,7 +406,8 @@ func (a Archiver) unchangedAndNotLive(
 }
 
 // buildCandidate writes the tail-keep compaction of transcript path into a new temp file beside it, with the
-// original's permission bits and mtime, fsynced; it returns the temp path and removes the temp file on failure.
+// original's permission bits, fsynced; it keeps its creation mtime until publish so the stale sweep's age test
+// protects it. It returns the temp path and removes the temp file on failure.
 //
 // Example: candidate, err := buildCandidate("/s/p/x.jsonl").
 func buildCandidate(path string) (_ string, _err error) {
@@ -339,23 +415,15 @@ func buildCandidate(path string) (_ string, _err error) {
 	if err != nil {
 		return "", err
 	}
-	defer func() {
-		_err = errors.Join(_err, src.Close())
-	}()
+	defer closeJoin(&_err, src)
 	info, err := src.Stat()
 	if err != nil {
 		return "", err
 	}
-
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+candidateMarker+"*"+candidateSuffix)
+	tmp, err := os.CreateTemp(filepath.Dir(path), candidatePattern(filepath.Base(path)))
 	if err != nil {
 		return "", err
 	}
-	defer func() {
-		if _err != nil {
-			_err = errors.Join(_err, os.Remove(tmp.Name()))
-		}
-	}()
 	err = writeCandidate(src, tmp)
 	if err == nil {
 		err = tmp.Chmod(info.Mode().Perm())
@@ -364,57 +432,52 @@ func buildCandidate(path string) (_ string, _err error) {
 		err = tmp.Sync()
 	}
 	if err = errors.Join(err, tmp.Close()); err != nil {
-		return "", err
-	}
-	if err := os.Chtimes(tmp.Name(), time.Time{}, info.ModTime()); err != nil {
-		return "", err
+		return "", removeCandidateOn(err, tmp.Name())
 	}
 	return tmp.Name(), nil
 }
 
-// publishCandidate replaces transcript t with verified candidate after re-checking it: the original's blobs are
-// preserved, the original inode is linked (no-clobber) at backup, then candidate is renamed over the original path.
-// The candidate is removed when the publish does not happen.
+// publishCandidate replaces transcript t with verified candidate: preserve the original's blobs, make the final
+// check, then link the original inode (no-clobber) at backup, give the candidate S0's mtime and rename it over the
+// original path. The candidate is removed when the publish does not happen.
 //
-// Example: err := a.publishCandidate(ctx, t, s0, "/s/p/.x.jsonl.session-archive-1.tmp", "/b/sessions/p/x.jsonl").
+// Example: outcome, err := a.publishCandidate(ctx, t, s0, "/s/p/.x.jsonl.session-archive-1.tmp", "/b/sessions/p/x.jsonl").
 func (a Archiver) publishCandidate(
 	ctx context.Context,
 	t bigTarget,
 	s0 fileSnapshot,
 	candidate string,
 	backup string,
-) (_err error) {
-	published := false
-	defer func() {
-		if !published {
-			_err = errors.Join(_err, os.Remove(candidate))
-		}
-	}()
-
-	ok, err := a.unchangedAndNotLive(ctx, t, s0)
-	if err != nil || !ok {
-		return err
-	}
+) (replaceOutcome, error) {
 	n, err := a.preserveBlobs(ctx, []string{t.Path})
 	if err != nil {
-		return err
+		return 0, removeCandidateOn(err, candidate)
+	}
+	ok, err := a.unchangedAndNotLive(ctx, t, s0)
+	if err != nil {
+		return 0, removeCandidateOn(err, candidate)
+	}
+	if !ok {
+		return replaceSkipped, removeCandidateOn(nil, candidate)
 	}
 	dst, err := a.Mover.Link(t.Path, backup, collisionSuffix)
 	if err != nil {
-		return err
+		return 0, removeCandidateOn(err, candidate)
+	}
+	if err := os.Chtimes(candidate, time.Time{}, s0.MTime); err != nil {
+		return 0, removeCandidateOn(err, candidate)
 	}
 	if err := os.Rename(candidate, t.Path); err != nil {
-		return err
+		return 0, removeCandidateOn(err, candidate)
 	}
-	published = true
 	if err := syncDir(filepath.Dir(t.Path)); err != nil {
-		return err
+		return 0, err
 	}
 	info, err := os.Stat(t.Path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	logger.Infof(ctx, "replaced %s (%d -> %d bytes), original at %s, preserved %d blob names", t.Path, s0.Size,
 		info.Size(), dst, n)
-	return nil
+	return replaceDone, nil
 }

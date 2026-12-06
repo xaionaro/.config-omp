@@ -329,44 +329,60 @@ func TestAllRunsBigAfterUnusedError(t *testing.T) {
 
 func TestPlacement(t *testing.T) {
 	t.Parallel()
+	dir := t.TempDir()
+	m := Mover{FS: osFileSystem{}, RunTime: testNow, Scratch: filepath.Join(dir, "scratch")}
+	src := filepath.Join(dir, "src")
+	require.NoError(t, os.WriteFile(src, []byte("new"), 0o640))
+	dst := filepath.Join(dir, "b", "x")
+	require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o700))
+	require.NoError(t, os.WriteFile(dst, []byte("first"), 0o600))
+
+	got, err := m.Move(src, dst, collisionSuffix)
+	require.NoError(t, err)
+	assert.Equal(t, dst+".20261206T120000Z", got)
+	assertContent(t, dst, "first")
+	assertContent(t, got, "new")
+	assert.NoFileExists(t, src)
+
+	require.NoError(t, os.WriteFile(src, []byte("third"), 0o640))
+	_, err = m.Move(src, dst, collisionSuffix)
+	require.ErrorIs(t, err, fs.ErrExist, "both names taken")
+	assertContent(t, src, "third")
+	assertContent(t, got, "new")
+
+	exdev := Mover{FS: exdevFS{}, RunTime: testNow, Scratch: m.Scratch}
+	_, err = exdev.Move(src, filepath.Join(dir, "b", "y"), collisionSuffix)
+	require.ErrorIs(t, err, syscall.EXDEV, "session moves never copy across filesystems")
+	assertContent(t, src, "third")
+	assert.NoFileExists(t, filepath.Join(dir, "b", "y"))
+}
+
+func TestBlobLinkPreserved(t *testing.T) {
+	t.Parallel()
 	for name, fsys := range map[string]FileSystem{"same filesystem": osFileSystem{}, "EXDEV copy": exdevFS{}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			m := Mover{FS: fsys, RunTime: testNow, Scratch: filepath.Join(dir, "scratch")}
-			src := filepath.Join(dir, "src")
-			require.NoError(t, os.WriteFile(src, []byte("new"), 0o640))
-			dst := filepath.Join(dir, "b", "x")
-			require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o700))
-			require.NoError(t, os.WriteFile(dst, []byte("first"), 0o600))
+			blob := filepath.Join(dir, hexSum("blob"))
+			require.NoError(t, os.WriteFile(blob, []byte("blob"), 0o640))
+			dst := filepath.Join(dir, "b", hexSum("blob"))
 
-			got, err := m.Move(src, dst, collisionSuffix)
+			got, err := m.Link(blob, dst, collisionPreserved)
 			require.NoError(t, err)
-			assert.Equal(t, dst+".20261206T120000Z", got)
-			assertContent(t, dst, "first")
-			assertContent(t, got, "new")
-			assert.NoFileExists(t, src)
+			assert.Equal(t, dst, got)
+			assertContent(t, dst, "blob")
+			assert.FileExists(t, blob, "link keeps the source")
 
-			require.NoError(t, os.WriteFile(src, []byte("third"), 0o640))
-			_, err = m.Move(src, dst, collisionSuffix)
-			require.ErrorIs(t, err, fs.ErrExist, "both names taken")
-			assertContent(t, src, "third")
-			assertContent(t, got, "new")
+			got, err = m.Link(blob, dst, collisionPreserved)
+			require.NoError(t, err, "an existing destination is already preserved")
+			assert.Equal(t, dst, got)
+			assert.NoFileExists(t, dst+".20261206T120000Z", "no new name")
 			leftovers, err := os.ReadDir(m.Scratch)
 			if !errors.Is(err, fs.ErrNotExist) {
 				require.NoError(t, err)
 			}
 			assert.Empty(t, leftovers, "no temp left")
-
-			blob := filepath.Join(dir, hexSum("third"))
-			require.NoError(t, os.WriteFile(blob, []byte("third"), 0o640))
-			kept := filepath.Join(dir, "b", hexSum("third"))
-			require.NoError(t, os.WriteFile(kept, []byte("third"), 0o600))
-			got, err = m.Link(blob, kept, collisionPreserved)
-			require.NoError(t, err)
-			assert.Equal(t, kept, got)
-			assert.NoFileExists(t, kept+".20261206T120000Z", "no new name")
-			assert.FileExists(t, blob, "link keeps the source")
 		})
 	}
 }
@@ -380,6 +396,200 @@ func TestExdevBlobCopyChecksHash(t *testing.T) {
 	_, err := m.Link(src, filepath.Join(dir, "b", hexSum("real")), collisionPreserved)
 	require.Error(t, err)
 	assert.NoFileExists(t, filepath.Join(dir, "b", hexSum("real")))
+}
+
+func TestMirrorMerge(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.write(t, "p/x.jsonl", header("X"), old)
+	e.sparse(t, "p/x/Worker.jsonl", header("X-SUB"), bigLimit+1, old)
+	e.write(t, "p/x/Worker.md", "notes", old)
+	e.write(t, "p/x/Other.md", "other", old)
+	require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, "p/x"), old, old))
+	a := e.archiver(t, fakeLeases{}, nil, false)
+
+	require.NoError(t, a.Big(e.ctx()))
+	mirror := filepath.Join(e.Backup, sessionsDirName, "p/x")
+	assert.FileExists(t, filepath.Join(mirror, "Worker.jsonl"))
+	require.NoError(t, os.WriteFile(filepath.Join(mirror, "Other.md"), []byte("earlier"), 0o600))
+	require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, "p/x"), old, old))
+
+	require.NoError(t, a.Unused(e.ctx(), defaultMinAge))
+
+	assert.NoDirExists(t, filepath.Join(e.Sessions, "p/x"), "source dir merged away")
+	assert.FileExists(t, filepath.Join(mirror, "Worker.md"))
+	assertContent(t, filepath.Join(mirror, "Other.md"), "earlier")
+	assertContent(t, filepath.Join(mirror, "Other.md.20261206T120000Z"), "other")
+	assert.NoDirExists(t, mirror+".20261206T120000Z", "the mirror is not split")
+	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/x.jsonl"))
+	info, err := os.Stat(mirror)
+	require.NoError(t, err)
+	assert.True(t, info.ModTime().Equal(old), "merged dir takes the source dir's mtime")
+}
+
+// openOnLinkFS opens Target (making it live) when a blob is linked, i.e. during blob preservation.
+type openOnLinkFS struct {
+	Target string
+	Opened *[]*os.File
+}
+
+func (f openOnLinkFS) RenameNoReplace(src, dst string) error {
+	return osFileSystem{}.RenameNoReplace(src, dst)
+}
+
+func (f openOnLinkFS) Link(src, dst string) error {
+	if _, ok := blobNameHash(filepath.Base(dst)); ok {
+		h, err := os.Open(f.Target)
+		if err != nil {
+			return err
+		}
+		*f.Opened = append(*f.Opened, h)
+	}
+	return osFileSystem{}.Link(src, dst)
+}
+
+func TestLiveDuringPreservation(t *testing.T) {
+	t.Parallel()
+	cases := map[string]func(t *testing.T, e *testEnv, ref string) string{
+		"unused": func(t *testing.T, e *testEnv, ref string) string {
+			e.group(t, "x", old, ref)
+			return filepath.Join(e.Sessions, "p/x.jsonl")
+		},
+		"big move-only": func(t *testing.T, e *testEnv, ref string) string {
+			return e.sparse(t, "q/big.jsonl", header("BIG")+ref, bigLimit+1, old)
+		},
+		"big replacement": func(t *testing.T, e *testEnv, ref string) string {
+			return writeBigJournal(t, e, "q/big.jsonl", "blob:sha256:"+strings.TrimSuffix(strings.TrimPrefix(ref, `{"content":"blob:sha256:`), "\"}\n")+" ")
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			h := e.storeBlob(t, "image")
+			target := setup(t, e, `{"content":"blob:sha256:`+h+`"}`+"\n")
+			before, err := os.Stat(target)
+			require.NoError(t, err)
+			var opened []*os.File
+			t.Cleanup(func() {
+				for _, f := range opened {
+					_ = f.Close()
+				}
+			})
+			a := e.archiver(t, fakeLeases{}, nil, false)
+			a.Mover.FS = openOnLinkFS{Target: target, Opened: &opened}
+
+			require.NoError(t, a.All(e.ctx(), defaultMinAge))
+
+			require.NotEmpty(t, opened, "the item turned live during preservation")
+			after, err := os.Stat(target)
+			require.NoError(t, err, "neither moved")
+			assert.Equal(t, before.Size(), after.Size(), "nor replaced")
+			assert.NoDirExists(t, filepath.Join(e.Backup, sessionsDirName))
+		})
+	}
+}
+
+func TestUnreadableSubtreeStaysLocal(t *testing.T) {
+	e := newEnv(t)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	bad := filepath.Join(e.Sessions, "a-bad")
+	require.NoError(t, os.MkdirAll(filepath.Join(bad, "inner"), 0o700))
+	require.NoError(t, os.Chmod(bad, 0))
+	t.Cleanup(func() { _ = os.Chmod(bad, 0o700) })
+	e.write(t, "p/notes.txt", "n", old)
+	e.sparse(t, "q/.shrink/x.jsonl.shrink-1.bak", "x", bigLimit+1, old)
+
+	err := run(e.ctx(), []string{"all", "-agent-dir", e.AgentDir, "-backup", e.Backup})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errLivenessUnknown)
+	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/notes.txt"), "unused still moved")
+	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "q/.shrink/x.jsonl.shrink-1.bak"), "big still archived")
+}
+
+func TestOwnErrorsFailTheItem(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		verifyErr error
+		moved     bool
+	}{
+		"own error":      {errors.New("scratch dir unwritable"), false},
+		"gate rejection": {fmt.Errorf("%w: differs", errGateRejected), true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			path := writeBigJournal(t, e, "p/big.jsonl", "")
+			before, err := os.Stat(path)
+			require.NoError(t, err)
+
+			err = e.archiver(t, fakeLeases{}, tc.verifyErr, false).Big(e.ctx())
+
+			if tc.moved {
+				require.NoError(t, err)
+				assert.NoFileExists(t, path)
+				assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/big.jsonl"))
+				return
+			}
+			require.Error(t, err)
+			after, err := os.Stat(path)
+			require.NoError(t, err)
+			assert.Equal(t, before.Size(), after.Size(), "neither moved nor replaced")
+			assert.Equal(t, []string{".", "p", "p/big.jsonl"}, tree(t, e.Sessions), "candidate removed")
+		})
+	}
+}
+
+// fakeOmpScript answers the gate's two requests; data is [1] for the first copy (original) and dataCand otherwise.
+func fakeOmpScript(t *testing.T, dataCand string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "omp")
+	script := `#!/bin/sh
+data='` + dataCand + `'
+case "$*" in *"/0.jsonl"*) data='[1]';; esac
+read a; read b
+echo '{"type":"response","id":"1","success":true,"data":'"$data"'}'
+echo '{"type":"response","id":"2","success":true,"data":'"$data"'}'
+cat >/dev/null
+`
+	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
+	return path
+}
+
+func TestGateVerdict(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	orig := filepath.Join(dir, "orig.jsonl")
+	require.NoError(t, os.WriteFile(orig, []byte("x\n"), 0o600))
+	for name, tc := range map[string]struct {
+		data string
+		pass bool
+	}{
+		"equal array":      {"[1]", true},
+		"differing array":  {"[2]", false},
+		"differing string": {`"s"`, false},
+		"object vs array":  {`{"a":1}`, false},
+	} {
+		v := OmpResumeVerifier{Binary: fakeOmpScript(t, tc.data), Scratch: filepath.Join(dir, "scratch")}
+		err := v.Verify(context.Background(), orig, orig)
+		if tc.pass {
+			require.NoError(t, err, name)
+			continue
+		}
+		require.ErrorIs(t, err, errGateRejected, name)
+	}
+	failing := filepath.Join(dir, "failing")
+	require.NoError(t, os.WriteFile(failing, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+	err := OmpResumeVerifier{Binary: failing, Scratch: filepath.Join(dir, "scratch")}.Verify(context.Background(), orig, orig)
+	require.ErrorIs(t, err, errGateRejected, "omp failing is the gate's verdict")
+}
+
+func TestBackupOnAnotherFilesystemRefused(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	_, err := NewStore(e.AgentDir, "/proc/session-archive-test/backup")
+	require.Error(t, err)
 }
 
 func assertContent(t *testing.T, path string, want string) {
@@ -483,7 +693,7 @@ func TestBigReplacesOnlyVerifiedCandidate(t *testing.T) {
 		replacement bool
 	}{
 		"gate match":    {nil, true},
-		"gate mismatch": {errors.New("differs"), false},
+		"gate mismatch": {fmt.Errorf("%w: differs", errGateRejected), false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

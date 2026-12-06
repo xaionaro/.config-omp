@@ -47,8 +47,8 @@ func (a Archiver) Unused(
 	return errors.Join(errs...)
 }
 
-// archiveUnusedGroup moves g's members in move order when g is idle since cutoff and not live, after preserving the
-// blobs they reference.
+// archiveUnusedGroup moves g when it is idle since cutoff and not live. Order: age filter, preserve the group's
+// blobs, re-list the group, then the final check (still idle, not live) and at once the move of every member.
 //
 // Example: err := a.archiveUnusedGroup(ctx, g, now.Add(-defaultMinAge)).
 func (a Archiver) archiveUnusedGroup(
@@ -63,23 +63,19 @@ func (a Archiver) archiveUnusedGroup(
 	if !newestModTime(entries).Before(cutoff) {
 		return nil
 	}
-	why, err := a.Live.GroupLive(ctx, entries)
-	if err != nil {
-		return err
-	}
-	if why != "" {
-		logger.Infof(ctx, "skip live %v: %s", g.Members, why)
-		return nil
-	}
 	n, err := a.preserveBlobs(ctx, g.Members)
 	if err != nil {
 		return err
 	}
+	final, ok, err := a.idleAndNotLive(ctx, g.Key, cutoff)
+	if err != nil || !ok {
+		return err
+	}
 	if a.DryRun {
-		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", g.Members, a.Store.Backup, n)
+		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", final.Members, a.Store.Backup, n)
 		return nil
 	}
-	for _, src := range g.Members {
+	for _, src := range final.Members {
 		dst, err := a.Store.SessionBackupPath(src)
 		if err != nil {
 			return err
@@ -89,6 +85,42 @@ func (a Archiver) archiveUnusedGroup(
 		}
 		logger.Infof(ctx, "moved %s -> %s", src, dst)
 	}
-	logger.Infof(ctx, "preserved %d blob names for %v", n, g.Members)
+	logger.Infof(ctx, "preserved %d blob names for %v", n, final.Members)
 	return nil
+}
+
+// idleAndNotLive is unused's final check right before the move: it re-lists the group with key and reports it when
+// it is still idle before cutoff and not live.
+//
+// Example: g, ok, err := a.idleAndNotLive(ctx, key, cutoff).
+func (a Archiver) idleAndNotLive(
+	ctx context.Context,
+	key GroupKey,
+	cutoff time.Time,
+) (Group, bool, error) {
+	groups, err := listProjectGroups(key.Project, &key)
+	if err != nil {
+		return Group{}, false, err
+	}
+	if len(groups) != 1 {
+		return Group{}, false, fmt.Errorf("group %s/%s: %w", key.Project, key.Name, fs.ErrNotExist)
+	}
+	g := groups[0]
+	entries, err := g.Entries()
+	if err != nil {
+		return Group{}, false, err
+	}
+	if !newestModTime(entries).Before(cutoff) {
+		logger.Infof(ctx, "changed during the run, skipped %v", g.Members)
+		return Group{}, false, nil
+	}
+	why, err := a.Live.GroupLive(ctx, entries)
+	if err != nil {
+		return Group{}, false, err
+	}
+	if why != "" {
+		logger.Infof(ctx, "skip live %v: %s", g.Members, why)
+		return Group{}, false, nil
+	}
+	return g, true, nil
 }

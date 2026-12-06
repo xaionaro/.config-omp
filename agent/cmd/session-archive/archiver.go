@@ -3,10 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -94,13 +94,12 @@ func (s *staleSweeper) visitCandidate(
 	switch {
 	case err == nil:
 	case errors.Is(err, fs.ErrNotExist):
-		return nil
+		return skipEntry(d)
 	default:
-		return err
+		s.errs = append(s.errs, fmt.Errorf("sweeping %q: %w", path, err))
+		return skipEntry(d)
 	}
-	name := d.Name()
-	if !d.Type().IsRegular() || !strings.HasPrefix(name, ".") || !strings.Contains(name, candidateMarker) ||
-		!strings.HasSuffix(name, candidateSuffix) {
+	if !d.Type().IsRegular() || !isCandidateName(d.Name()) {
 		return nil
 	}
 	s.removeIfStale(path, d)

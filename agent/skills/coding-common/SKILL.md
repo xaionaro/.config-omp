@@ -14,7 +14,7 @@ Achieve all applicable goals; this order governs conflicts, scheduling, and incr
 1. It works.
 2. The design is correct.
 3. High code quality.
-4. Secure (some projects do not require security at all).
+4. Secure (but some projects do not require security at all).
 5. Reliable.
 6. Observable.
 7. Scalable, when applicable.

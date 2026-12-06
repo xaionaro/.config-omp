@@ -35,29 +35,57 @@ var blobNamePattern = regexp.MustCompile(`^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z
 // Example: BlobHash("0027471026...").
 type BlobHash string
 
+// blobNameHash returns the hash a blob-store name carries; it is the only parser of blob names.
+//
+// Example: blobNameHash("<h>.png") is (<h>, true); blobNameHash("notes") is ("", false).
+func blobNameHash(name string) (BlobHash, bool) {
+	m := blobNamePattern.FindStringSubmatch(name)
+	if m == nil {
+		return "", false
+	}
+	return BlobHash(m[1]), true
+}
+
 // blobRefs returns every blob hash referenced by regular files among paths' trees, streaming each file line by line.
 //
 // Example: refs, err := blobRefs([]string{"/s/p/x.jsonl", "/s/p/x"}).
 func blobRefs(paths []string) (map[BlobHash]struct{}, error) {
 	refs := map[BlobHash]struct{}{}
 	for _, root := range paths {
-		var c entryCollector
-		if err := filepath.WalkDir(root, c.visit); err != nil {
+		if err := addTreeBlobRefs(root, refs); err != nil {
 			return nil, err
-		}
-		for _, e := range c.entries {
-			if !e.Info.Mode().IsRegular() {
-				continue
-			}
-			if err := addFileBlobRefs(e.Path, refs); err != nil {
-				return nil, err
-			}
 		}
 	}
 	return refs, nil
 }
 
+// addTreeBlobRefs adds the blob hashes referenced by every regular file in root's tree to refs.
+//
+// Example: err := addTreeBlobRefs("/s/p/x", refs).
+func addTreeBlobRefs(
+	root string,
+	refs map[BlobHash]struct{},
+) error {
+	var c entryCollector
+	if err := filepath.WalkDir(root, c.visit); err != nil {
+		return err
+	}
+	for _, e := range c.entries {
+		if !e.Info.Mode().IsRegular() {
+			continue
+		}
+		if err := addFileBlobRefs(e.Path, refs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // addFileBlobRefs adds the blob hashes referenced in file path to refs.
+//
+// TODO: a line is read whole, so a newline-less file loads entirely into memory, and the scan runs about 13 MB/s;
+// switch to a chunked scan with a `blob:sha256:` overlap and a byte pre-filter if a session file or transcript line
+// exceeds 64 MiB or a unit memory peak is traced to this scan.
 //
 // Example: err := addFileBlobRefs("/s/p/x.jsonl", refs).
 func addFileBlobRefs(
@@ -68,9 +96,7 @@ func addFileBlobRefs(
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_err = errors.Join(_err, f.Close())
-	}()
+	defer closeJoin(&_err, f)
 	br := bufio.NewReaderSize(f, lineReadBuffer)
 	for {
 		line, err := br.ReadBytes('\n')
@@ -101,11 +127,11 @@ func blobStoreNames(blobs string) (map[BlobHash][]string, error) {
 	}
 	names := map[BlobHash][]string{}
 	for _, e := range entries {
-		m := blobNamePattern.FindStringSubmatch(e.Name())
-		if m == nil || !e.Type().IsRegular() {
+		h, ok := blobNameHash(e.Name())
+		if !ok || !e.Type().IsRegular() {
 			continue
 		}
-		names[BlobHash(m[1])] = append(names[BlobHash(m[1])], e.Name())
+		names[h] = append(names[h], e.Name())
 	}
 	for h := range names {
 		slices.Sort(names[h])

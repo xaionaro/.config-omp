@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,9 +11,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -89,7 +92,49 @@ func NewStore(
 			return Store{}, fmt.Errorf("backup root %q and %q contain each other", s.Backup, dir)
 		}
 	}
+	same, err := sameFilesystem(s.Sessions, s.Backup)
+	if err != nil {
+		return Store{}, err
+	}
+	if !same {
+		return Store{}, fmt.Errorf("backup root %q is not on the sessions root's filesystem %q; session moves must stay atomic renames",
+			s.Backup, s.Sessions)
+	}
 	return s, nil
+}
+
+// sameFilesystem reports whether path and maybeMissing (judged by its longest existing prefix) share a device.
+//
+// Example: same, err := sameFilesystem(s.Sessions, s.Backup).
+func sameFilesystem(
+	path string,
+	maybeMissing string,
+) (bool, error) {
+	a, err := deviceOf(path)
+	if err != nil {
+		return false, err
+	}
+	for cur := maybeMissing; ; cur = filepath.Dir(cur) {
+		b, err := deviceOf(cur)
+		switch {
+		case err == nil:
+			return a == b, nil
+		case errors.Is(err, fs.ErrNotExist) && cur != filepath.Dir(cur):
+		default:
+			return false, err
+		}
+	}
+}
+
+// deviceOf returns the st_dev of path.
+//
+// Example: dev, err := deviceOf("/mnt/nvme0n1/home/u/tmp").
+func deviceOf(path string) (uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return 0, &fs.PathError{Op: "stat", Path: path, Err: err}
+	}
+	return st.Dev, nil
 }
 
 // resolveExisting returns path absolute with symlinks resolved; path must exist.
@@ -307,37 +352,56 @@ func listProjectGroups(
 	if err != nil {
 		return nil, err
 	}
-	// member is one classified project-dir entry awaiting ordering inside its group.
-	//
-	// Example: member{kind: MemberTranscript, path: "/s/p/x.jsonl"}.
-	type member struct {
-		kind MemberKind
-		path string
-	}
-	byKey := map[GroupKey][]member{}
+	byKey := map[GroupKey][]groupMemberPath{}
 	for _, e := range entries {
 		key, kind := groupMember(project, e.Name(), e.IsDir())
 		if only != nil && key != *only {
 			continue
 		}
-		byKey[key] = append(byKey[key], member{kind: kind, path: filepath.Join(project, e.Name())})
+		byKey[key] = append(byKey[key], groupMemberPath{Kind: kind, Path: filepath.Join(project, e.Name())})
 	}
 	groups := make([]Group, 0, len(byKey))
 	for key, members := range byKey {
-		sort.Slice(members, func(i, j int) bool {
-			if members[i].kind != members[j].kind {
-				return members[i].kind < members[j].kind
-			}
-			return members[i].path < members[j].path
-		})
+		slices.SortFunc(members, compareMemberPaths)
 		g := Group{Key: key}
 		for _, m := range members {
-			g.Members = append(g.Members, m.path)
+			g.Members = append(g.Members, m.Path)
 		}
 		groups = append(groups, g)
 	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i].Key.Name < groups[j].Key.Name })
+	slices.SortFunc(groups, compareGroups)
 	return groups, nil
+}
+
+// groupMemberPath is one classified project-dir entry awaiting ordering inside its group.
+//
+// Example: groupMemberPath{Kind: MemberTranscript, Path: "/s/p/x.jsonl"}.
+type groupMemberPath struct {
+	Kind MemberKind
+	Path string
+}
+
+// compareMemberPaths orders members by move order, then path.
+//
+// Example: slices.SortFunc(members, compareMemberPaths).
+func compareMemberPaths(
+	a groupMemberPath,
+	b groupMemberPath,
+) int {
+	if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Path, b.Path)
+}
+
+// compareGroups orders groups by name.
+//
+// Example: slices.SortFunc(groups, compareGroups).
+func compareGroups(
+	a Group,
+	b Group,
+) int {
+	return strings.Compare(a.Key.Name, b.Key.Name)
 }
 
 // groupEntry is one file or directory inside a group, as collected once for all per-group checks.
@@ -434,9 +498,7 @@ func readTranscriptID(path string) (_ SessionID, _err error) {
 	if err != nil {
 		return "", err
 	}
-	defer func() {
-		_err = errors.Join(_err, f.Close())
-	}()
+	defer closeJoin(&_err, f)
 
 	head, err := io.ReadAll(io.LimitReader(f, headerScanLimit))
 	if err != nil {

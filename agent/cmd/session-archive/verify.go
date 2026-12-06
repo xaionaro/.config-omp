@@ -47,6 +47,13 @@ const (
 	sessionFileKey = "sessionFile"
 )
 
+// errGateRejected marks the gate's verdict against a candidate: omp resumes it differently, or omp itself fails or
+// times out (the external boundary). The caller moves the transcript without replacement; any other Verify error is
+// the tool's own failure.
+//
+// Example: errors.Is(err, errGateRejected) after the responses differ.
+var errGateRejected = errors.New("omp resume gate rejected the candidate")
+
 // resumeRequests are the RPC commands whose responses must match between original and candidate.
 //
 // Example: {"id":"1","type":"get_session_stats"}.
@@ -96,9 +103,7 @@ func (v OmpResumeVerifier) Verify(
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_err = errors.Join(_err, os.RemoveAll(scratch))
-	}()
+	defer removeJoin(&_err, scratch)
 
 	var responses [2]map[string]any
 	for i, src := range []string{original, candidate} {
@@ -108,24 +113,26 @@ func (v OmpResumeVerifier) Verify(
 		}
 		resp, err := v.resume(ctx, copyPath, filepath.Join(scratch, fmt.Sprintf("%s-%d", sessionsDirName, i)))
 		if err != nil {
-			return fmt.Errorf("resuming %q: %w", src, err)
+			return fmt.Errorf("%w: resuming %q: %w", errGateRejected, src, err)
 		}
 		responses[i] = resp
 	}
 
 	var differing []string
 	for _, req := range resumeRequests {
-		if keys := diffKeys(responses[0][req.ID], responses[1][req.ID]); len(keys) > 0 {
-			differing = append(differing, fmt.Sprintf("%s: %v", req.Type, keys))
+		if !reflect.DeepEqual(responses[0][req.ID], responses[1][req.ID]) {
+			differing = append(differing, fmt.Sprintf("%s: %v", req.Type, diffKeys(responses[0][req.ID], responses[1][req.ID])))
 		}
 	}
 	if len(differing) > 0 {
-		return fmt.Errorf("omp resumes the candidate differently: %v", differing)
+		return fmt.Errorf("%w: omp resumes the candidate differently: %v", errGateRejected, differing)
 	}
 	return nil
 }
 
-// diffKeys names the top-level and data.* keys whose values differ between two decoded responses.
+// diffKeys names, for the Warn log, the top-level and data.* keys whose values differ between two decoded
+// responses; it names data itself when either side's data is not an object. The verdict itself compares whole
+// responses.
 //
 // Example: diffKeys(a, b) is []string{"data.thinkingLevel"}.
 func diffKeys(
@@ -140,8 +147,14 @@ func diffKeys(
 			keys = append(keys, k)
 		}
 	}
-	ad, _ := am[rpcDataKey].(map[string]any)
-	bd, _ := bm[rpcDataKey].(map[string]any)
+	ad, aok := am[rpcDataKey].(map[string]any)
+	bd, bok := bm[rpcDataKey].(map[string]any)
+	if !aok || !bok {
+		if !reflect.DeepEqual(am[rpcDataKey], bm[rpcDataKey]) {
+			keys = append(keys, rpcDataKey)
+		}
+		return keys
+	}
 	for _, k := range unionKeys(ad, bd) {
 		if !reflect.DeepEqual(ad[k], bd[k]) {
 			keys = append(keys, rpcDataKey+"."+k)
@@ -214,6 +227,10 @@ func (v OmpResumeVerifier) resume(
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	// stopOmp closes omp's stdin (an already closed or broken pipe is expected) and waits for it to exit, joining
+	// both outcomes into the result.
+	//
+	// Example: deferred right after cmd.Start.
 	defer func() {
 		cerr := stdin.Close()
 		if errors.Is(cerr, os.ErrClosed) || errors.Is(cerr, syscall.EPIPE) {
@@ -303,16 +320,12 @@ func cloneFile(
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_err = errors.Join(_err, in.Close())
-	}()
+	defer closeJoin(&_err, in)
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFilePerm)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_err = errors.Join(_err, out.Close())
-	}()
+	defer closeJoin(&_err, out)
 
 	err = unix.IoctlFileClone(int(out.Fd()), int(in.Fd()))
 	switch {

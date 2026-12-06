@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -31,20 +30,10 @@ const (
 	// Example: the run lock and gate copies are created 0600.
 	privateFilePerm = 0o600
 
-	// copyTempPattern names a cross-filesystem copy's temp dir in the scratch dir.
+	// copyTempPattern names a cross-filesystem blob copy's temp file in the scratch dir.
 	//
 	// Example: "<backup>/.session-archive-tmp/copy-123".
 	copyTempPattern = "copy-*"
-
-	// copyPayloadName is the copied file or tree inside a copy temp dir.
-	//
-	// Example: "<backup>/.session-archive-tmp/copy-123/payload".
-	copyPayloadName = "payload"
-
-	// blobHashLength is the hex length of the sha256 that names a content-addressed blob.
-	//
-	// Example: "<64 hex>.png" holds bytes whose sha256 is the 64 hex digits.
-	blobHashLength = sha256.Size * 2
 )
 
 // CollisionPolicy says what an already existing destination means.
@@ -53,11 +42,14 @@ const (
 type CollisionPolicy int
 
 const (
-	// collisionSuffix tries dst, then dst.<UTC timestamp>; both taken is an error and the source stays.
+	// collisionSuffix places session paths: it tries dst, then dst.<UTC timestamp>; a directory onto an existing
+	// directory merges instead. Both names taken is an error and the source stays. Session paths never leave their
+	// filesystem: EXDEV is an error.
 	//
 	// Example: a second archive of "p/x.jsonl" lands at "p/x.jsonl.20261206T111201Z".
 	collisionSuffix CollisionPolicy = iota
-	// collisionPreserved treats an existing dst as already preserved: content-addressed names hold equal bytes.
+	// collisionPreserved places content-addressed blobs: an existing dst already holds the same bytes, so it is
+	// success with no new name. Across filesystems the blob is copied and its sha256 checked against its name.
 	//
 	// Example: a blob preserved by an earlier group needs no new name.
 	collisionPreserved
@@ -73,7 +65,7 @@ const (
 	//
 	// Example: Mover.Move.
 	placeMove placeOp = iota
-	// placeLink keeps the source and adds dst as a hard link or verified copy.
+	// placeLink keeps the source and adds dst as a hard link, or for a blob a verified copy.
 	//
 	// Example: Mover.Link.
 	placeLink
@@ -142,12 +134,14 @@ type Mover struct {
 	FS FileSystem
 	// RunTime names the suffixed collision candidate; one run uses one time.
 	RunTime time.Time
-	// Scratch holds cross-filesystem copy temps; it is on the backup filesystem.
+	// Scratch holds cross-filesystem blob copy temps; it is on the backup filesystem.
 	Scratch string
 }
 
-// Move moves src (file or tree) to dst under policy and returns the destination used; the source is gone on success
-// and untouched on failure.
+// Move moves src (file or tree) to dst under policy and returns the destination used. A single rename either
+// happens or leaves the source untouched. A directory moved onto an existing directory merges child by child; a
+// failed merge leaves the children already placed at the destination and the rest in the source, all restorable,
+// and a later run completes it.
 //
 // Example: dst, err := m.Move("/s/p/x.jsonl", "/b/sessions/p/x.jsonl", collisionSuffix).
 func (m Mover) Move(
@@ -158,8 +152,8 @@ func (m Mover) Move(
 	return m.place(placeMove, src, dst, policy)
 }
 
-// Link gives regular file src a second name dst under policy (a hard link, or a verified copy across filesystems)
-// and returns the destination used; src stays.
+// Link gives regular file src a second name dst under policy (a hard link, or for a blob a verified copy across
+// filesystems) and returns the destination used; src stays.
 //
 // Example: dst, err := m.Link("/s/p/x.jsonl", "/b/sessions/p/x.jsonl", collisionSuffix).
 func (m Mover) Link(
@@ -187,8 +181,8 @@ func (m Mover) candidates(
 	}
 }
 
-// place is the one placement routine behind Move and Link: the same-filesystem primitive at each candidate, then a
-// verified copy published with RENAME_NOREPLACE when the backup is on another filesystem.
+// place is the one placement routine behind Move and Link: the same-filesystem primitive at each candidate, a
+// directory merge when a moved directory meets one, and for blobs a verified copy across filesystems.
 //
 // Example: dst, err := m.place(placeMove, src, dst, collisionSuffix).
 func (m Mover) place(
@@ -204,22 +198,70 @@ func (m Mover) place(
 	if err := os.MkdirAll(filepath.Dir(dst), backupDirPerm); err != nil {
 		return "", err
 	}
-	for _, cand := range cands {
+	for i, cand := range cands {
 		err := m.direct(op, src, cand)
 		switch {
 		case err == nil:
 			return cand, syncDir(filepath.Dir(cand))
 		case errors.Is(err, unix.EEXIST) && policy == collisionPreserved:
 			return cand, nil
+		case errors.Is(err, unix.EEXIST) && i == 0 && op == placeMove && bothDirs(src, cand):
+			return cand, m.merge(src, cand)
 		case errors.Is(err, unix.EEXIST):
 			continue
-		case errors.Is(err, unix.EXDEV):
-			return m.placeByCopy(op, src, cands, policy)
+		case errors.Is(err, unix.EXDEV) && policy == collisionPreserved && op == placeLink:
+			return m.copyBlob(src, cand)
 		default:
 			return "", fmt.Errorf("placing %q at %q: %w", src, cand, err)
 		}
 	}
 	return "", fmt.Errorf("placing %q: every destination %v exists: %w", src, cands, fs.ErrExist)
+}
+
+// bothDirs reports whether a and b are both directories (not symlinks).
+//
+// Example: bothDirs("/s/p/x", "/b/sessions/p/x").
+func bothDirs(
+	a string,
+	b string,
+) bool {
+	ai, aerr := os.Lstat(a)
+	bi, berr := os.Lstat(b)
+	return aerr == nil && berr == nil && ai.IsDir() && bi.IsDir()
+}
+
+// merge moves every child of directory src into existing directory dst by the session rules, then removes the
+// emptied src with rmdir (a child that appeared meanwhile makes that fail; the next run continues), gives dst src's
+// mode and mtime, and fsyncs both parents.
+//
+// Example: err := m.merge("/s/p/x", "/b/sessions/p/x").
+func (m Mover) merge(
+	src string,
+	dst string,
+) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	children, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, c := range children {
+		if _, err := m.Move(filepath.Join(src, c.Name()), filepath.Join(dst, c.Name()), collisionSuffix); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(src); err != nil {
+		return err
+	}
+	if err := os.Chmod(dst, info.Mode().Perm()); err != nil {
+		return err
+	}
+	if err := os.Chtimes(dst, time.Time{}, info.ModTime()); err != nil {
+		return err
+	}
+	return errors.Join(syncDir(dst), syncDir(filepath.Dir(src)))
 }
 
 // direct runs op's same-filesystem primitive.
@@ -240,189 +282,86 @@ func (m Mover) direct(
 	}
 }
 
-// placeByCopy copies src into a fresh scratch temp, verifies it (size, and for collisionPreserved the sha256 named
-// by dst), publishes it at the first free candidate with RENAME_NOREPLACE, and for a move then removes the source.
-// The temp is removed on any outcome.
+// copyBlob copies blob file src into a fresh scratch temp, checks its sha256 against the hash dst's name carries,
+// and publishes it at dst with RENAME_NOREPLACE (an existing dst is already preserved). The temp is removed on any
+// outcome.
 //
-// Example: dst, err := m.placeByCopy(placeMove, src, cands, collisionSuffix).
-func (m Mover) placeByCopy(
-	op placeOp,
+// Example: dst, err := m.copyBlob("/root/.omp/agent/blobs/<h>", "/b/blobs/<h>").
+func (m Mover) copyBlob(
 	src string,
-	cands []string,
-	policy CollisionPolicy,
+	dst string,
 ) (_ string, _err error) {
+	want, ok := blobNameHash(filepath.Base(dst))
+	if !ok {
+		return "", fmt.Errorf("blob name %q has no sha256", filepath.Base(dst))
+	}
 	if err := os.MkdirAll(m.Scratch, backupDirPerm); err != nil {
 		return "", err
 	}
-	tmpDir, err := os.MkdirTemp(m.Scratch, copyTempPattern)
+	tmp, err := os.CreateTemp(m.Scratch, copyTempPattern)
 	if err != nil {
 		return "", err
 	}
-	defer func() {
-		_err = errors.Join(_err, os.RemoveAll(tmpDir))
-	}()
-	payload := filepath.Join(tmpDir, copyPayloadName)
-	if err := copyTree(src, payload); err != nil {
+	defer removeJoin(&_err, tmp.Name())
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Remove(tmp.Name()); err != nil {
+		return "", err
+	}
+	got, err := copyFile(src, tmp.Name())
+	if err != nil {
 		return "", fmt.Errorf("copying %q: %w", src, err)
 	}
-	if policy == collisionPreserved {
-		if err := checkBlobHash(payload, filepath.Base(cands[0])); err != nil {
-			return "", err
-		}
+	if got != want {
+		return "", fmt.Errorf("copy of blob %q has sha256 %s", src, got)
 	}
-
-	for _, cand := range cands {
-		err := renameNoReplace(payload, cand)
-		switch {
-		case err == nil:
-			if err := syncDir(filepath.Dir(cand)); err != nil {
-				return "", err
-			}
-			if op == placeMove {
-				return cand, os.RemoveAll(src)
-			}
-			return cand, nil
-		case errors.Is(err, unix.EEXIST) && policy == collisionPreserved:
-			return cand, nil
-		case errors.Is(err, unix.EEXIST):
-			continue
-		default:
-			return "", fmt.Errorf("publishing copy of %q at %q: %w", src, cand, err)
-		}
-	}
-	return "", fmt.Errorf("placing %q: every destination %v exists: %w", src, cands, fs.ErrExist)
-}
-
-// checkBlobHash verifies that file's sha256 equals the hash that names blob name.
-//
-// Example: err := checkBlobHash(copyPath, "<sha256>.png").
-func checkBlobHash(
-	file string,
-	name string,
-) (_err error) {
-	if len(name) < blobHashLength {
-		return fmt.Errorf("blob name %q has no sha256", name)
-	}
-	f, err := os.Open(file)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_err = errors.Join(_err, f.Close())
-	}()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return err
-	}
-	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, name[:blobHashLength]) {
-		return fmt.Errorf("copy of blob %q has sha256 %s", name, got)
-	}
-	return nil
-}
-
-// treeCopier copies a file tree visited by WalkDir, recording directories to restore their mtimes afterwards.
-//
-// Example: filepath.WalkDir(src, c.visit).
-type treeCopier struct {
-	src  string
-	dst  string
-	dirs []string
-}
-
-// visit copies one visited path: directories are created, regular files copied, anything else rejected.
-//
-// Example: filepath.WalkDir(src, c.visit).
-func (c *treeCopier) visit(
-	path string,
-	d fs.DirEntry,
-	err error,
-) error {
-	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(c.src, path)
-	if err != nil {
-		return err
-	}
-	target := filepath.Join(c.dst, rel)
-	info, err := d.Info()
-	if err != nil {
-		return err
-	}
+	err = renameNoReplace(tmp.Name(), dst)
 	switch {
-	case d.IsDir():
-		c.dirs = append(c.dirs, rel)
-		return os.Mkdir(target, info.Mode().Perm())
-	case info.Mode().IsRegular():
-		return copyFile(path, target)
+	case err == nil:
+		return dst, syncDir(filepath.Dir(dst))
+	case errors.Is(err, unix.EEXIST):
+		return dst, nil
 	default:
-		return fmt.Errorf("unsupported file type at %q", path)
+		return "", fmt.Errorf("publishing copy of %q at %q: %w", src, dst, err)
 	}
 }
 
-// copyTree copies a regular file or directory tree from src to a new dst, keeping modes and modification times;
-// other file types are rejected.
+// copyFile copies regular file src to a newly created dst (O_EXCL) with src's permission bits and mtime, fsyncs it,
+// checks the copied size against src and returns the copy's sha256.
 //
-// Example: copyTree("/s/p/x", "/b/.session-archive-tmp/copy-1/payload").
-func copyTree(
-	src string,
-	dst string,
-) error {
-	c := treeCopier{src: src, dst: dst}
-	if err := filepath.WalkDir(src, c.visit); err != nil {
-		return err
-	}
-	// Directory mtimes change as children are created, so restore them last, deepest first.
-	for i := len(c.dirs) - 1; i >= 0; i-- {
-		info, err := os.Lstat(filepath.Join(src, c.dirs[i]))
-		if err != nil {
-			return err
-		}
-		if err := os.Chtimes(filepath.Join(dst, c.dirs[i]), time.Time{}, info.ModTime()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// copyFile copies regular file src to a newly created dst (O_EXCL) with src's permission bits and mtime, fsyncs it
-// and checks the copied size against src.
-//
-// Example: err := copyFile("/s/x.jsonl", "/b/.session-archive-tmp/copy-1/payload").
+// Example: sum, err := copyFile("/root/.omp/agent/blobs/<h>", "/b/.session-archive-tmp/copy-1").
 func copyFile(
 	src string,
 	dst string,
-) (_err error) {
+) (_ BlobHash, _err error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer func() {
-		_err = errors.Join(_err, in.Close())
-	}()
+	defer closeJoin(&_err, in)
 	info, err := in.Stat()
 	if err != nil {
-		return err
+		return "", err
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer func() {
-		_err = errors.Join(_err, out.Close())
-	}()
+	defer closeJoin(&_err, out)
 
-	n, err := io.Copy(out, in)
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(out, h), in)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if n != info.Size() {
-		return fmt.Errorf("copied %d bytes of %q, expected %d", n, src, info.Size())
+		return "", fmt.Errorf("copied %d bytes of %q, expected %d", n, src, info.Size())
 	}
 	if err := out.Sync(); err != nil {
-		return err
+		return "", err
 	}
-	return os.Chtimes(dst, time.Time{}, info.ModTime())
+	return BlobHash(hex.EncodeToString(h.Sum(nil))), os.Chtimes(dst, time.Time{}, info.ModTime())
 }
 
 // syncDir fsyncs directory dir so renames and links in it are durable.
@@ -433,8 +372,26 @@ func syncDir(dir string) (_err error) {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_err = errors.Join(_err, d.Close())
-	}()
+	defer closeJoin(&_err, d)
 	return d.Sync()
+}
+
+// closeJoin closes c and joins its error into *errp; use it deferred so no Close error is dropped.
+//
+// Example: defer closeJoin(&_err, f).
+func closeJoin(
+	errp *error,
+	c io.Closer,
+) {
+	*errp = errors.Join(*errp, c.Close())
+}
+
+// removeJoin removes path (file or tree) and joins any error into *errp; use it deferred for own temps.
+//
+// Example: defer removeJoin(&_err, scratchDir).
+func removeJoin(
+	errp *error,
+	path string,
+) {
+	*errp = errors.Join(*errp, os.RemoveAll(path))
 }
