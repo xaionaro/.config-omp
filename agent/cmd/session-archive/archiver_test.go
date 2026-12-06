@@ -630,20 +630,22 @@ func TestUsageFailure(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
-		args  []string
-		usage bool
+		args []string
+		line string
 	}{
-		"no subcommand":      {nil, true},
-		"unknown subcommand": {[]string{"gc"}, true},
-		"extra argument":     {[]string{"all", "x"}, true},
-		"help flag":          {[]string{"all", "-h"}, true},
-		"bad flag":           {[]string{"all", "-nope"}, true},
+		"no subcommand":      {nil, "usage: session-archive {unused|big|all} [flags]"},
+		"unknown subcommand": {[]string{"gc"}, `unknown subcommand "gc", want unused, big or all`},
+		"extra argument":     {[]string{"all", "x"}, "unexpected arguments [x]"},
+		"help flag":          {[]string{"all", "-h"}, "flag: help requested"},
+		"bad flag":           {[]string{"all", "-nope"}, ""}, // the flag package already printed it
 	} {
-		err := run(ctx, tc.args)
-		require.Error(t, err, name)
-		assert.Equal(t, tc.usage, isUsageFailure(err), name)
+		line, usage := usageLine(run(ctx, tc.args))
+		assert.True(t, usage, name)
+		assert.Equal(t, tc.line, line, name)
 	}
-	assert.False(t, isUsageFailure(LockHeldError{}), "an own failure is not a usage failure")
+	_, usage := usageLine(LockHeldError{})
+	assert.False(t, usage, "an own failure is not a usage failure")
+	assert.Equal(t, "invalid flags", UsageError{Problem: flagsProblem}.Error(), "a nil Err never panics")
 }
 
 // fakeRunner is an executable written once by TestMain, before any test forks: it sources the file "body" beside

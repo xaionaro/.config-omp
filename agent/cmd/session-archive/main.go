@@ -84,10 +84,13 @@ const (
 func main() {
 	ctx := logger.CtxWithLogger(context.Background(), logrusimpl.Default().WithLevel(logger.LevelInfo))
 	err := run(ctx, os.Args[1:])
+	line, usage := usageLine(err)
 	switch {
 	case err == nil:
-	case isUsageFailure(err):
-		fmt.Fprintln(os.Stderr, err)
+	case usage:
+		if line != "" {
+			fmt.Fprintln(os.Stderr, line)
+		}
 		os.Exit(2)
 	default:
 		logger.Errorf(ctx, "session-archive: %v", err)
@@ -156,10 +159,7 @@ func run(
 	dryRun := fset.Bool("dry-run", false, "log planned actions and change nothing")
 	minAge := fset.Duration("min-age", defaultMinAge, "unused, all: minimum time since a group's newest modification")
 	if err := fset.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return err
-		}
-		return UsageError{Problem: badFlagProblem, Err: err}
+		return UsageError{Problem: flagsProblem, Err: err}
 	}
 	if fset.NArg() > 0 {
 		return UsageError{Problem: extraArgumentsProblem, Args: fset.Args()}
@@ -249,14 +249,14 @@ const (
 	//
 	// Example: UsageError{Problem: extraArgumentsProblem, Args: []string{"x"}}.
 	extraArgumentsProblem
-	// badFlagProblem is a flag the flag package rejected; Err is its error.
+	// flagsProblem is the flag package rejecting the flags or answering -h; Err is its error.
 	//
-	// Example: UsageError{Problem: badFlagProblem, Err: err}.
-	badFlagProblem
+	// Example: UsageError{Problem: flagsProblem, Err: flag.ErrHelp}.
+	flagsProblem
 )
 
 // UsageError is a wrong command line: Problem names it, Name and Args carry the offending input, Err the flag
-// package's error for badFlagProblem. main reports it, like flag.ErrHelp from -h, with exit status 2.
+// package's error for flagsProblem. main reports it with exit status 2.
 //
 // Example: UsageError{Problem: unknownSubcommandProblem, Name: "gc"}.
 type UsageError struct {
@@ -277,24 +277,34 @@ func (e UsageError) Error() string {
 		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big or all"
 	case extraArgumentsProblem:
 		return "unexpected arguments [" + strings.Join(e.Args, " ") + "]"
-	case badFlagProblem:
+	case flagsProblem:
+		if e.Err == nil {
+			return "invalid flags"
+		}
 		return e.Err.Error()
 	default:
 		return "UsageProblem(" + strconv.Itoa(int(e.Problem)) + ")"
 	}
 }
 
-// Unwrap returns the flag package's error for badFlagProblem, nil otherwise.
+// Unwrap returns the flag package's error for flagsProblem, nil otherwise.
 //
-// Example: errors.Unwrap(UsageError{Problem: badFlagProblem, Err: err}) is err.
+// Example: errors.Is(UsageError{Problem: flagsProblem, Err: flag.ErrHelp}, flag.ErrHelp) is true.
 func (e UsageError) Unwrap() error {
 	return e.Err
 }
 
-// isUsageFailure reports whether err is a wrong command line: a UsageError, or flag.ErrHelp from -h, after which
-// the flag package has already printed the usage text.
+// usageLine reports whether err is a UsageError and returns the line main prints for it: "" when the flag package
+// already printed the error itself (every parse error except flag.ErrHelp, whose usage text it printed instead).
 //
-// Example: isUsageFailure(UsageError{Problem: missingSubcommandProblem}) is true.
-func isUsageFailure(err error) bool {
-	return errors.As(err, &UsageError{}) || errors.Is(err, flag.ErrHelp)
+// Example: line, usage := usageLine(err); usage means exit status 2.
+func usageLine(err error) (string, bool) {
+	var usage UsageError
+	if !errors.As(err, &usage) {
+		return "", false
+	}
+	if usage.Problem == flagsProblem && usage.Err != nil && !errors.Is(usage.Err, flag.ErrHelp) {
+		return "", true
+	}
+	return usage.Error(), true
 }
