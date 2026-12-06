@@ -67,13 +67,14 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
       logger.Tracef(ctx, "Close")
       defer func() { logger.Tracef(ctx, "/Close: %v", _err) }()
   ```
-- Cleanup-on-error via defer:
+- Cleanup-on-error via defer; join only a failed `Close`: `errors.Join` wraps `_err` even when the other error is nil:
   ```go
   defer func() {
-      if _err != nil {
-          if closeErr := c.Close(ctx); closeErr != nil {
-              _err = errors.Join(_err, closeErr)
-          }
+      if _err == nil {
+          return
+      }
+      if closeErr := c.Close(ctx); closeErr != nil {
+          _err = errors.Join(_err, closeErr)
       }
   }()
   ```
