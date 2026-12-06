@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,16 +77,16 @@ func NewStore(
 	var s Store
 	var err error
 	if s.AgentDir, err = resolveExisting(agentDir); err != nil {
-		return Store{}, fmt.Errorf("resolving agent dir %q: %w", agentDir, err)
+		return Store{}, &RootError{Root: "agent dir", Path: agentDir, Err: err}
 	}
 	if s.Sessions, err = resolveExisting(filepath.Join(agentDir, sessionsDirName)); err != nil {
-		return Store{}, fmt.Errorf("resolving sessions root: %w", err)
+		return Store{}, &RootError{Root: "sessions root", Err: err}
 	}
 	if s.Blobs, err = resolveMaybeMissing(filepath.Join(agentDir, blobsDirName)); err != nil {
-		return Store{}, fmt.Errorf("resolving blob store: %w", err)
+		return Store{}, &RootError{Root: "blob store", Err: err}
 	}
 	if s.Backup, err = resolveMaybeMissing(backup); err != nil {
-		return Store{}, fmt.Errorf("resolving backup root %q: %w", backup, err)
+		return Store{}, &RootError{Root: "backup root", Path: backup, Err: err}
 	}
 	for _, dir := range []string{s.AgentDir, s.Sessions, s.Blobs} {
 		if pathWithin(s.Backup, dir) || pathWithin(dir, s.Backup) {
@@ -523,4 +524,32 @@ func readTranscriptID(path string) (_ SessionID, _err error) {
 		}
 	}
 	return "", nil
+}
+
+// RootError is a root that does not resolve: Root names it, Path is the given path (empty when derived), Err is the
+// cause.
+//
+// Example: &RootError{Root: "backup root", Path: "/b", Err: fs.ErrPermission}.
+type RootError struct {
+	Root string
+	Path string
+	Err  error
+}
+
+// Error formats the root, its path and the cause.
+//
+// Example: `resolving backup root "/b": permission denied`.
+func (e *RootError) Error() string {
+	msg := "resolving " + e.Root
+	if e.Path != "" {
+		msg += " " + strconv.Quote(e.Path)
+	}
+	return msg + ": " + e.Err.Error()
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.Is(err, fs.ErrNotExist).
+func (e *RootError) Unwrap() error {
+	return e.Err
 }

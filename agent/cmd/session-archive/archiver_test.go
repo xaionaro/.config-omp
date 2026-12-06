@@ -604,7 +604,7 @@ func TestKeepItemError(t *testing.T) {
 	assert.NoError(t, keepItemError(ctx, "x", &fs.PathError{Op: "open", Path: "x", Err: syscall.ENOENT}), "vanished")
 	assert.Error(t, keepItemError(ctx, "x", errors.Join(fs.ErrNotExist, syscall.EACCES)), "ENOENT beside an own failure")
 	assert.ErrorIs(t, keepItemError(ctx, "x", fmt.Errorf("%w: %w", errLivenessUnknown, fs.ErrNotExist)), errLivenessUnknown)
-	assert.Error(t, keepItemError(ctx, "x", OmpStartError{Binary: "omp", Err: syscall.ENOENT}), "missing omp is an own failure")
+	assert.Error(t, keepItemError(ctx, "x", OmpStartError{Binary: "omp", err: syscall.ENOENT}), "missing omp is an own failure")
 }
 
 // fakeOmpScript answers the gate's two requests with data templates: the original's copy (0.jsonl) gets

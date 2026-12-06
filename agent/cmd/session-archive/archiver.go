@@ -106,9 +106,11 @@ func (e ItemError) Unwrap() error {
 }
 
 // keepItemError returns what a duty loop keeps of one item's error: a liveness failure always (the loop stops on
-// it); nil for success or for an item that vanished during the run, i.e. every cause in the error is
-// fs.ErrNotExist (logged as a skip); an ItemError otherwise. It logs nothing else: the run's caller reports kept
-// errors.
+// it); nil for success; nil for an item whose error has fs.ErrNotExist as every cause, which means that a path the
+// item's processing uses vanished during the run (its files, a blob-store name it references, or its own temps),
+// logged as a skip and retried next run; an ItemError otherwise. This is the module's one vanish rule: an own
+// failure that is not a vanished path must hide an ENOENT cause (as OmpStartError does). It logs nothing else: the
+// run's caller reports kept errors.
 //
 // Example: err := keepItemError(ctx, t.Path, a.archiveBig(ctx, t)); if errors.Is(err, errLivenessUnknown) { break }.
 func keepItemError(
@@ -215,7 +217,8 @@ func (s *staleSweeper) visitCandidate(
 	return nil
 }
 
-// sweepScratch removes stale entries of the scratch dir.
+// sweepScratch removes stale entries of the scratch dir. A missing scratch dir is normal (no run has made one yet):
+// nothing to sweep.
 //
 // Example: err := s.sweepScratch(store.Scratch()).
 func (s *staleSweeper) sweepScratch(scratch string) error {
@@ -233,7 +236,8 @@ func (s *staleSweeper) sweepScratch(scratch string) error {
 	return nil
 }
 
-// removeIfStale removes path (file or tree) when its mtime is older than staleTempAge.
+// removeIfStale removes path (file or tree) when its mtime is older than staleTempAge. An entry gone since the
+// listing is normal (a run or an earlier sweep removed it): nothing to remove.
 //
 // Example: s.removeIfStale("/b/.session-archive-tmp/copy-1", d).
 func (s *staleSweeper) removeIfStale(
@@ -283,9 +287,12 @@ func AcquireRunLock(runtimeDir string) (*RunLock, error) {
 	case err == nil:
 		return &RunLock{file: f}, nil
 	case errors.Is(err, unix.EWOULDBLOCK):
-		return nil, errors.Join(errLockHeld, f.Close())
+		err = errLockHeld
+		closeJoin(&err, f)
+		return nil, err
 	default:
-		return nil, errors.Join(err, f.Close())
+		closeJoin(&err, f)
+		return nil, err
 	}
 }
 

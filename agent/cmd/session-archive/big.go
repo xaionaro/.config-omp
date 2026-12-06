@@ -267,7 +267,7 @@ func (a Archiver) tryReplace(
 	s0 fileSnapshot,
 	backup string,
 ) (replaceOutcome, error) {
-	candidate, rejection, err := a.buildCandidate(t.Path)
+	candidate, rejection, err := buildCandidate(t.Path)
 	if err != nil {
 		return 0, err
 	}
@@ -371,19 +371,21 @@ func (a Archiver) targetBlocker(
 // protects it. A structure that cannot be cut is a rejection value, never an error; every I/O failure, a failed
 // close or temp removal included, is an error. On any rejection or error the temp file is removed and "" returned.
 //
-// Example: candidate, rejection, err := a.buildCandidate("/s/p/x.jsonl").
-func (a Archiver) buildCandidate(path string) (string, Reason, error) {
+// Example: candidate, rejection, err := buildCandidate("/s/p/x.jsonl").
+func buildCandidate(path string) (string, Reason, error) {
 	src, err := os.Open(path)
 	if err != nil {
 		return "", "", err
 	}
 	info, err := src.Stat()
 	if err != nil {
-		return "", "", errors.Join(err, src.Close())
+		closeJoin(&err, src)
+		return "", "", err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), candidatePattern(filepath.Base(path)))
 	if err != nil {
-		return "", "", errors.Join(err, src.Close())
+		closeJoin(&err, src)
+		return "", "", err
 	}
 	var rejection Reason
 	err = writeCandidate(src, tmp)
@@ -396,7 +398,8 @@ func (a Archiver) buildCandidate(path string) (string, Reason, error) {
 	if err == nil && rejection == "" {
 		err = tmp.Sync()
 	}
-	err = errors.Join(err, tmp.Close(), src.Close())
+	closeJoin(&err, tmp)
+	closeJoin(&err, src)
 	if err == nil && rejection == "" {
 		return tmp.Name(), "", nil
 	}

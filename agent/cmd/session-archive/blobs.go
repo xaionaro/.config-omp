@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"maps"
@@ -113,7 +112,8 @@ func addFileBlobRefs(
 	}
 }
 
-// blobStoreNames indexes the blob store's names by hash, each hash's names sorted with the bare hash first.
+// blobStoreNames indexes the blob store's names by hash, each hash's names sorted with the bare hash first. A
+// missing blob store is normal (omp has stored no blob yet): no names.
 //
 // Example: names, err := blobStoreNames(s.Blobs); names[h] is ["<h>", "<h>.png"].
 func blobStoreNames(blobs string) (map[BlobHash][]string, error) {
@@ -154,7 +154,7 @@ func (a Archiver) preserveBlobs(
 	}
 	names, err := blobStoreNames(a.Store.Blobs)
 	if err != nil {
-		return 0, fmt.Errorf("listing blob store: %w", err)
+		return 0, &BlobError{Op: "listing blob store", Err: err}
 	}
 	preserved := 0
 	for _, h := range slices.Sorted(maps.Keys(refs)) {
@@ -181,12 +181,40 @@ func (a Archiver) preserveBlobs(
 func (a Archiver) preserveBlob(names []string) error {
 	first := a.Store.BlobBackupPath(names[0])
 	if err := a.Mover.PreserveBlob(filepath.Join(a.Store.Blobs, names[0]), first); err != nil {
-		return fmt.Errorf("preserving blob %s: %w", names[0], err)
+		return &BlobError{Op: "preserving blob", Name: names[0], Err: err}
 	}
 	for _, name := range names[1:] {
 		if err := a.Mover.PreserveBlob(first, a.Store.BlobBackupPath(name)); err != nil {
-			return fmt.Errorf("preserving blob %s: %w", name, err)
+			return &BlobError{Op: "preserving blob", Name: name, Err: err}
 		}
 	}
 	return nil
+}
+
+// BlobError is a failed blob-preservation step: Op names it, Name the blob-store name (empty for the listing), Err
+// the cause.
+//
+// Example: &BlobError{Op: "preserving blob", Name: "<h>.png", Err: fs.ErrPermission}.
+type BlobError struct {
+	Op   string
+	Name string
+	Err  error
+}
+
+// Error formats the step, the name and the cause.
+//
+// Example: "preserving blob <h>.png: permission denied".
+func (e *BlobError) Error() string {
+	msg := e.Op
+	if e.Name != "" {
+		msg += " " + e.Name
+	}
+	return msg + ": " + e.Err.Error()
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.Is(err, fs.ErrPermission).
+func (e *BlobError) Unwrap() error {
+	return e.Err
 }

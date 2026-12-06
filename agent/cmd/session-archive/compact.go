@@ -294,7 +294,7 @@ func scanEntries(r io.Reader) ([]entryMeta, error) {
 		}
 		var rec entryRecord
 		if uerr := json.Unmarshal(line, &rec); uerr != nil {
-			return nil, fmt.Errorf("%w: line at offset %d: %v", errNotCompactable, offset, uerr)
+			return nil, &EntryDecodeError{Context: fmt.Sprintf("line at offset %d", offset), Err: uerr}
 		}
 		meta := entryMeta{
 			Offset:     offset,
@@ -364,7 +364,7 @@ func checkParent(
 	}
 	var id EntryID
 	if err := json.Unmarshal(raw, &id); err != nil {
-		return fmt.Errorf("%w: parentId %s is not a string: %v", errNotCompactable, raw, err)
+		return &EntryDecodeError{Context: fmt.Sprintf("parentId %s is not a string", raw), Err: err}
 	}
 	if _, ok := kept[id]; !ok {
 		return fmt.Errorf("%w: parentId %s is not kept", errNotCompactable, id)
@@ -468,4 +468,34 @@ func writeCandidate(
 		return err
 	}
 	return plan.Write(src, dst)
+}
+
+// EntryDecodeError is a journal entry that does not decode: Context names the entry, Err is the JSON cause. It
+// reports errNotCompactable through Is, so the transcript is moved without a replacement.
+//
+// Example: &EntryDecodeError{Context: "line at offset 42", Err: err}.
+type EntryDecodeError struct {
+	Context string
+	Err     error
+}
+
+// Error formats the sentinel, the entry and the cause.
+//
+// Example: "transcript is not compactable: line at offset 42: unexpected end of JSON input".
+func (e *EntryDecodeError) Error() string {
+	return errNotCompactable.Error() + ": " + e.Context + ": " + e.Err.Error()
+}
+
+// Is reports errNotCompactable.
+//
+// Example: errors.Is(&EntryDecodeError{Err: err}, errNotCompactable) is true.
+func (e *EntryDecodeError) Is(target error) bool {
+	return target == errNotCompactable
+}
+
+// Unwrap returns the JSON cause.
+//
+// Example: var se *json.SyntaxError; errors.As(err, &se).
+func (e *EntryDecodeError) Unwrap() error {
+	return e.Err
 }

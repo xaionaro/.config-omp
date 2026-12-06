@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -242,7 +243,7 @@ func (m Mover) placeAt(
 	case errors.Is(err, unix.EXDEV) && policy == collisionPreserved && op == placeLink:
 		return m.copyBlob(src, cand)
 	default:
-		return "", fmt.Errorf("placing %q at %q: %w", src, cand, err)
+		return "", &PlacementError{Op: "placing", Src: src, Dst: cand, Err: err}
 	}
 }
 
@@ -356,8 +357,9 @@ func (m Mover) copyBlob(
 	}
 	defer removeJoin(&_err, tmp.Name())
 	got, err := copyFile(src, tmp)
-	if err = errors.Join(err, tmp.Close()); err != nil {
-		return "", fmt.Errorf("copying %q: %w", src, err)
+	closeJoin(&err, tmp)
+	if err != nil {
+		return "", &PlacementError{Op: "copying", Src: src, Err: err}
 	}
 	if got != want {
 		return "", fmt.Errorf("copy of blob %q has sha256 %s", src, got)
@@ -369,7 +371,7 @@ func (m Mover) copyBlob(
 	case errors.Is(err, unix.EEXIST):
 		return dst, nil
 	default:
-		return "", fmt.Errorf("publishing copy of %q at %q: %w", src, dst, err)
+		return "", &PlacementError{Op: "publishing copy of", Src: src, Dst: dst, Err: err}
 	}
 }
 
@@ -419,24 +421,57 @@ func syncDir(dir string) (_err error) {
 	return d.Sync()
 }
 
-// closeJoin closes c and joins its error into *errp; use it deferred so no Close error is dropped.
+// closeJoin closes c and joins its error into *errp only when Close failed, so a successful Close leaves *errp
+// as it was; use it deferred so no Close error is dropped.
 //
 // Example: defer closeJoin(&_err, f).
 func closeJoin(
 	errp *error,
 	c io.Closer,
 ) {
-	*errp = errors.Join(*errp, c.Close())
+	if err := c.Close(); err != nil {
+		*errp = errors.Join(*errp, err)
+	}
 }
 
-// removeJoin removes an own temp path (file or tree) and joins a failure into *errp with its cause kept. A path that
-// is already gone counts as removed: a published candidate was renamed over its transcript, and an empty path names
-// no temp.
+// removeJoin removes an own temp path (file or tree) and joins a failure into *errp with its cause kept; a
+// successful removal leaves *errp as it was. A path that is already gone counts as removed: a published candidate
+// was renamed over its transcript, and an empty path names no temp.
 //
 // Example: defer removeJoin(&_err, scratchDir).
 func removeJoin(
 	errp *error,
 	path string,
 ) {
-	*errp = errors.Join(*errp, os.RemoveAll(path))
+	if err := os.RemoveAll(path); err != nil {
+		*errp = errors.Join(*errp, err)
+	}
+}
+
+// PlacementError reports a failed step of placing src (at Dst when the step has a destination); Err is the cause.
+//
+// Example: &PlacementError{Op: "placing", Src: "/s/p/a.jsonl", Dst: "/b/sessions/p/a.jsonl", Err: unix.EACCES}.
+type PlacementError struct {
+	Op  string
+	Src string
+	Dst string
+	Err error
+}
+
+// Error formats the step, the paths and the cause.
+//
+// Example: `placing "/s/a" at "/b/a": permission denied`.
+func (e *PlacementError) Error() string {
+	msg := e.Op + " " + strconv.Quote(e.Src)
+	if e.Dst != "" {
+		msg += " at " + strconv.Quote(e.Dst)
+	}
+	return msg + ": " + e.Err.Error()
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.Is(err, unix.EACCES).
+func (e *PlacementError) Unwrap() error {
+	return e.Err
 }

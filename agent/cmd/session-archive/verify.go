@@ -14,7 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"syscall"
+	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -61,10 +61,13 @@ var resumeRequests = []rpcRequest{
 type ResumeVerifier interface {
 	// Verify returns the gate's verdict as a rejection reason ("" = omp resumes candidate exactly as original) and,
 	// separately, the tool's own failures (scratch dir, copies, pipes, process start, cleanup). Only an omp process
-	// outcome — its exit, a timeout, EOF or a protocol error, or differing responses — is a rejection. It must not
-	// modify either file.
+	// outcome — its exit, a timeout, EOF or a protocol error, omp resuming another file than the copy it was given,
+	// or differing responses — is a rejection. An err whose every cause is fs.ErrNotExist reads as a vanished path
+	// (see keepItemError), so an own failure that is not a vanished path hides its ENOENT cause, as OmpStartError
+	// does. It must not modify either file.
 	//
-	// Example: rejection, err := v.Verify(ctx, orig, cand); err != nil fails the item, rejection != "" moves it only.
+	// Example: rejection, err := v.Verify(ctx, orig, cand); err fails the item unless every cause is
+	// fs.ErrNotExist (a skip); rejection != "" moves it only.
 	Verify(
 		ctx context.Context,
 		original string,
@@ -72,8 +75,9 @@ type ResumeVerifier interface {
 	) (Reason, error)
 }
 
-// OmpResumeVerifier resumes private copies of both transcripts with `omp --mode rpc` and compares their
-// get_session_stats and get_state responses, ignoring only data.sessionFile. Copies are needed because a resume
+// OmpResumeVerifier resumes private copies of both transcripts with `omp --mode rpc`, checks that each response's
+// data.sessionFile names the copy it resumed, then compares their get_session_stats and get_state responses,
+// ignoring only data.sessionFile. Copies are needed because a resume
 // appends records to the file it resumes.
 //
 // Example: OmpResumeVerifier{Binary: "omp", Scratch: s.Scratch()}.Verify(ctx, orig, cand).
@@ -228,12 +232,14 @@ func (v OmpResumeVerifier) resume(
 		return nil, "", err
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, "", OmpStartError{Binary: v.Binary, Err: err}
+		return nil, "", OmpStartError{Binary: v.Binary, err: err}
 	}
 
 	responses, protocolErr := sendAndRead(stdin, stdout)
 	closeErr := stdin.Close()
-	if errors.Is(closeErr, os.ErrClosed) || errors.Is(closeErr, syscall.EPIPE) {
+	// os/exec closes the parent's pipe ends itself once WaitDelay elapses after a timeout kill, so ErrClosed is the
+	// normal outcome of that path, not a failure.
+	if errors.Is(closeErr, os.ErrClosed) {
 		closeErr = nil
 	}
 	if outcome := errors.Join(protocolErr, cmd.Wait()); outcome != nil {
@@ -366,24 +372,47 @@ func cloneFile(
 		return nil
 	case errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.EXDEV), errors.Is(err, unix.EINVAL), errors.Is(err, unix.ENOTTY):
 	default:
-		return fmt.Errorf("reflinking %q: %w", src, err)
+		return &CloneError{Src: src, Err: err}
 	}
 	_, err = io.Copy(out, in)
 	return err
 }
 
-// OmpStartError is the tool's own failure to start omp for the gate. It deliberately has no Unwrap: a missing omp
-// binary (ENOENT) must fail the item, never read as the transcript having vanished. errors.As exposes the cause.
+// OmpStartError is the tool's own failure to start omp for the gate. Its cause is hidden from matching (unexported,
+// no Unwrap), so a missing omp binary (ENOENT) fails the item instead of reading as a vanished path; the cause
+// appears only in the message.
 //
-// Example: var se OmpStartError; errors.As(err, &se) then se.Err.
+// Example: OmpStartError{Binary: "omp", err: err}.
 type OmpStartError struct {
 	Binary string
-	Err    error
+	err    error
 }
 
 // Error implements error.
 //
 // Example: "starting omp \"omp\": exec: not found".
 func (e OmpStartError) Error() string {
-	return fmt.Sprintf("starting omp %q: %v", e.Binary, e.Err)
+	return fmt.Sprintf("starting omp %q: %v", e.Binary, e.err)
+}
+
+// CloneError is a failed reflink of a gate copy: Src is the source, Err the cause.
+//
+// Example: &CloneError{Src: "/s/p/x.jsonl", Err: unix.EOPNOTSUPP}.
+type CloneError struct {
+	Src string
+	Err error
+}
+
+// Error formats the source and the cause.
+//
+// Example: `reflinking "/s/p/x.jsonl": operation not supported`.
+func (e *CloneError) Error() string {
+	return "reflinking " + strconv.Quote(e.Src) + ": " + e.Err.Error()
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.Is(err, unix.EOPNOTSUPP).
+func (e *CloneError) Unwrap() error {
+	return e.Err
 }

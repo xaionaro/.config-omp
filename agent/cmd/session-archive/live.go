@@ -118,15 +118,21 @@ func (q OmpLeaseQuery) Query(
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = childWaitDelay
 	if err := cmd.Run(); err != nil {
-		return LeaseReport{}, fmt.Errorf("%w: omp session lease: %w (stderr: %s)", errLivenessUnknown, err,
-			bytes.TrimSpace(stderr.Bytes()))
+		return LeaseReport{}, &LivenessError{
+			Context: "omp session lease",
+			Err:     err,
+			Stderr:  append([]byte{}, bytes.TrimSpace(stderr.Bytes())...),
+		}
 	}
 	var report LeaseReport
 	dec := json.NewDecoder(&stdout)
 	// Fail closed: a field this tool does not know may be a new busy category omp added.
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&report); err != nil {
-		return LeaseReport{}, fmt.Errorf("%w: parsing omp session lease output %q: %w", errLivenessUnknown, stdout.String(), err)
+		return LeaseReport{}, &LivenessError{
+			Context: fmt.Sprintf("parsing omp session lease output %q", stdout.String()),
+			Err:     err,
+		}
 	}
 	if report.Held == nil || report.Unknown == nil {
 		return LeaseReport{}, fmt.Errorf("%w: omp session lease output %q lacks held or unknown", errLivenessUnknown,
@@ -198,7 +204,7 @@ func (c LiveCheck) FileLive(path string) (Reason, error) {
 func openPaths() (map[string]struct{}, error) {
 	pids, err := os.ReadDir(procRoot)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errLivenessUnknown, err)
+		return nil, &LivenessError{Err: err}
 	}
 	open := map[string]struct{}{}
 	for _, pid := range pids {
@@ -206,7 +212,7 @@ func openPaths() (map[string]struct{}, error) {
 			continue // not a process entry
 		}
 		if err := addOpenPaths(filepath.Join(procRoot, pid.Name(), "fd"), open); err != nil {
-			return nil, fmt.Errorf("%w: %w", errLivenessUnknown, err)
+			return nil, &LivenessError{Err: err}
 		}
 	}
 	return open, nil
@@ -241,4 +247,44 @@ func addOpenPaths(
 		}
 	}
 	return nil
+}
+
+// LivenessError is a failed liveness check (lease query or procfs scan): Context names the step (empty for a bare
+// procfs failure), Err the cause, Stderr the lease CLI's trimmed stderr (nil when there is none to show). It reports
+// errLivenessUnknown through Is, so the duty loops stop on it.
+//
+// Example: &LivenessError{Context: "omp session lease", Err: err, Stderr: []byte("boom")}.
+type LivenessError struct {
+	Context string
+	Err     error
+	Stderr  []byte
+}
+
+// Error formats the sentinel, the step, the cause and any stderr.
+//
+// Example: "cannot determine whether sessions are in use: omp session lease: exit status 1 (stderr: boom)".
+func (e *LivenessError) Error() string {
+	msg := errLivenessUnknown.Error() + ": "
+	if e.Context != "" {
+		msg += e.Context + ": "
+	}
+	msg += e.Err.Error()
+	if e.Stderr != nil {
+		msg += " (stderr: " + string(e.Stderr) + ")"
+	}
+	return msg
+}
+
+// Is reports errLivenessUnknown.
+//
+// Example: errors.Is(&LivenessError{Err: err}, errLivenessUnknown) is true.
+func (e *LivenessError) Is(target error) bool {
+	return target == errLivenessUnknown
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.Is(err, fs.ErrPermission).
+func (e *LivenessError) Unwrap() error {
+	return e.Err
 }
