@@ -37,6 +37,7 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
 ## Error Handling
 
 - Match explicitly suppressible errors with `errors.Is`/`errors.As`. If the function returns `error`, propagate unknown errors.
+- Wrap with `fmt.Errorf("...: %w", err)`, never `%v` or `%s`, so `errors.Is`/`errors.As` reach the cause.
 - Function signatures return `error`, never a concrete error type (`*ParseError`, `ErrFoo`). Use concrete types only for construction and `errors.As`/`errors.Is` matching.
 - Custom error types implement `Unwrap() error`.
 - Accumulate errors in `var errs []error`, return `errors.Join(errs...)`.
