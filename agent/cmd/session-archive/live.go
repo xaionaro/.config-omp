@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -42,6 +43,11 @@ type Reason string
 //
 // Example: a transcript appended to while its candidate was verified.
 const reasonChanged Reason = "changed during the run"
+
+// reasonAncestor prefixes the Reason of an item kept because a live session reaches it through parentSession.
+//
+// Example: "ancestor of a live session: live: lease held [01a2...] unknown []".
+const reasonAncestor Reason = "ancestor of a live session: "
 
 // logSkip logs that item is skipped this run for why; an empty why logs nothing.
 //
@@ -138,43 +144,58 @@ func (q OmpLeaseQuery) Query(
 
 // LiveCheck decides whether a session group, or a single file, is in use right now.
 //
-// Example: why, err := LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}.GroupLive(ctx, entries).
+// Example: why, err := LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}.ScopeLive(ctx, target, liveScope{}).
 type LiveCheck struct {
 	Leases LeaseQuery
 }
 
-// GroupLive returns why the group with entries is live, or "" when it is not: any transcript id in it (nested
-// included) is lease-held or unknown to omp, or any path in it is open in any process. Call it immediately before
-// moving the group. A failure to determine liveness is a LivenessError; a group-local read failure is not.
+// ScopeLive returns why target, or a descendant session that reaches it through parentSession, is in use, or ""
+// when neither is: any of their session IDs is lease-held or unknown to omp, or any of their paths is open in any
+// process. One lease query and one procfs scan cover both. A blocker that only a descendant explains reads
+// "ancestor of a live session: ...". A failure to determine liveness is a LivenessError.
 //
-// Example: why, err := c.GroupLive(ctx, entries).
-func (c LiveCheck) GroupLive(
+// Example: why, err := c.ScopeLive(ctx, target, descendants).
+func (c LiveCheck) ScopeLive(
 	ctx context.Context,
-	entries []groupEntry,
+	target liveScope,
+	descendants liveScope,
 ) (Reason, error) {
-	ids, err := transcriptIDs(entries)
-	if err != nil {
-		return "", err
-	}
+	ids := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(target.IDs), descendants.IDs...))))
 	if len(ids) > 0 {
 		report, err := c.Leases.Query(ctx, ids)
 		if err != nil {
 			return "", err
 		}
 		if report.Busy() {
-			return Reason(fmt.Sprintf("live: lease held %v unknown %v", report.Held, report.Unknown)), nil
+			why := Reason(fmt.Sprintf("live: lease held %v unknown %v", report.Held, report.Unknown))
+			if slices.ContainsFunc(append(slices.Clone(report.Held), report.Unknown...), target.has) {
+				return why, nil
+			}
+			return reasonAncestor + why, nil
 		}
 	}
 	open, err := openPaths()
 	if err != nil {
 		return "", err
 	}
-	for _, e := range entries {
-		if _, busy := open[e.Path]; busy {
-			return Reason(fmt.Sprintf("live: %q is open", e.Path)), nil
+	for _, p := range target.Paths {
+		if _, busy := open[p]; busy {
+			return Reason(fmt.Sprintf("live: %q is open", p)), nil
+		}
+	}
+	for _, p := range descendants.Paths {
+		if _, busy := open[p]; busy {
+			return reasonAncestor + Reason(fmt.Sprintf("live: %q is open", p)), nil
 		}
 	}
 	return "", nil
+}
+
+// has reports whether id is one of s's session IDs.
+//
+// Example: slices.ContainsFunc(report.Held, target.has).
+func (s liveScope) has(id SessionID) bool {
+	return slices.Contains(s.IDs, id)
 }
 
 // FileLive returns why path is live ("is open"), or "" when no process has it open.

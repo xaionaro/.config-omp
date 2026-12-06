@@ -218,26 +218,13 @@ type entryRecord struct {
 	Summary                      json.RawMessage `json:"summary"`
 	FirstKeptEntryID             EntryID         `json:"firstKeptEntryId"`
 	ProviderReplayThroughEntryID EntryID         `json:"providerReplayThroughEntryId"`
-	ParentSession                json.RawMessage `json:"parentSession"`
 }
 
-// isSessionHeader reports whether r is a transcript's session header.
+// isSessionHeader reports whether r is a transcript's session header, by headerRecord's rule.
 //
 // Example: {"type":"session","id":"01a2..."} is a header.
 func (r entryRecord) isSessionHeader() bool {
-	return r.Type == entrySession && r.ID != ""
-}
-
-// parentSession returns the header's optional parentSession string; a missing or non-string value names no parent,
-// so a malformed optional field never turns a valid header into a non-transcript.
-//
-// Example: {"type":"session","id":"b","parentSession":"/s/p/a.jsonl"} has parent "/s/p/a.jsonl".
-func (r entryRecord) parentSession() string {
-	var parent string
-	if json.Unmarshal(r.ParentSession, &parent) != nil {
-		return ""
-	}
-	return parent
+	return headerRecord{Type: r.Type, ID: SessionID(r.ID)}.isSessionHeader()
 }
 
 // summarized reports whether r is a compaction whose summary is a non-empty string.

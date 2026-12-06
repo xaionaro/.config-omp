@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -88,7 +89,11 @@ func (a Archiver) archiveUnusedGroup(
 }
 
 // groupBlocker is unused's final check right before the move: why g may not move now (modified since cutoff, live,
-// or the ancestor of a live session through parentSession), or "" when it may. The caller logs the reason.
+// or the ancestor of a live session through parentSession), or "" when it may. The group's transcripts are read
+// first: only a group that removes a transcript observes the store's ancestry. Its own and its descendants'
+// liveness is one query after that observation, and the group is re-listed last, so a member added or modified
+// during the observation or the query keeps it. A session that starts between this check and the move is not
+// excluded: omp's lease is a query, not a reservation. The caller logs the reason.
 //
 // Example: why, err := a.groupBlocker(ctx, g, cutoff).
 func (a Archiver) groupBlocker(
@@ -103,13 +108,40 @@ func (a Archiver) groupBlocker(
 	if !newestModTime(entries).Before(cutoff) {
 		return reasonChanged, nil
 	}
-	why, err := a.Live.GroupLive(ctx, entries)
+	target, transcripts, err := groupScope(entries)
+	if err != nil {
+		return "", err
+	}
+	var descendants liveScope
+	if len(transcripts) > 0 {
+		if descendants, err = a.descendantScope(transcripts); err != nil {
+			return "", err
+		}
+	}
+	why, err := a.Live.ScopeLive(ctx, target, descendants)
 	if err != nil || why != "" {
 		return why, err
 	}
-	paths := make([]string, len(entries))
-	for i, e := range entries {
-		paths[i] = e.Path
+	now, err := a.Store.RelistGroup(g.Key)
+	if err != nil {
+		return "", err
 	}
-	return a.liveDescendant(ctx, paths)
+	nowEntries, err := now.Entries()
+	if err != nil {
+		return "", err
+	}
+	if !slices.EqualFunc(entries, nowEntries, sameEntryPath) || !newestModTime(nowEntries).Before(cutoff) {
+		return reasonChanged, nil
+	}
+	return "", nil
+}
+
+// sameEntryPath reports whether two group entries name the same path.
+//
+// Example: slices.EqualFunc(before, after, sameEntryPath).
+func sameEntryPath(
+	a groupEntry,
+	b groupEntry,
+) bool {
+	return a.Path == b.Path
 }

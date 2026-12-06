@@ -18,10 +18,16 @@ import (
 )
 
 const (
-	// headerScanLimit bounds the transcript header window, excluding a one-byte newline lookahead.
+	// headerScanLimit is the first transcript header window, excluding a one-byte newline lookahead; a leading record
+	// that is still a possible JSON object at its end grows the read to headerMaxPrefix.
 	//
-	// Example: a transcript's `{"type":"session",...}` record lies within its first headerScanLimit bytes.
+	// Example: a transcript's `{"type":"session",...}` record usually lies within its first headerScanLimit bytes.
 	headerScanLimit = 16 << 10
+
+	// headerMaxPrefix is the largest leading prefix read to find a header, omp's own session header reader budget.
+	//
+	// Example: a one-line header of 20 KiB is read in full; one still incomplete at 1 MiB is an uncertainty error.
+	headerMaxPrefix = 1 << 20
 
 	// headerRecordLimit is how many leading records may hold the session header (an optional title slot comes first).
 	//
@@ -469,24 +475,36 @@ func newestModTime(entries []groupEntry) time.Time {
 	return newest
 }
 
-// transcriptIDs returns the session ids of every transcript among entries, nested subagent transcripts included.
+// liveScope is what a liveness check covers: session IDs to query leases for and paths that must not be open.
 //
-// Example: ids, err := transcriptIDs(entries) before querying omp session leases.
-func transcriptIDs(entries []groupEntry) ([]SessionID, error) {
-	var ids []SessionID
+// Example: liveScope{IDs: []SessionID{"01a2..."}, Paths: []string{"/s/p/x.jsonl", "/s/p/x"}}.
+type liveScope struct {
+	IDs   []SessionID
+	Paths []string
+}
+
+// groupScope returns the liveness scope of a group's entries (every transcript ID, nested subagents included, and
+// every path) and the transcript paths among them, which moving the group removes.
+//
+// Example: scope, transcripts, err := groupScope(entries).
+func groupScope(entries []groupEntry) (liveScope, []string, error) {
+	var scope liveScope
+	var transcripts []string
 	for _, e := range entries {
+		scope.Paths = append(scope.Paths, e.Path)
 		if !e.Info.Mode().IsRegular() {
 			continue
 		}
 		h, err := readTranscriptHeader(e.Path)
 		if err != nil {
-			return nil, err
+			return liveScope{}, nil, err
 		}
 		if h.ID != "" {
-			ids = append(ids, h.ID)
+			scope.IDs = append(scope.IDs, h.ID)
+			transcripts = append(transcripts, e.Path)
 		}
 	}
-	return ids, nil
+	return scope, transcripts, nil
 }
 
 // SessionID is an omp session id as written in a transcript header and used by the session lease.
@@ -494,19 +512,76 @@ func transcriptIDs(entries []groupEntry) ([]SessionID, error) {
 // Example: SessionID("01a1b3e4-a712-7360-b5ec-829e3c86bf29").
 type SessionID string
 
-// transcriptHeader is what a transcript's session header says: the session id, and the session it continues or
-// branches from (parentSession: an absolute transcript path or a bare session id; "" when none).
+// ParentRef is a header's parentSession reference: an absolute transcript Path, or a bare session ID. Both are
+// empty when the header names no parent.
 //
-// Example: transcriptHeader{ID: "01a2...", Parent: "/home/u/.omp/agent/sessions/p/<ts>_01a1....jsonl"}.
+// Example: ParentRef{Path: "/home/u/.omp/agent/sessions/p/<ts>_01a1....jsonl"} or ParentRef{ID: "01a1..."}.
+type ParentRef struct {
+	Path string
+	ID   SessionID
+}
+
+// parseParentRef interprets a header's raw parentSession: absent, non-string or empty names no parent; an absolute
+// path is a path reference; a relative pathname (with a separator or the transcript suffix) names nothing; any other
+// string is a bare session ID.
+//
+// Example: parseParentRef(json.RawMessage(`"01a1..."`)) is ParentRef{ID: "01a1..."}.
+func parseParentRef(raw json.RawMessage) (ParentRef, error) {
+	if len(raw) == 0 {
+		return ParentRef{}, nil
+	}
+	var parent string
+	switch err := json.Unmarshal(raw, &parent); {
+	case err == nil:
+	case errors.As(err, new(*json.UnmarshalTypeError)):
+		// parentSession is optional; a non-string value names no parent and leaves the header valid.
+		return ParentRef{}, nil
+	default:
+		return ParentRef{}, err
+	}
+	switch {
+	case parent == "":
+		return ParentRef{}, nil
+	case filepath.IsAbs(parent):
+		return ParentRef{Path: parent}, nil
+	case strings.ContainsRune(parent, filepath.Separator), strings.HasSuffix(parent, transcriptSuffix):
+		return ParentRef{}, nil
+	default:
+		return ParentRef{ID: SessionID(parent)}, nil
+	}
+}
+
+// transcriptHeader is what a transcript's session header says: the session id, and the session it continues or
+// branches from.
+//
+// Example: transcriptHeader{ID: "01a2...", Parent: ParentRef{ID: "01a1..."}}.
 type transcriptHeader struct {
 	ID     SessionID
-	Parent string
+	Parent ParentRef
+}
+
+// headerRecord is the subset of a leading transcript record that identifies a session header.
+//
+// Example: {"type":"session","id":"01a2...","parentSession":"/s/p/a.jsonl"}.
+type headerRecord struct {
+	Type          EntryType       `json:"type"`
+	ID            SessionID       `json:"id"`
+	ParentSession json.RawMessage `json:"parentSession"`
+}
+
+// isSessionHeader reports whether r is a transcript's session header.
+//
+// Example: {"type":"session","id":"01a2..."} is a header.
+func (r headerRecord) isSessionHeader() bool {
+	return r.Type == entrySession && r.ID != ""
 }
 
 // readTranscriptHeader returns the session header of transcript path, or a zero header if none of its first
-// headerRecordLimit complete records within headerScanLimit bytes is a session header. A JSON syntax or type error
-// in a complete record is a normal non-transcript result; any other error is returned. A malformed optional
-// parentSession leaves a valid header a transcript with no parent.
+// headerRecordLimit complete records is a session header. A record is complete at its LF or at true EOF. The read
+// starts at headerScanLimit and grows, continuing the same read, to headerMaxPrefix only while a leading record is
+// still a possible JSON object at the end of what was read. A JSON syntax or type error in a complete record, or a
+// leading record that can no longer be valid JSON, is a normal non-transcript result. A record still possibly valid
+// at headerMaxPrefix is a HeaderUncertainError; any other error is returned.
 //
 // Example: h, err := readTranscriptHeader(".../x.jsonl"); h.ID == "" means not a transcript.
 func readTranscriptHeader(path string) (_ transcriptHeader, _err error) {
@@ -516,32 +591,116 @@ func readTranscriptHeader(path string) (_ transcriptHeader, _err error) {
 	}
 	defer closeJoin(&_err, f)
 
-	// One byte of lookahead distinguishes a newline at the boundary from a record that continues past it.
-	head, err := io.ReadAll(io.LimitReader(f, headerScanLimit+1))
-	if err != nil {
-		return transcriptHeader{}, err
+	var head []byte
+	for _, limit := range []int{headerScanLimit, headerMaxPrefix} {
+		// One byte of lookahead distinguishes a newline at the boundary from a record that continues past it.
+		var eof bool
+		if head, eof, err = readPrefix(f, head, limit+1); err != nil {
+			return transcriptHeader{}, err
+		}
+		h, decided, err := scanHeaderRecords(head, eof)
+		if err != nil || decided {
+			return h, err
+		}
 	}
+	return transcriptHeader{}, HeaderUncertainError{Path: path}
+}
+
+// readPrefix continues reading r into head until head holds n bytes or r ends; eof reports that r ended.
+//
+// Example: head, eof, err := readPrefix(f, head, headerScanLimit+1).
+func readPrefix(
+	r io.Reader,
+	head []byte,
+	n int,
+) (_ []byte, eof bool, _ error) {
+	head = slices.Grow(head, n-len(head))
+	read, err := io.ReadFull(r, head[len(head):n])
+	head = head[:len(head)+read]
+	switch {
+	case err == nil:
+		return head, false, nil
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return head, true, nil
+	default:
+		return head, false, err
+	}
+}
+
+// scanHeaderRecords decides from the bytes read so far whether they hold a session header; decided is false when a
+// leading record continues past them and may still be valid.
+//
+// Example: h, decided, err := scanHeaderRecords(head, eof).
+func scanHeaderRecords(
+	head []byte,
+	eof bool,
+) (_ transcriptHeader, decided bool, _ error) {
 	// The head is already bounded and in memory, so it is split into records directly; a line scanner would apply
 	// the bound a second time and add an error of its own.
 	for record, rest := 0, head; record < headerRecordLimit && len(rest) > 0; record++ {
 		line, next, terminated := bytes.Cut(rest, []byte{'\n'})
-		if !terminated && len(head) > headerScanLimit {
-			break
+		if !terminated && !eof {
+			return transcriptHeader{}, !jsonObjectMayContinue(line), nil
 		}
 		rest = next
-		var rec entryRecord
+		var rec headerRecord
 		switch err := json.Unmarshal(line, &rec); {
 		case err == nil:
 		case errors.As(err, new(*json.SyntaxError)), errors.As(err, new(*json.UnmarshalTypeError)):
-			return transcriptHeader{}, nil
+			return transcriptHeader{}, true, nil
 		default:
-			return transcriptHeader{}, err
+			return transcriptHeader{}, true, err
 		}
-		if rec.isSessionHeader() {
-			return transcriptHeader{ID: SessionID(rec.ID), Parent: rec.parentSession()}, nil
+		if !rec.isSessionHeader() {
+			continue
+		}
+		parent, err := parseParentRef(rec.ParentSession)
+		return transcriptHeader{ID: rec.ID, Parent: parent}, true, err
+	}
+	return transcriptHeader{}, true, nil
+}
+
+// jsonObjectMayContinue reports whether prefix can still be the start of exactly one JSON object followed only by
+// whitespace: it opens with an object and has no syntax error or second value before its end.
+//
+// Example: jsonObjectMayContinue([]byte(`{"type":"sess`)) is true; jsonObjectMayContinue([]byte(`{}!`)) is false.
+func jsonObjectMayContinue(prefix []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	depth := 0
+	for first := true; ; first = false {
+		tok, err := dec.Token()
+		switch {
+		case err == nil:
+		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+			// The prefix ended inside or right after the object: more bytes may complete the record.
+			return true
+		default:
+			return false
+		}
+		switch {
+		case first && tok != json.Delim('{'), !first && depth == 0:
+			return false
+		case tok == json.Delim('{'), tok == json.Delim('['):
+			depth++
+		case tok == json.Delim('}'), tok == json.Delim(']'):
+			depth--
 		}
 	}
-	return transcriptHeader{}, nil
+}
+
+// HeaderUncertainError is a transcript whose leading record is still a possibly valid session header at
+// headerMaxPrefix: whether it is a transcript, and what it names as its parent, is unknown.
+//
+// Example: HeaderUncertainError{Path: "/s/p/x.jsonl"}.
+type HeaderUncertainError struct {
+	Path string
+}
+
+// Error names the path and the limit.
+//
+// Example: `"/s/p/x.jsonl": leading record still incomplete at 1048576 bytes`.
+func (e HeaderUncertainError) Error() string {
+	return strconv.Quote(e.Path) + ": leading record still incomplete at " + strconv.Itoa(headerMaxPrefix) + " bytes"
 }
 
 // RootKind names a root the store resolves.

@@ -227,7 +227,7 @@ func (a Archiver) archiveBig(
 		logSkip(ctx, t.Path, Reason(fmt.Sprintf("active: modified within %v", activeWindow)))
 		return nil
 	}
-	why, err := a.bigLive(ctx, t)
+	why, err := a.bigLive(ctx, t, false)
 	if err != nil || why != "" {
 		logSkip(ctx, t.Path, why)
 		return err
@@ -302,7 +302,7 @@ func (a Archiver) tryReplace(
 }
 
 // moveBig preserves t's blobs, makes the final check and moves t to backup at once. Moving a transcript removes its
-// path, so the final check also keeps a transcript that a live session reaches through parentSession; a verified
+// path, so its final check also keeps a transcript that a live session reaches through parentSession; a verified
 // replacement keeps the path and id, so tryReplace's publish needs no such check.
 //
 // Example: err := a.moveBig(ctx, t, s0, backup).
@@ -316,10 +316,7 @@ func (a Archiver) moveBig(
 	if err != nil {
 		return err
 	}
-	why, err := a.targetBlocker(ctx, t, s0)
-	if err == nil && why == "" && t.Kind == bigTranscript {
-		why, err = a.liveDescendant(ctx, []string{t.Path})
-	}
+	why, err := a.targetBlocker(ctx, t, s0, t.Kind == bigTranscript)
 	if err != nil || why != "" {
 		logSkip(ctx, t.Path, why)
 		return err
@@ -336,15 +333,25 @@ func (a Archiver) moveBig(
 // for a shrink backup, which omp never opens or leases. An other file needs the group's lease because omp appends
 // the change journal from the process that holds the session and opens it per record, so open descriptors cannot
 // show it in use, and moving it while the session runs orphans the change chain of every path the session already
-// touched; the live session also reads its local:// artifacts back.
+// touched; the live session also reads its local:// artifacts back. With removesPath, every session that reaches t
+// through parentSession is checked too, in the same query; their discovery comes first, so the target's own scope
+// is read and queried after it.
 //
-// Example: why, err := a.bigLive(ctx, t).
+// Example: why, err := a.bigLive(ctx, t, false).
 func (a Archiver) bigLive(
 	ctx context.Context,
 	t bigTarget,
+	removesPath bool,
 ) (Reason, error) {
 	switch t.Kind {
 	case bigTranscript, bigOtherFile:
+		var descendants liveScope
+		if removesPath {
+			var err error
+			if descendants, err = a.descendantScope([]string{t.Path}); err != nil {
+				return "", err
+			}
+		}
 		g, err := a.Store.GroupOf(t.Path)
 		if err != nil {
 			return "", err
@@ -353,7 +360,11 @@ func (a Archiver) bigLive(
 		if err != nil {
 			return "", err
 		}
-		return a.Live.GroupLive(ctx, entries)
+		target, _, err := groupScope(entries)
+		if err != nil {
+			return "", err
+		}
+		return a.Live.ScopeLive(ctx, target, descendants)
 	case bigShrinkBackup:
 		return a.Live.FileLive(t.Path)
 	default:
@@ -362,15 +373,18 @@ func (a Archiver) bigLive(
 }
 
 // targetBlocker is big's final check right before placement: why t may not be placed now (live, or changed since
-// s0), or "" when it may. The caller logs the reason.
+// s0, checked last so a change during the liveness query counts), or "" when it may. removesPath adds the
+// parentSession descendants to the liveness check (bigLive). The caller logs the reason. Only omp's lease query and
+// open descriptors are checked: a session that starts between this check and the move is not excluded.
 //
-// Example: why, err := a.targetBlocker(ctx, t, s0).
+// Example: why, err := a.targetBlocker(ctx, t, s0, true).
 func (a Archiver) targetBlocker(
 	ctx context.Context,
 	t bigTarget,
 	s0 fileSnapshot,
+	removesPath bool,
 ) (Reason, error) {
-	why, err := a.bigLive(ctx, t)
+	why, err := a.bigLive(ctx, t, removesPath)
 	if err != nil || why != "" {
 		return why, err
 	}
@@ -441,7 +455,7 @@ func (a Archiver) publishCandidate(
 	if err != nil {
 		return 0, err
 	}
-	why, err := a.targetBlocker(ctx, t, s0)
+	why, err := a.targetBlocker(ctx, t, s0, false)
 	if err != nil {
 		return 0, err
 	}
