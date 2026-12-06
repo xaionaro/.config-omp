@@ -37,7 +37,7 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
 ## Error Handling
 
 - Match explicitly suppressible errors with `errors.Is`/`errors.As`.
-- Build every error, including one without a cause such as `UnknownCodecError{Name: name}`, from a custom error type whose fields carry the context, never with `errors.New` or `fmt.Errorf`. Pass `errors.Join` only errors built this way or received errors as they are. Return an external contract's error in its documented form, such as `io.EOF` from `Read` or `*fs.PathError` from `fs.FS.Open`. Define one type per failure kind and reuse it across call sites:
+- Build every error, including one without a cause such as `UnknownCodecError{Name: name}`, from a custom error type whose fields carry the context. Pass `errors.Join` only errors built this way or received errors as they are. Return an external contract's error in its documented form, such as `io.EOF` from `Read` or `*fs.PathError` from `fs.FS.Open`. Define one type per failure kind and reuse it across call sites:
   ```go
   type DecodeError struct {
       Offset ByteOffset
@@ -47,8 +47,8 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
   func (e DecodeError) Error() string { return fmt.Sprintf("decode at offset %d: %v", e.Offset, e.Err) }
   func (e DecodeError) Unwrap() error { return e.Err }
   ```
-- Custom error types are values. Give them value receivers and construct and return them as `DecodeError{...}`, never `&DecodeError{...}`: a pointer stays mutable after return, and a nil one returned as `error` is non-nil. Match them by value type: `errors.As(err, &DecodeError{})` matches a `DecodeError` and misses a `*DecodeError`. Never use them as an `errors.Is` target: it compares every field with `==` and can panic on an uncomparable cause.
-- Function signatures return `error`, never a concrete error type such as `ParseError`. Use concrete types only for construction and matching.
+- Custom error types are values. Give them value receivers, construct and return them as `DecodeError{...}`, and match them only with `errors.As(err, &DecodeError{})`.
+- Declare error results as `error`. Use concrete error types only for construction and matching.
 - An error type with a cause implements `Unwrap() error`. Where coding-common requires hiding the cause from matching, omit `Unwrap` and keep the cause in an unexported field. Keep conditions the function's contract exposes, such as `context.Canceled` from its `ctx`, matchable through an `Is` method on that type.
 - Accumulate errors in `var errs []error`, return `errors.Join(errs...)`.
 - Switch on error type:
