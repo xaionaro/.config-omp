@@ -156,7 +156,10 @@ func run(
 	dryRun := fset.Bool("dry-run", false, "log planned actions and change nothing")
 	minAge := fset.Duration("min-age", defaultMinAge, "unused, all: minimum time since a group's newest modification")
 	if err := fset.Parse(args[1:]); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return UsageError{Problem: badFlagProblem, Err: err}
 	}
 	if fset.NArg() > 0 {
 		return UsageError{Problem: extraArgumentsProblem, Args: fset.Args()}
@@ -246,16 +249,21 @@ const (
 	//
 	// Example: UsageError{Problem: extraArgumentsProblem, Args: []string{"x"}}.
 	extraArgumentsProblem
+	// badFlagProblem is a flag the flag package rejected; Err is its error.
+	//
+	// Example: UsageError{Problem: badFlagProblem, Err: err}.
+	badFlagProblem
 )
 
-// UsageError is a wrong command line: Problem names it, Name and Args carry the offending input. main reports it,
-// like flag.ErrHelp from -h, with exit status 2.
+// UsageError is a wrong command line: Problem names it, Name and Args carry the offending input, Err the flag
+// package's error for badFlagProblem. main reports it, like flag.ErrHelp from -h, with exit status 2.
 //
 // Example: UsageError{Problem: unknownSubcommandProblem, Name: "gc"}.
 type UsageError struct {
 	Problem UsageProblem
 	Name    string
 	Args    []string
+	Err     error
 }
 
 // Error names the problem and the input.
@@ -269,13 +277,22 @@ func (e UsageError) Error() string {
 		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big or all"
 	case extraArgumentsProblem:
 		return "unexpected arguments [" + strings.Join(e.Args, " ") + "]"
+	case badFlagProblem:
+		return e.Err.Error()
 	default:
 		return "UsageProblem(" + strconv.Itoa(int(e.Problem)) + ")"
 	}
 }
 
+// Unwrap returns the flag package's error for badFlagProblem, nil otherwise.
+//
+// Example: errors.Unwrap(UsageError{Problem: badFlagProblem, Err: err}) is err.
+func (e UsageError) Unwrap() error {
+	return e.Err
+}
+
 // isUsageFailure reports whether err is a wrong command line: a UsageError, or flag.ErrHelp from -h, after which
-// the flag package has already printed the usage text. A bad flag is neither and fails the run with exit status 1.
+// the flag package has already printed the usage text.
 //
 // Example: isUsageFailure(UsageError{Problem: missingSubcommandProblem}) is true.
 func isUsageFailure(err error) bool {

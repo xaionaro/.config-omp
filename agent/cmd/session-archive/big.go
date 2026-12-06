@@ -241,7 +241,7 @@ func (a Archiver) archiveBig(
 		return a.moveBig(ctx, t, s0, backup)
 	case bigTranscript:
 	default:
-		return UnknownValueError{Kind: bigTargetKindEnum, Value: int(t.Kind)}
+		return UnknownValueError{Kind: bigKindEnum, Value: int(t.Kind)}
 	}
 	outcome, err := a.tryReplace(ctx, t, s0, backup)
 	if err != nil {
@@ -340,7 +340,7 @@ func (a Archiver) bigLive(
 	case bigShrinkBackup:
 		return a.Live.FileLive(t.Path)
 	default:
-		return "", UnknownValueError{Kind: bigTargetKindEnum, Value: int(t.Kind)}
+		return "", UnknownValueError{Kind: bigKindEnum, Value: int(t.Kind)}
 	}
 }
 

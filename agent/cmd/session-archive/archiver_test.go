@@ -637,7 +637,7 @@ func TestUsageFailure(t *testing.T) {
 		"unknown subcommand": {[]string{"gc"}, true},
 		"extra argument":     {[]string{"all", "x"}, true},
 		"help flag":          {[]string{"all", "-h"}, true},
-		"bad flag":           {[]string{"all", "-nope"}, false},
+		"bad flag":           {[]string{"all", "-nope"}, true},
 	} {
 		err := run(ctx, tc.args)
 		require.Error(t, err, name)

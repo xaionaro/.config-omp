@@ -20,10 +20,10 @@ const (
 	//
 	// Example: UnknownValueError{Kind: placeOpEnum, Value: 9}.
 	placeOpEnum
-	// bigTargetKindEnum is the kind of a big target.
+	// bigKindEnum is bigKind.
 	//
-	// Example: UnknownValueError{Kind: bigTargetKindEnum, Value: 9}.
-	bigTargetKindEnum
+	// Example: UnknownValueError{Kind: bigKindEnum, Value: 9}.
+	bigKindEnum
 	// replaceOutcomeEnum is replaceOutcome.
 	//
 	// Example: UnknownValueError{Kind: replaceOutcomeEnum, Value: 9}.
@@ -41,7 +41,7 @@ func (k EnumKind) String() string {
 		return "collision policy"
 	case placeOpEnum:
 		return "placement"
-	case bigTargetKindEnum:
+	case bigKindEnum:
 		return "big target kind"
 	case replaceOutcomeEnum:
 		return "replace outcome"
