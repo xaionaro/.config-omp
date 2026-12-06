@@ -17,7 +17,7 @@ Read and apply [Coding: Common](../coding-common/SKILL.md) alongside these Go-sp
 
 - Named types for domain concepts (`type UserID uint64`, not bare `uint64`). Typed constants with iota. Use generics instead of `any`/`interface{}`.
 - A set of named values goes on an integer kind. For a closed set or fixed flag set whose wire form is fixed, keep the integer backing and translate in the marshalers. An ordered quantity goes on `int` unless range exceeding `int32`, interop, or footprint over millions of instances forces a specific kind. Fractional values go on integer kinds when exactness is required, float kinds only where rounding error is acceptable. A fixed set of up to 64 independent combinable flags goes on `uint64`. A growing flag set, or one over 64 flags, goes on a struct of bools.
-- Struct fields are exported by default. Only unexport a field when external mutation would violate an invariant maintained by the type's methods.
+- Struct fields are exported by default. Only unexport a field when external mutation would violate an invariant maintained by the type's methods, or to hide an error's cause from matching.
 
 ## File tree
 
@@ -40,15 +40,16 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
 - Build a replacement error from a custom error type whose fields carry the context, never with `fmt.Errorf`. Define one type per failure kind and reuse it across call sites:
   ```go
   type DecodeError struct {
-      Offset int64
+      Offset ByteOffset
       Err    error
   }
 
   func (e DecodeError) Error() string { return fmt.Sprintf("decode at offset %d: %v", e.Offset, e.Err) }
   func (e DecodeError) Unwrap() error { return e.Err }
   ```
-- Function signatures return `error`, never a concrete error type (`*ParseError`, `ErrFoo`). Use concrete types only for construction and `errors.As`/`errors.Is` matching.
-- Custom error types implement `Unwrap() error`, except where coding-common hides the cause from matching: omit `Unwrap` there.
+  <!-- TODO: Errors created without a cause, such as `fmt.Errorf("bad codec %q", name)`, stay untyped and unmatchable; if the strong-typing preference covers them, extend this rule to every created error. -->
+- Function signatures return `error`, never a concrete error type (`ParseError`, `ErrFoo`). Use concrete types only for construction and `errors.As`/`errors.Is` matching.
+- Custom error types implement `Unwrap() error`. Where coding-common requires hiding the cause from matching, omit `Unwrap` and keep the cause in an unexported field. Keep conditions the function's contract exposes, such as `context.Canceled` from its `ctx`, matchable through an `Is` method on that type.
 - Accumulate errors in `var errs []error`, return `errors.Join(errs...)`.
 - Switch on error type:
   ```go
