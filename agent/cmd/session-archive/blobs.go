@@ -94,40 +94,18 @@ func blobNameHash(name string) (BlobHash, bool) {
 	return BlobHash(m[1]), true
 }
 
-// blobRefs returns every blob hash referenced by regular files among paths' trees, streaming each file in
-// fixed-size chunks.
+// blobRefs returns every blob hash referenced by the regular files at paths, streaming each file in fixed-size
+// chunks.
 //
-// Example: refs, err := blobRefs([]string{"/s/p/x.jsonl", "/s/p/x"}).
+// Example: refs, err := blobRefs([]string{"/s/p/x.jsonl", "/s/p/x/local/a.md"}).
 func blobRefs(paths []string) (map[BlobHash]struct{}, error) {
 	refs := map[BlobHash]struct{}{}
-	for _, root := range paths {
-		if err := addTreeBlobRefs(root, refs); err != nil {
+	for _, p := range paths {
+		if err := addFileBlobRefs(p, refs); err != nil {
 			return nil, err
 		}
 	}
 	return refs, nil
-}
-
-// addTreeBlobRefs adds the blob hashes referenced by every regular file in root's tree to refs.
-//
-// Example: err := addTreeBlobRefs("/s/p/x", refs).
-func addTreeBlobRefs(
-	root string,
-	refs map[BlobHash]struct{},
-) error {
-	var c entryCollector
-	if err := filepath.WalkDir(root, c.visit); err != nil {
-		return err
-	}
-	for _, e := range c.entries {
-		if !e.Info.Mode().IsRegular() {
-			continue
-		}
-		if err := addFileBlobRefs(e.Path, refs); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // addFileBlobRefs adds the blob hashes referenced in file path to refs.

@@ -161,8 +161,10 @@ type liveScope struct {
 
 // ScopeLive returns why target, or a descendant session that reaches it through parentSession, is in use, or ""
 // when neither is: any of their session IDs is lease-held or unknown to omp, or any of their paths is open in any
-// process. One lease query and one procfs scan cover both. A blocker that target explains comes first; one only a
-// descendant explains reads "ancestor of a live session: ...". A failure to determine liveness is a LivenessError.
+// process. Every ID is attributed to one side (target wins for an ID on both) and the union is queried once, sorted;
+// at most one procfs scan follows, only when the lease alone does not decide. The order is: lease error, target
+// lease, target open path, descendant-only lease, descendant open path, clear; only a descendant-only blocker reads
+// "ancestor of a live session: ...". A failure to determine liveness is a LivenessError.
 //
 // Example: why, err := c.ScopeLive(ctx, target, descendants).
 func (c LiveCheck) ScopeLive(
@@ -170,71 +172,79 @@ func (c LiveCheck) ScopeLive(
 	target liveScope,
 	descendants liveScope,
 ) (Reason, error) {
-	why, err := c.leaseReason(ctx, target, descendants)
-	if err != nil || why != "" {
-		return why, err
+	isTarget := make(map[SessionID]bool, len(target.IDs)+len(descendants.IDs))
+	for _, id := range descendants.IDs {
+		isTarget[id] = false
+	}
+	for _, id := range target.IDs {
+		isTarget[id] = true
+	}
+	var report LeaseReport
+	if len(isTarget) > 0 {
+		var err error
+		if report, err = c.Leases.Query(ctx, slices.Sorted(maps.Keys(isTarget))); err != nil {
+			return "", err
+		}
+	}
+	var leaseWhy Reason
+	if report.Busy() {
+		leaseWhy = Reason(fmt.Sprintf("live: lease held %v unknown %v", report.Held, report.Unknown))
+	}
+	if leaseWhy != "" && (anyTarget(report.Held, isTarget) || anyTarget(report.Unknown, isTarget)) {
+		return leaseWhy, nil
+	}
+	if len(target.Paths)+len(descendants.Paths) == 0 {
+		return ancestorReason(leaseWhy), nil
 	}
 	open, err := openPaths()
 	if err != nil {
 		return "", err
 	}
-	for _, p := range target.Paths {
-		if _, busy := open[p]; busy {
-			return Reason(fmt.Sprintf("live: %q is open", p)), nil
-		}
+	if p, busy := firstOpen(target.Paths, open); busy {
+		return Reason(fmt.Sprintf("live: %q is open", p)), nil
 	}
-	for _, p := range descendants.Paths {
-		if _, busy := open[p]; busy {
-			return reasonAncestor + Reason(fmt.Sprintf("live: %q is open", p)), nil
-		}
+	if leaseWhy != "" {
+		return ancestorReason(leaseWhy), nil
+	}
+	if p, busy := firstOpen(descendants.Paths, open); busy {
+		return ancestorReason(Reason(fmt.Sprintf("live: %q is open", p))), nil
 	}
 	return "", nil
 }
 
-// leaseReason queries the leases of every distinct ID of target and descendants once (sorted, for a stable command
-// line) and returns why one is held or unknown, or "" when none is.
+// ancestorReason marks why, a descendant-only blocker, as the protection of an ancestor; "" stays "".
 //
-// Example: why, err := c.leaseReason(ctx, target, descendants).
-func (c LiveCheck) leaseReason(
-	ctx context.Context,
-	target liveScope,
-	descendants liveScope,
-) (Reason, error) {
-	targetIDs := make(map[SessionID]struct{}, len(target.IDs))
-	for _, id := range target.IDs {
-		targetIDs[id] = struct{}{}
+// Example: ancestorReason("live: lease held [C] unknown []").
+func ancestorReason(why Reason) Reason {
+	if why == "" {
+		return ""
 	}
-	all := maps.Clone(targetIDs)
-	for _, id := range descendants.IDs {
-		all[id] = struct{}{}
-	}
-	if len(all) == 0 {
-		return "", nil
-	}
-	report, err := c.Leases.Query(ctx, slices.Sorted(maps.Keys(all)))
-	if err != nil || !report.Busy() {
-		return "", err
-	}
-	why := Reason(fmt.Sprintf("live: lease held %v unknown %v", report.Held, report.Unknown))
-	if anyIn(report.Held, targetIDs) || anyIn(report.Unknown, targetIDs) {
-		return why, nil
-	}
-	return reasonAncestor + why, nil
+	return reasonAncestor + why
 }
 
-// anyIn reports whether any of ids is in set.
+// anyTarget reports whether any of ids is attributed to the target side.
 //
-// Example: anyIn(report.Held, targetIDs).
-func anyIn(
+// Example: anyTarget(report.Held, isTarget).
+func anyTarget(
 	ids []SessionID,
-	set map[SessionID]struct{},
+	isTarget map[SessionID]bool,
 ) bool {
-	for _, id := range ids {
-		if _, ok := set[id]; ok {
-			return true
+	return slices.ContainsFunc(ids, func(id SessionID) bool { return isTarget[id] })
+}
+
+// firstOpen returns the first of paths that is open, if any.
+//
+// Example: p, busy := firstOpen(target.Paths, open).
+func firstOpen(
+	paths []string,
+	open map[string]struct{},
+) (string, bool) {
+	for _, p := range paths {
+		if _, busy := open[p]; busy {
+			return p, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // FileLive returns why path is live ("is open"), or "" when no process has it open.

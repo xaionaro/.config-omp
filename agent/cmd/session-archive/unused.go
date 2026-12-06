@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -61,7 +59,7 @@ func (a Archiver) archiveUnusedGroup(
 	if !newestModTime(entries).Before(cutoff) {
 		return nil
 	}
-	n, err := a.preserveBlobs(ctx, g.Members)
+	n, err := a.preserveBlobs(ctx, regularPaths(entries))
 	if err != nil {
 		return err
 	}
@@ -91,9 +89,10 @@ func (a Archiver) archiveUnusedGroup(
 // groupBlocker is unused's final check right before the move: why g, whose checked snapshot is entries, may not move
 // now (live, the ancestor of a live session through parentSession, or changed since entries), or "" when it may.
 // Only a group that removes a transcript observes the store's ancestry. Its own and its descendants' liveness is one
-// query after that observation; the group is re-listed last and every entry must be the same version (identity,
-// type, size, mtime and ctime), so a replacement or a new member during the observation or the query keeps it. A
-// session that starts between this check and the move is not excluded: omp's lease is a query, not a reservation.
+// query after that observation; the group is re-listed last, and its member order and every entry's path and
+// version must equal the snapshot, so a replacement, rewrite or new member during the observation or the query
+// keeps it. A session that starts between this check and the move is not excluded: omp's lease is a query, not a
+// reservation.
 //
 // Example: why, err := a.groupBlocker(ctx, g, entries).
 func (a Archiver) groupBlocker(
@@ -103,7 +102,7 @@ func (a Archiver) groupBlocker(
 ) (Reason, error) {
 	target, transcripts, err := groupScope(entries)
 	if err != nil {
-		return "", err
+		return asChanged(err)
 	}
 	var descendants liveScope
 	if len(transcripts) > 0 {
@@ -123,28 +122,8 @@ func (a Archiver) groupBlocker(
 	if err != nil {
 		return "", err
 	}
-	if !slices.Equal(g.Members, now.Members) || !slices.EqualFunc(entries, nowEntries, sameEntryVersion) {
+	if !slices.Equal(g.Members, now.Members) || !slices.Equal(entries, nowEntries) {
 		return reasonChanged, nil
 	}
 	return "", nil
-}
-
-// sameEntryVersion reports whether two group entries are the same version of the same path: same file (device and
-// inode), type and permissions, size, mtime and, where the stat exposes it, change time, which an in-place rewrite
-// that restores the mtime still moves.
-//
-// Example: slices.EqualFunc(before, after, sameEntryVersion).
-func sameEntryVersion(
-	a groupEntry,
-	b groupEntry,
-) bool {
-	if a.Path != b.Path || !os.SameFile(a.Info, b.Info) || a.Info.Mode() != b.Info.Mode() {
-		return false
-	}
-	if a.Info.Size() != b.Info.Size() || !a.Info.ModTime().Equal(b.Info.ModTime()) {
-		return false
-	}
-	as, aok := a.Info.Sys().(*syscall.Stat_t)
-	bs, bok := b.Info.Sys().(*syscall.Stat_t)
-	return aok == bok && (!aok || as.Ctim == bs.Ctim)
 }

@@ -774,19 +774,21 @@ func TestDryRunChangesNothing(t *testing.T) {
 func TestBigSelectsTargets(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.sparse(t, "p/a.jsonl.shrink-1.bak", "garbage", testBigLimit+1, old)
+	e.sparse(t, "p/a.jsonl.shrink-1.bak", header("SHR"), testBigLimit+1, old)
+	e.sparse(t, "p/.c.jsonl.session-archive-1.tmp", header("CAND"), testBigLimit+1, old)
 	e.sparse(t, "p/a/changes.jsonl", `{"type":"change"}`+"\n", testBigLimit+1, old)
 	e.sparse(t, "p/small.jsonl", header("SMALL"), testBigLimit, old)
 	e.sparse(t, "p/recent.jsonl", header("RECENT"), testBigLimit+1, testNow.Add(-time.Minute))
 	e.sparse(t, "p/held.jsonl", header("HELD"), testBigLimit+1, old)
 	e.sparse(t, "p/plain.jsonl", header("PLAIN"), testBigLimit+1, old)
 
-	leases := fakeLeases{Held: map[SessionID]bool{"HELD": true}}
+	leases := fakeLeases{Held: map[SessionID]bool{"HELD": true, "SHR": true}}
 	require.NoError(t, e.archiver(t, leases, nil, false).Big(e.ctx()))
 
 	assert.Equal(t, []string{".", "p", "p/a", "p/a.jsonl.shrink-1.bak", "p/a/changes.jsonl", "p/plain.jsonl"},
-		tree(t, filepath.Join(e.Backup, sessionsDirName)))
-	assert.Equal(t, []string{".", "p", "p/a", "p/held.jsonl", "p/recent.jsonl", "p/small.jsonl"}, tree(t, e.Sessions))
+		tree(t, filepath.Join(e.Backup, sessionsDirName)), "a header-looking shrink backup stays FD-only")
+	assert.Equal(t, []string{".", "p", "p/.c.jsonl.session-archive-1.tmp", "p/a", "p/held.jsonl", "p/recent.jsonl",
+		"p/small.jsonl"}, tree(t, e.Sessions), "a header-looking candidate temp is no target")
 	assert.Zero(t, e.Verifys, "shrink backups, other files and uncompactable transcripts never reach the gate")
 }
 
@@ -1572,24 +1574,77 @@ func TestHeaderWindowEdges(t *testing.T) {
 	}
 }
 
-func TestMemberPathsKeepsSurvivors(t *testing.T) {
+// readTranscriptHeader opens path and reads its header with the bounded parser alone, for the parser's own contract.
+func readTranscriptHeader(path string) (transcriptHeader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return transcriptHeader{}, err
+	}
+	defer f.Close()
+	return readHeader(f, path)
+}
+
+func TestScopeLiveAttribution(t *testing.T) {
 	t.Parallel()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	kept := filepath.Join(dir, "l", "notes.md")
-	require.NoError(t, os.MkdirAll(filepath.Dir(kept), 0o700))
-	require.NoError(t, os.WriteFile(kept, []byte("n"), 0o600))
+	open := filepath.Join(dir, "r.jsonl")
+	require.NoError(t, os.WriteFile(open, []byte(header("R")), 0o600))
+	f, err := os.Open(open)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+	idle := filepath.Join(dir, "idle.jsonl")
+	descendant := liveScope{IDs: []SessionID{"D"}, Paths: []string{filepath.Join(dir, "d.jsonl")}}
+	for name, tc := range map[string]struct {
+		leases fakeLeases
+		target liveScope
+		want   Reason
+	}{
+		"target open, descendant held": {
+			fakeLeases{Held: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{open}},
+			Reason(fmt.Sprintf("live: %q is open", open)),
+		},
+		"target open, descendant unknown": {
+			fakeLeases{Unknown: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{open}},
+			Reason(fmt.Sprintf("live: %q is open", open)),
+		},
+		"descendant held only": {
+			fakeLeases{Held: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{idle}},
+			reasonAncestor + "live: lease held [D] unknown []",
+		},
+		"same id on both sides is the target's": {
+			fakeLeases{Held: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"D"}, Paths: []string{idle}},
+			"live: lease held [D] unknown []",
+		},
+	} {
+		why, err := LiveCheck{Leases: tc.leases}.ScopeLive(context.Background(), tc.target, descendant)
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.want, why, name)
+	}
+}
+
+func TestUnusedKeepsSurvivingDescendantFD(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	root := e.write(t, "p/r.jsonl", header("R"), old)
+	rootBytes := fileSum(t, root)
+	e.write(t, "q/m.jsonl", childHeader("M", root), old)
+	e.write(t, "q/m/local/a.md", "a", old)
+	e.write(t, "q/n.jsonl", childHeader("N", root), old)
+	kept := e.write(t, "q/n/open.txt", "o", old)
 	f, err := os.Open(kept)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = f.Close() })
+	control := e.write(t, "u/x.jsonl", header("X"), old)
+	controlBytes := fileSum(t, control)
 
-	paths, err := memberPaths([]string{filepath.Join(dir, "l.jsonl"), filepath.Join(dir, "l")})
+	require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(e.ctx()))
 
-	require.NoError(t, err, "a vanished member is no error")
-	assert.Contains(t, paths, kept, "the surviving sibling stays in scope")
-	why, err := LiveCheck{Leases: fakeLeases{}}.ScopeLive(context.Background(), liveScope{}, liveScope{Paths: paths})
-	require.NoError(t, err)
-	assert.Contains(t, string(why), "ancestor of a live session", "its open file still protects the ancestor")
+	assert.Equal(t, rootBytes, fileSum(t, root), "the ancestor of a session with an open file stays")
+	assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"))
+	assert.Contains(t, e.Log.String(), string(reasonAncestor)+`live: \"`+kept+`\" is open`)
+	assert.Equal(t, controlBytes, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "u/x.jsonl")),
+		"an unrelated old group moves byte for byte")
 }
 
 // triggeredLeases answers only for the requested ids, and marks Target held when Trigger is among them: a target
@@ -1619,18 +1674,38 @@ func TestUnusedBindsCheckedVersion(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t)
 		root := e.write(t, "p/r.jsonl", header("R"), old)
+		before, err := os.Lstat(root)
+		require.NoError(t, err)
 		e.write(t, "u/x.jsonl", header("X"), old)
+		var replaced bool
+		var replaceErr error
 		replace := func() {
+			if replaced {
+				return
+			}
+			replaced = true
 			fresh := root + ".new"
-			_ = os.WriteFile(fresh, []byte(header("S")), 0o640)
-			_ = os.Chtimes(fresh, old, old)
-			_ = os.Rename(fresh, root)
+			replaceErr = errors.Join(
+				os.WriteFile(fresh, []byte(header("S")), before.Mode().Perm()),
+				os.Chmod(fresh, before.Mode().Perm()),
+				os.Chtimes(fresh, old, before.ModTime()),
+				os.Rename(fresh, root),
+			)
 		}
-		leases := fakeLeases{OnQuery: replace}
 
-		require.NoError(t, e.archiver(t, leases, nil, false).Unused(e.ctx()))
+		require.NoError(t, e.archiver(t, fakeLeases{OnQuery: replace}, nil, false).Unused(e.ctx()))
 
-		assert.FileExists(t, root, "the replaced version was not the one checked")
+		require.True(t, replaced)
+		require.NoError(t, replaceErr)
+		after, err := os.Lstat(root)
+		require.NoError(t, err, "the replaced version was not the one checked: it stays")
+		h, err := readTranscriptHeader(root)
+		require.NoError(t, err)
+		require.Equal(t, SessionID("S"), h.ID, "the new generation is in place")
+		require.False(t, os.SameFile(before, after), "a new inode")
+		require.Equal(t, before.Size(), after.Size())
+		require.Equal(t, before.Mode(), after.Mode())
+		require.True(t, before.ModTime().Equal(after.ModTime()))
 		assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"))
 		assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "u/x.jsonl"), "an unchanged control moves")
 	})
@@ -1659,6 +1734,17 @@ func TestAncestryRecognitionAndCycles(t *testing.T) {
 		require.NoError(t, e.archiver(t, fakeLeases{Held: map[SessionID]bool{"L": true}}, nil, false).Unused(e.ctx()))
 
 		assert.FileExists(t, root, "a transcript named m.txt still links the chain")
+	})
+	t.Run("header-looking candidate temp is no vertex", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		e.write(t, "p/r.jsonl", header("R"), old)
+		candidate := e.write(t, "p/.r.jsonl.session-archive-1.tmp", header("T"), old)
+		e.write(t, "s/l.jsonl", childHeader("L", candidate), old)
+
+		require.NoError(t, e.archiver(t, fakeLeases{Held: map[SessionID]bool{"L": true}}, nil, false).Unused(e.ctx()))
+
+		assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"), "no session continues a candidate")
 	})
 	t.Run("removal seed in a cycle", func(t *testing.T) {
 		t.Parallel()
@@ -1701,29 +1787,37 @@ func TestAncestryRecognitionAndCycles(t *testing.T) {
 	})
 }
 
-// replaceOnMoveFS rewrites Victim as a transcript naming no parent while Trigger is moved, i.e. after the finder
-// classified Victim and before Victim's own first snapshot.
-type replaceOnMoveFS struct {
+// rewriteOnMoveFS rewrites Victim in place while Trigger is moved, i.e. after the finder classified Victim and
+// before Victim's own first check: the same inode, mode and size, a valid session header and its old exact mtime,
+// so only the ctime tells the versions apart.
+type rewriteOnMoveFS struct {
 	Trigger string
 	Victim  string
+	Before  syscall.Stat_t
+	After   *syscall.Stat_t
+	Err     *error
 }
 
-func (f replaceOnMoveFS) RenameNoReplace(src, dst string) error {
+func (f rewriteOnMoveFS) RenameNoReplace(src, dst string) error {
 	if src == f.Trigger {
-		if err := os.WriteFile(f.Victim, []byte(header("B")), 0o640); err != nil {
-			return err
-		}
-		if err := os.Truncate(f.Victim, testBigLimit+2); err != nil {
-			return err
-		}
-		if err := os.Chtimes(f.Victim, old, old); err != nil {
-			return err
-		}
+		*f.Err = f.rewrite()
 	}
 	return osFileSystem{}.RenameNoReplace(src, dst)
 }
 
-func (f replaceOnMoveFS) Link(src, dst string) error {
+func (f rewriteOnMoveFS) rewrite() error {
+	w, err := os.OpenFile(f.Victim, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = w.WriteAt([]byte(header("B")), 0)
+	err = errors.Join(err, w.Close())
+	mtime := time.Unix(f.Before.Mtim.Unix())
+	err = errors.Join(err, os.Chtimes(f.Victim, mtime, mtime))
+	return errors.Join(err, syscall.Lstat(f.Victim, f.After))
+}
+
+func (f rewriteOnMoveFS) Link(src, dst string) error {
 	return osFileSystem{}.Link(src, dst)
 }
 
@@ -1731,13 +1825,27 @@ func TestBigBindsFinderKind(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	trigger := e.sparse(t, "p/a.bin", "x", testBigLimit+1, old)
+	triggerSum := fileSum(t, trigger)
 	victim := e.sparse(t, "p/b.bin", "x", testBigLimit+1, old)
 	e.write(t, "w/c.jsonl", childHeader("C", victim), old)
+	fs := rewriteOnMoveFS{Trigger: trigger, Victim: victim, After: &syscall.Stat_t{}, Err: new(error)}
+	require.NoError(t, syscall.Lstat(victim, &fs.Before))
 	a := e.archiver(t, fakeLeases{Held: map[SessionID]bool{"C": true}}, nil, false)
-	a.Mover.FS = replaceOnMoveFS{Trigger: trigger, Victim: victim}
+	a.Mover.FS = fs
 
 	require.NoError(t, a.Big(e.ctx()))
 
-	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/a.bin"), "the trigger moves")
-	assert.FileExists(t, victim, "a transcript that replaced an other file does not inherit its unguarded move")
+	require.NoError(t, *fs.Err)
+	before, after := fs.Before, *fs.After
+	require.Equal(t, [4]any{before.Ino, before.Mode, before.Size, before.Mtim},
+		[4]any{after.Ino, after.Mode, after.Size, after.Mtim}, "an in-place rewrite keeps inode, mode, size, mtime")
+	if before.Ctim == after.Ctim {
+		t.Skip("rewrite landed in the same ctime tick: a non-discriminating setup, not a pass")
+	}
+	h, err := readTranscriptHeader(victim)
+	require.NoError(t, err)
+	require.Equal(t, SessionID("B"), h.ID, "the ordinary file became the live session's ancestor")
+	assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/b.bin"),
+		"a rewritten file does not inherit the ordinary file's unguarded move")
+	assert.Equal(t, triggerSum, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "p/a.bin")), "the trigger moves")
 }

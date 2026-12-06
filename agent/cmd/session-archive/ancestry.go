@@ -2,12 +2,19 @@ package main
 
 import (
 	"errors"
+	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 )
+
+// projectReadBatch bounds each directory read of a reached project.
+//
+// Example: dir.ReadDir(projectReadBatch).
+const projectReadBatch = 256
 
 // Ancestry protection: omp writes into a session header the session it continues or branches from (parentSession,
 // an absolute transcript path or a bare session id), and readers such as eci-active's caller check follow that chain
@@ -73,10 +80,10 @@ func (c *ancestryCollector) visit(
 	default:
 		return AncestryError{Step: ancestryWalkStep, Path: path, Err: err}
 	}
-	if !d.Type().IsRegular() || !isSessionFileName(d.Name()) {
+	if !d.Type().IsRegular() {
 		return nil
 	}
-	h, err := readTranscriptHeader(path)
+	class, err := classifyFile(path, true, nil)
 	switch {
 	case err == nil:
 	case errors.Is(err, fs.ErrNotExist):
@@ -84,7 +91,7 @@ func (c *ancestryCollector) visit(
 	default:
 		return AncestryError{Step: ancestryHeaderStep, Path: path, Err: err}
 	}
-	if h.ID != "" {
+	if h, ok := class.Transcript(); ok {
 		c.headers[path] = h
 	}
 	return nil
@@ -229,10 +236,10 @@ func (x ancestryIndex) descendants(removed []string) ([]string, error) {
 }
 
 // descendantScope returns, from a fresh observation, the liveness scope of every session that reaches a transcript
-// in removed: each reached transcript's indexed id (kept even if its path vanished since), and the paths of its
-// whole group, since a session also uses its group's other files; a transcript directly in the sessions root
-// contributes its own path. Each reached group's key comes from its observed project entry; each reached project is
-// listed once, and each reached group's member trees are enumerated once, leaving out only entries proven gone.
+// in removed: each reached transcript's indexed id (kept even if its path vanished since; ScopeLive deduplicates),
+// and the paths of its whole group, since a session also uses its group's other files; a transcript directly in the
+// sessions root contributes its own path. Each reached group's key comes from its observed project entry, and the
+// keys are binned by project for reachedGroupPaths.
 //
 // Example: scope, err := a.descendantScope(transcripts).
 func (a Archiver) descendantScope(removed []string) (liveScope, error) {
@@ -245,22 +252,18 @@ func (a Archiver) descendantScope(removed []string) (liveScope, error) {
 		return liveScope{}, err
 	}
 	var scope liveScope
-	ids := map[SessionID]struct{}{}
 	keysByProject := map[string]map[GroupKey]struct{}{}
 	for _, d := range reached {
-		if _, seen := ids[x.ids[d]]; !seen {
-			ids[x.ids[d]] = struct{}{}
-			scope.IDs = append(scope.IDs, x.ids[d])
-		}
-		project, key, inProject := a.Store.groupKeyOf(d)
+		scope.IDs = append(scope.IDs, x.ids[d])
+		key, inProject := a.Store.groupKeyOf(d)
 		if !inProject {
 			scope.Paths = append(scope.Paths, d)
 			continue
 		}
-		if keysByProject[project] == nil {
-			keysByProject[project] = map[GroupKey]struct{}{}
+		if keysByProject[key.Project] == nil {
+			keysByProject[key.Project] = map[GroupKey]struct{}{}
 		}
-		keysByProject[project][key] = struct{}{}
+		keysByProject[key.Project][key] = struct{}{}
 	}
 	for project, keys := range keysByProject {
 		paths, err := reachedGroupPaths(project, keys)
@@ -272,15 +275,17 @@ func (a Archiver) descendantScope(removed []string) (liveScope, error) {
 	return scope, nil
 }
 
-// reachedGroupPaths lists project once and returns every path of its groups in keys; a project that vanished has
-// none. Any other failure is an AncestryError naming the project or group.
+// reachedGroupPaths opens project once, reads it in bounded batches in directory order, and returns every path at or
+// below each entry whose group is in keys; nothing is sorted and unselected entries are never joined or walked. A
+// project that vanished has no paths; an entry that vanished is skipped while its siblings are kept. Any other
+// failure is an AncestryError naming the project or entry, never a clear scope.
 //
 // Example: paths, err := reachedGroupPaths("/s/q", keys).
 func reachedGroupPaths(
 	project string,
 	keys map[GroupKey]struct{},
-) ([]string, error) {
-	groups, err := listProjectGroups(project, nil)
+) (_ []string, _err error) {
+	dir, err := os.Open(project)
 	switch {
 	case err == nil:
 	case errors.Is(err, fs.ErrNotExist):
@@ -288,33 +293,60 @@ func reachedGroupPaths(
 	default:
 		return nil, AncestryError{Step: ancestryScopeStep, Path: project, Err: err}
 	}
-	var paths []string
-	for _, g := range groups {
-		if _, reached := keys[g.Key]; !reached {
-			continue
+	defer func() {
+		if err := dir.Close(); err != nil && _err == nil {
+			_err = AncestryError{Step: ancestryScopeStep, Path: project, Err: err}
 		}
-		members, err := memberPaths(g.Members)
-		if err != nil {
-			return nil, AncestryError{Step: ancestryScopeStep, Path: filepath.Join(project, g.Key.Name), Err: err}
+	}()
+	var c pathCollector
+	for {
+		batch, readErr := dir.ReadDir(projectReadBatch)
+		if err := c.addSelected(project, batch, keys); err != nil {
+			return nil, err
 		}
-		paths = append(paths, members...)
+		switch {
+		case readErr == nil:
+		case errors.Is(readErr, io.EOF):
+			return c.paths, nil
+		default:
+			return nil, AncestryError{Step: ancestryScopeStep, Path: project, Err: readErr}
+		}
 	}
-	return paths, nil
 }
 
-// groupKeyOf returns the project and group key of a path below a project dir of s.Sessions, from its project entry
-// alone (groupMember), or false for a path directly in the sessions root.
+// addSelected walks, once each, the entries of batch whose group is in keys.
 //
-// Example: project, key, ok := s.groupKeyOf(s.Sessions + "/p/x/Worker.jsonl") is session x of project p.
-func (s Store) groupKeyOf(path string) (string, GroupKey, bool) {
+// Example: err := c.addSelected("/s/q", batch, keys).
+func (c *pathCollector) addSelected(
+	project string,
+	batch []fs.DirEntry,
+	keys map[GroupKey]struct{},
+) error {
+	for _, e := range batch {
+		key, _ := groupMember(project, e.Name(), e.IsDir())
+		if _, reached := keys[key]; !reached {
+			continue
+		}
+		root := filepath.Join(project, e.Name())
+		if err := filepath.WalkDir(root, c.visit); err != nil {
+			return AncestryError{Step: ancestryScopeStep, Path: root, Err: err}
+		}
+	}
+	return nil
+}
+
+// groupKeyOf returns the group key of a path below a project dir of s.Sessions, from its project entry alone
+// (groupMember), or false for a path directly in the sessions root.
+//
+// Example: key, ok := s.groupKeyOf(s.Sessions + "/p/x/Worker.jsonl") is session x of project p.
+func (s Store) groupKeyOf(path string) (GroupKey, bool) {
 	rel := strings.TrimPrefix(path, s.Sessions+string(filepath.Separator))
 	parts := strings.SplitN(rel, string(filepath.Separator), 3)
 	if len(parts) < 2 {
-		return "", GroupKey{}, false
+		return GroupKey{}, false
 	}
-	project := filepath.Join(s.Sessions, parts[0])
-	key, _ := groupMember(project, parts[1], len(parts) > 2)
-	return project, key, true
+	key, _ := groupMember(filepath.Join(s.Sessions, parts[0]), parts[1], len(parts) > 2)
+	return key, true
 }
 
 // String names the step as messages show it.
