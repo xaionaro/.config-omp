@@ -479,7 +479,11 @@ func TestLiveDuringPreservation(t *testing.T) {
 			a := e.archiver(t, fakeLeases{}, nil, false)
 			a.Mover.FS = openOnLinkFS{Target: target, Opened: &opened}
 
-			require.NoError(t, a.All(e.ctx(), defaultMinAge))
+			if strings.HasPrefix(name, "big") {
+				require.NoError(t, a.Big(e.ctx()))
+			} else {
+				require.NoError(t, a.Unused(e.ctx(), defaultMinAge))
+			}
 
 			require.NotEmpty(t, opened, "the item turned live during preservation")
 			after, err := os.Stat(target)
