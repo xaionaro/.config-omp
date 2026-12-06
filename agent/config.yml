@@ -1,9 +1,9 @@
 modelRoles:
-  default: anthropic/claude-opus-5-5:low
   smol: anthropic/claude-haiku-5-5:low
   slow: anthropic/claude-opus-5-5:xhigh
   advisor: openai-codex/gpt-6.2-sol:low
   cross-review: openai-codex/gpt-6.2-sol:medium
+  default: anthropic/claude-fable-5-2
 modelPresets:
   claude:
     modelRoles:
