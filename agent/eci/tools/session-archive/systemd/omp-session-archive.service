@@ -1,0 +1,6 @@
+[Unit]
+Description=Move unused omp session transcripts to ~/tmp/backup
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/session-archive unused
