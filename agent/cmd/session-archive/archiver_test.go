@@ -1181,12 +1181,13 @@ func TestChunkedBlobScanEqualsWholeScan(t *testing.T) {
 		"word byte after":  " " + ref + "x",
 		"word byte before": "x" + ref + " ",
 		"at EOF":           " " + ref,
+		"long s":           " blob:ſha256:" + hexSum("image") + " ",
 	} {
 		// Every placement of the reference around the first two chunk boundaries.
 		for offset := 0; offset <= 2*chunk+blobScanCarry; offset++ {
 			input := []byte(strings.Repeat("a", offset) + tmpl)
 			got := map[BlobHash]struct{}{}
-			require.NoError(t, scanBlobRefs(bytes.NewReader(input), chunk, got))
+			require.NoError(t, addReaderBlobRefs(bytes.NewReader(input), chunk, got))
 			require.Equal(t, wholeScan(input), got, "%s at offset %d", name, offset)
 		}
 	}
@@ -1194,9 +1195,12 @@ func TestChunkedBlobScanEqualsWholeScan(t *testing.T) {
 	input := []byte(strings.Repeat("a", 3*chunk) + " " + ref + " " + strings.Repeat("b", 5*chunk+7) + " " + other + " " +
 		strings.Repeat("c", chunk) + ref + "x " + strings.Repeat("d", chunk-3) + " " + strings.ToUpper(other))
 	got := map[BlobHash]struct{}{}
-	require.NoError(t, scanBlobRefs(bytes.NewReader(input), chunk, got))
+	require.NoError(t, addReaderBlobRefs(bytes.NewReader(input), chunk, got))
 	assert.Equal(t, wholeScan(input), got)
 	assert.Len(t, got, 2, "both hashes found once, the word-continued one not")
+
+	assert.Empty(t, wholeScan([]byte(" blob:ſha256:"+hexSum("image")+" ")), "only ASCII case folds, as in omp")
+	require.ErrorAs(t, addReaderBlobRefs(bytes.NewReader(input), blobScanCarry-1, got), &ScanChunkError{})
 }
 
 func TestMirrorMergeWithChangeJournal(t *testing.T) {
@@ -1231,6 +1235,7 @@ func TestReadTranscriptIDClassifies(t *testing.T) {
 		"binary":         {"\x00\xff\xfe binary", ""},
 		"numeric id":     {`{"type":"session","id":5}` + "\n", ""},
 		"session header": {header("H"), "H"},
+		"newline-less":   {"{" + strings.Repeat("a", headerScanLimit+10), ""},
 	} {
 		path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
 		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))

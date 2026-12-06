@@ -28,7 +28,12 @@ const (
 	//
 	// Example: len("0027471026...") is 64.
 	blobHashLen = 64
-	// blobRefLen is the byte length of one blob reference: the prefix plus the hash.
+	// blobHexDigits is the lowercase hex range a blob hash is written in; references also accept uppercase.
+	//
+	// Example: "[" + blobHexDigits + "]" matches "a" and "7".
+	blobHexDigits = "a-f0-9"
+	// blobRefLen is the byte length of one blob reference: the prefix plus the hash. Every blobRefPattern match is
+	// exactly this long, because the pattern folds only ASCII case.
 	//
 	// Example: len("blob:sha256:<64 hex>") is 76.
 	blobRefLen = len(blobRefPrefix) + blobHashLen
@@ -43,15 +48,35 @@ const (
 	blobScanChunk = 1 << 20
 )
 
-// blobRefPattern is omp's scan pattern for blob references in session file bytes.
+// blobRefPattern is omp's scan pattern for blob references in session file bytes. Like omp it folds only ASCII
+// case (no (?i), which would also match "ſ" for "s" and change the match length the chunked scan relies on).
 //
-// Example: "blob:sha256:<64 hex>" inside an image content part.
-var blobRefPattern = regexp.MustCompile(`(?i)\b` + blobRefPrefix + `([a-f0-9]{` + strconv.Itoa(blobHashLen) + `})\b`)
+// Example: "blob:sha256:<64 hex>" or "BLOB:SHA256:<64 HEX>" inside an image content part.
+var blobRefPattern = regexp.MustCompile(`\b` + asciiFoldPattern(blobRefPrefix) + `([` + blobHexDigits + `A-F]{` +
+	strconv.Itoa(blobHashLen) + `})\b`)
 
 // blobNamePattern is omp's blob-store name pattern: the content sha256, optionally with an extension.
 //
 // Example: "<64 hex>" and "<64 hex>.png" name one blob.
-var blobNamePattern = regexp.MustCompile(`^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$`)
+var blobNamePattern = regexp.MustCompile(`^([` + blobHexDigits + `]{` + strconv.Itoa(blobHashLen) +
+	`})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$`)
+
+// asciiFoldPattern returns a regexp source matching s literally except for ASCII letter case.
+//
+// Example: asciiFoldPattern("ab:") is "[aA][bB]:".
+func asciiFoldPattern(s string) string {
+	var b strings.Builder
+	for _, c := range s {
+		lower, upper := strings.ToLower(string(c)), strings.ToUpper(string(c))
+		switch {
+		case c < 0x80 && lower != upper:
+			b.WriteString("[" + lower + upper + "]")
+		default:
+			b.WriteString(regexp.QuoteMeta(string(c)))
+		}
+	}
+	return b.String()
+}
 
 // BlobHash is the lowercase hex sha256 that names a blob.
 //
@@ -69,7 +94,8 @@ func blobNameHash(name string) (BlobHash, bool) {
 	return BlobHash(m[1]), true
 }
 
-// blobRefs returns every blob hash referenced by regular files among paths' trees, streaming each file line by line.
+// blobRefs returns every blob hash referenced by regular files among paths' trees, streaming each file in
+// fixed-size chunks.
 //
 // Example: refs, err := blobRefs([]string{"/s/p/x.jsonl", "/s/p/x"}).
 func blobRefs(paths []string) (map[BlobHash]struct{}, error) {
@@ -119,41 +145,62 @@ func addFileBlobRefs(
 		return err
 	}
 	defer closeJoin(&_err, f)
-	return scanBlobRefs(f, blobScanChunk, refs)
+	return addReaderBlobRefs(f, blobScanChunk, refs)
 }
 
-// scanBlobRefs adds every blobRefPattern match in r to refs, reading chunk bytes at a time and carrying the last
-// blobScanCarry bytes into the next step; the result equals a whole-input scan. A match is decided only where both
-// of its boundary bytes are visible: one that touches the buffer's end before EOF is decided next step (it then
+// addReaderBlobRefs adds every blobRefPattern match in r to refs, reading chunk bytes at a time and carrying the
+// last blobScanCarry bytes into the next step; the result equals a whole-input scan. A match is decided only where
+// both of its boundary bytes are visible: one that touches the buffer's end before EOF is decided next step (it then
 // starts after the first carried byte), and one that starts at the first carried byte was decided the step before.
+// A chunk smaller than blobScanCarry is a ScanChunkError.
 //
-// Example: err := scanBlobRefs(f, blobScanChunk, refs).
-func scanBlobRefs(
+// Example: err := addReaderBlobRefs(f, blobScanChunk, refs).
+func addReaderBlobRefs(
 	r io.Reader,
 	chunk int,
 	refs map[BlobHash]struct{},
 ) error {
+	if chunk < blobScanCarry {
+		return ScanChunkError{Chunk: chunk}
+	}
 	buf := make([]byte, blobScanCarry+chunk)
 	carried := 0
 	for {
 		n, err := io.ReadFull(r, buf[carried:carried+chunk])
-		eof := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
-		if err != nil && !eof {
+		switch {
+		case err == nil:
+		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		default:
 			return err
 		}
 		data := buf[:carried+n]
 		for _, m := range blobRefPattern.FindAllSubmatchIndex(data, -1) {
 			decidedBefore := carried > 0 && m[0] == 0
-			undecided := m[1] == len(data) && !eof
+			undecided := m[1] == len(data) && err == nil
 			if !decidedBefore && !undecided {
 				refs[BlobHash(strings.ToLower(string(data[m[2]:m[3]])))] = struct{}{}
 			}
 		}
-		if eof {
+		if err != nil {
 			return nil
 		}
 		carried = copy(buf, data[len(data)-blobScanCarry:])
 	}
+}
+
+// ScanChunkError is a scan chunk size below blobScanCarry, which could not hold a reference cut by a boundary.
+//
+// Example: ScanChunkError{Chunk: 16}.
+type ScanChunkError struct {
+	Chunk int
+}
+
+// Error names the chunk size and the minimum.
+//
+// Example: "blob scan chunk 16 is below the carry of 77 bytes".
+func (e ScanChunkError) Error() string {
+	return "blob scan chunk " + strconv.Itoa(e.Chunk) + " is below the carry of " + strconv.Itoa(blobScanCarry) +
+		" bytes"
 }
 
 // blobStoreNames indexes the blob store's names by hash, each hash's names sorted with the bare hash first. A

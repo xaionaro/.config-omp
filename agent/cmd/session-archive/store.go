@@ -496,9 +496,10 @@ func transcriptIDs(entries []groupEntry) ([]SessionID, error) {
 type SessionID string
 
 // readTranscriptID returns the session id of transcript path, or "" when path is not a transcript: none of its
-// first headerRecordLimit records within headerScanLimit bytes is a session header. A record that is not JSON
-// (json.SyntaxError) or not shaped like an entry (json.UnmarshalTypeError, e.g. a numeric "id") is the normal
-// outcome for a file that is not a transcript, so the answer is ""; any other error is returned.
+// first headerRecordLimit records within headerScanLimit bytes is a session header. Normal outcomes for a file that
+// is not a transcript, answered "": a record that is not JSON (json.SyntaxError) or not shaped like an entry
+// (json.UnmarshalTypeError, e.g. a numeric "id"), and a first record longer than headerScanLimit
+// (bufio.ErrTooLong), which carries no header. Any other error is returned.
 //
 // Example: id, err := readTranscriptID(".../x.jsonl").
 func readTranscriptID(path string) (_ SessionID, _err error) {
@@ -516,8 +517,7 @@ func readTranscriptID(path string) (_ SessionID, _err error) {
 	sc.Buffer(make([]byte, 0, headerScanLimit), headerScanLimit)
 	for record := 0; record < headerRecordLimit && sc.Scan(); record++ {
 		var rec entryRecord
-		err := json.Unmarshal(sc.Bytes(), &rec)
-		switch {
+		switch err := json.Unmarshal(sc.Bytes(), &rec); {
 		case err == nil:
 		case errors.As(err, new(*json.SyntaxError)), errors.As(err, new(*json.UnmarshalTypeError)):
 			return "", nil
@@ -528,7 +528,12 @@ func readTranscriptID(path string) (_ SessionID, _err error) {
 			return SessionID(rec.ID), nil
 		}
 	}
-	return "", nil
+	switch err := sc.Err(); {
+	case err == nil, errors.Is(err, bufio.ErrTooLong):
+		return "", nil
+	default:
+		return "", err
+	}
 }
 
 // RootKind names a root the store resolves.

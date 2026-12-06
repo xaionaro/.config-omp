@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	// bigLimit is the size above which `big` archives a transcript or shrink backup.
+	// bigLimit is the size above which `big` archives a session file.
 	//
 	// Example: a 150 MiB transcript exceeds bigLimit.
 	bigLimit = 100 << 20
