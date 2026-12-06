@@ -17,23 +17,23 @@ const (
 	defaultMinAge = 7 * 24 * time.Hour
 )
 
-// Unused moves every group that is not live and whose newest file or directory mtime is older than minAge to the
-// mirrored path under the backup root, keeping the group together. A liveness failure returns at once; a
-// group-local failure skips that group.
+// Unused moves every group that is not live and whose newest file or directory mtime is older than a.MinAge to the
+// mirrored path under the backup root, keeping the group together. A non-positive MinAge is an error. A liveness
+// failure returns at once; a group-local failure skips that group.
 //
-// Example: err := a.Unused(ctx, defaultMinAge).
-func (a Archiver) Unused(
-	ctx context.Context,
-	minAge time.Duration,
-) error {
-	logger.Infof(ctx, "unused: scanning %q for groups idle %v", a.Store.Sessions, minAge)
+// Example: err := a.Unused(ctx).
+func (a Archiver) Unused(ctx context.Context) error {
+	if a.MinAge <= 0 {
+		return fmt.Errorf("minimum age must be positive, got %v", a.MinAge)
+	}
+	logger.Infof(ctx, "unused: scanning %q for groups idle %v", a.Store.Sessions, a.MinAge)
 	groups, err := a.Store.ListGroups()
 	errs := []error{err}
-	cutoff := a.Now.Add(-minAge)
+	cutoff := a.Now.Add(-a.MinAge)
 	for _, g := range groups {
-		stop, keep := classifyItemError(ctx, fmt.Sprint(g.Members), a.archiveUnusedGroup(ctx, g, cutoff))
-		errs = append(errs, keep)
-		if stop {
+		err := keepItemError(ctx, fmt.Sprint(g.Members), a.archiveUnusedGroup(ctx, g, cutoff))
+		errs = append(errs, err)
+		if errors.Is(err, errLivenessUnknown) {
 			break
 		}
 	}
@@ -64,13 +64,10 @@ func (a Archiver) archiveUnusedGroup(
 	if err != nil {
 		return err
 	}
-	why, err := a.notIdleOrLive(ctx, final, cutoff)
-	if err != nil {
+	why, err := a.groupBlocker(ctx, final, cutoff)
+	if err != nil || why != "" {
+		logSkip(ctx, fmt.Sprint(final.Members), why)
 		return err
-	}
-	if why != "" {
-		logger.Infof(ctx, "skip %v: %s", final.Members, why)
-		return nil
 	}
 	if a.DryRun {
 		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", final.Members, a.Store.Backup, n)
@@ -90,25 +87,21 @@ func (a Archiver) archiveUnusedGroup(
 	return nil
 }
 
-// notIdleOrLive is unused's final check right before the move: it returns why g may not move now (modified since
-// cutoff, or live), or "" when it may.
+// groupBlocker is unused's final check right before the move: why g may not move now (modified since cutoff, or
+// live), or "" when it may. The caller logs the reason.
 //
-// Example: why, err := a.notIdleOrLive(ctx, g, cutoff).
-func (a Archiver) notIdleOrLive(
+// Example: why, err := a.groupBlocker(ctx, g, cutoff).
+func (a Archiver) groupBlocker(
 	ctx context.Context,
 	g Group,
 	cutoff time.Time,
-) (string, error) {
+) (Reason, error) {
 	entries, err := g.Entries()
 	if err != nil {
 		return "", err
 	}
 	if !newestModTime(entries).Before(cutoff) {
-		return "changed during the run", nil
+		return reasonChanged, nil
 	}
-	why, err := a.Live.GroupLive(ctx, entries)
-	if err != nil || why == "" {
-		return "", err
-	}
-	return "live: " + why, nil
+	return a.Live.GroupLive(ctx, entries)
 }

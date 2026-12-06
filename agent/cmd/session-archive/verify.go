@@ -69,7 +69,7 @@ type ResumeVerifier interface {
 		ctx context.Context,
 		original string,
 		candidate string,
-	) (string, error)
+	) (Reason, error)
 }
 
 // OmpResumeVerifier resumes private copies of both transcripts with `omp --mode rpc` and compares their
@@ -90,7 +90,7 @@ func (v OmpResumeVerifier) Verify(
 	ctx context.Context,
 	original string,
 	candidate string,
-) (_ string, _err error) {
+) (_ Reason, _err error) {
 	if err := os.MkdirAll(v.Scratch, backupDirPerm); err != nil {
 		return "", err
 	}
@@ -120,7 +120,7 @@ func (v OmpResumeVerifier) Verify(
 		}
 	}
 	if len(differing) > 0 {
-		return fmt.Sprintf("omp resumes the candidate differently: %v", differing), nil
+		return Reason(fmt.Sprintf("omp resumes the candidate differently: %v", differing)), nil
 	}
 	return "", nil
 }
@@ -202,7 +202,7 @@ func (v OmpResumeVerifier) resume(
 	ctx context.Context,
 	transcript string,
 	sessionDir string,
-) (map[string]any, string, error) {
+) (map[string]any, Reason, error) {
 	ctx, cancel := context.WithTimeout(ctx, resumeTimeout)
 	defer cancel()
 
@@ -231,7 +231,7 @@ func (v OmpResumeVerifier) resume(
 		closeErr = nil
 	}
 	if outcome := errors.Join(protocolErr, cmd.Wait()); outcome != nil {
-		return nil, fmt.Sprintf("omp resume of %q: %v (stderr: %s)", transcript, outcome, bytes.TrimSpace(stderr.Bytes())), closeErr
+		return nil, Reason(fmt.Sprintf("omp resume of %q: %v (stderr: %s)", transcript, outcome, bytes.TrimSpace(stderr.Bytes()))), closeErr
 	}
 	return responses, "", closeErr
 }

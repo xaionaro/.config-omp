@@ -34,10 +34,9 @@
 //   - blobs: copy ~/tmp/backup/omp-agent/blobs/* into ~/.omp/agent/blobs/ without overwriting, keeping mtimes.
 //
 // Collision suffixes: under ~/tmp/backup/omp-agent/sessions/<rel>, the unsuffixed name is the oldest archived
-// version of that path and each <name>.<UTC yyyymmddThhmmssZ> a later one, in timestamp order. A compacted
-// transcript's full original lands first (unsuffixed) and its compacted replacement later (suffixed, when unused
-// moves the session). To resume the newest conversation, restore the newest full-size version, never a <10 MiB
-// compacted replacement in place of the original it was cut from.
+// version of that path and each <name>.<UTC yyyymmddThhmmssZ> a later one, in timestamp order. To resume, restore
+// the newest archived version of <rel> (the latest suffix, else the unsuffixed name), compacted or not: a compacted
+// replacement resumes to the same state as its original. Earlier full-size versions hold the pre-compaction history.
 //
 // Dependencies: ~/.local/bin/cleanup-tmp must exclude ~/tmp/backup (moves keep old atimes, so its hourly -newerat
 // delete would remove every archive); blob preservation exists because `omp gc` sweeps blobs that nothing under the
@@ -160,9 +159,6 @@ func run(
 	if fset.NArg() > 0 {
 		return fmt.Errorf("unexpected arguments %v: %w", fset.Args(), flag.ErrHelp)
 	}
-	if *minAge <= 0 {
-		return fmt.Errorf("-min-age must be positive, got %v", *minAge)
-	}
 
 	lock, err := AcquireRunLock(os.Getenv("XDG_RUNTIME_DIR"))
 	switch {
@@ -185,44 +181,43 @@ func run(
 		Live:     LiveCheck{Leases: OmpLeaseQuery{Binary: ompBinary}},
 		Mover:    Mover{FS: osFileSystem{}, RunTime: now, Scratch: store.Scratch()},
 		Verifier: OmpResumeVerifier{Binary: ompBinary, Scratch: store.Scratch()},
+		MinAge:   *minAge,
+		BigLimit: bigLimit,
 		Now:      now,
 		DryRun:   *dryRun,
-		BigLimit: bigLimit,
 	}
-	return a.Run(ctx, cmd, *minAge)
+	return a.Run(ctx, cmd)
 }
 
 // Run sweeps stale own temps (non-dry runs only) and runs the subcommand's duty; sweep errors join the duty's and
 // never stop it.
 //
-// Example: err := a.Run(ctx, subcommandAll, defaultMinAge).
+// Example: err := a.Run(ctx, subcommandAll).
 func (a Archiver) Run(
 	ctx context.Context,
 	cmd subcommand,
-	minAge time.Duration,
 ) error {
 	var sweepErr error
 	if !a.DryRun {
 		sweepErr = a.SweepStale(ctx)
 	}
-	return errors.Join(sweepErr, a.runDuty(ctx, cmd, minAge))
+	return errors.Join(sweepErr, a.runDuty(ctx, cmd))
 }
 
 // runDuty runs the subcommand's duty.
 //
-// Example: err := a.runDuty(ctx, subcommandAll, defaultMinAge).
+// Example: err := a.runDuty(ctx, subcommandAll).
 func (a Archiver) runDuty(
 	ctx context.Context,
 	cmd subcommand,
-	minAge time.Duration,
 ) error {
 	switch cmd {
 	case subcommandUnused:
-		return a.Unused(ctx, minAge)
+		return a.Unused(ctx)
 	case subcommandBig:
 		return a.Big(ctx)
 	case subcommandAll:
-		return a.All(ctx, minAge)
+		return a.All(ctx)
 	default:
 		return fmt.Errorf("unknown subcommand %d", cmd)
 	}

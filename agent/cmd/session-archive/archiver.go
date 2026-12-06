@@ -33,14 +33,15 @@ var errLockHeld = errors.New("another session-archive run holds the lock")
 
 // Archiver moves omp session files from a Store's sessions root into its backup root.
 //
-// Example: Archiver{Store: s, Live: LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}, Mover: m}.Unused(ctx, d).
+// Example: Archiver{Store: s, Live: LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}, Mover: m, MinAge: d}.Unused(ctx).
 type Archiver struct {
 	Store    Store
 	Live     LiveCheck
 	Mover    Mover
 	Verifier ResumeVerifier
-	// BigLimit is the size above which `big` archives a file: bigLimit in production; tests use a small value so
-	// their fixtures stay small.
+	// MinAge is how long a group must be unmodified before `unused` moves it; must be positive.
+	MinAge time.Duration
+	// BigLimit is the size above which `big` archives a file: bigLimit in production; must be positive.
 	BigLimit int64
 	// Now is the run's reference time for age checks.
 	Now time.Time
@@ -51,60 +52,76 @@ type Archiver struct {
 // All runs Unused then Big and joins their errors, so a failure in one duty never stops the other; only a liveness
 // failure in Unused stops Big.
 //
-// Example: err := a.All(ctx, defaultMinAge).
-func (a Archiver) All(
-	ctx context.Context,
-	minAge time.Duration,
-) error {
-	unusedErr := a.Unused(ctx, minAge)
+// Example: err := a.All(ctx).
+func (a Archiver) All(ctx context.Context) error {
+	unusedErr := a.Unused(ctx)
 	if errors.Is(unusedErr, errLivenessUnknown) {
 		return unusedErr
 	}
 	return errors.Join(unusedErr, a.Big(ctx))
 }
 
-// classifyItemError sorts one item's error for a duty loop: a liveness failure stops the duty (stop is true and keep
-// is the error); a vanished path is logged and dropped; any other error is logged and kept for the run's result.
+// ItemError is a failure archiving one item (a group or a file); the run reports it once, at its end.
 //
-// Example: if stop, keep := classifyItemError(ctx, t.Path, err); stop { return errors.Join(append(errs, keep)...) }.
-func classifyItemError(
+// Example: errors.As(err, &ItemError{}) names the item that failed.
+type ItemError struct {
+	Item string
+	Err  error
+}
+
+// Error implements error.
+//
+// Example: "/s/p/x.jsonl: permission denied".
+func (e ItemError) Error() string {
+	return e.Item + ": " + e.Err.Error()
+}
+
+// Unwrap returns the item's cause, so errors.Is sees errLivenessUnknown through it.
+//
+// Example: errors.Is(ItemError{Err: errLivenessUnknown}, errLivenessUnknown) is true.
+func (e ItemError) Unwrap() error {
+	return e.Err
+}
+
+// keepItemError returns what a duty loop keeps of one item's error: nil for success or a path that vanished during
+// the run (logged as a skip), an ItemError otherwise. It logs nothing else: the run's caller reports kept errors.
+//
+// Example: err := keepItemError(ctx, t.Path, a.archiveBig(ctx, t)); if errors.Is(err, errLivenessUnknown) { break }.
+func keepItemError(
 	ctx context.Context,
 	item string,
 	err error,
-) (bool, error) {
+) error {
 	switch {
 	case err == nil:
-		return false, nil
-	case errors.Is(err, errLivenessUnknown):
-		return true, err
+		return nil
 	case errors.Is(err, fs.ErrNotExist):
-		logger.Infof(ctx, "changed during the run, skipped %s: %v", item, err)
-		return false, nil
+		logSkip(ctx, item, Reason(fmt.Sprintf("%s: %v", reasonChanged, err)))
+		return nil
 	default:
-		logger.Errorf(ctx, "archiving %s: %v", item, err)
-		return false, fmt.Errorf("%s: %w", item, err)
+		return ItemError{Item: item, Err: err}
 	}
 }
 
-// walkErrors records per-entry WalkDir failures so one unreadable entry never stops a walk; vanished entries are
-// skipped silently.
+// entryErrors records per-entry failures of a walk or sweep (an unreadable entry, a failed stat or removal) so one
+// bad entry never stops the rest; vanished entries are skipped silently.
 //
-// Example: if err != nil { return w.skip(path, d, err) }.
-type walkErrors struct {
+// Example: if err != nil { return r.skip(path, d, err) }.
+type entryErrors struct {
 	errs []error
 }
 
 // skip records err for path (unless it vanished) and returns what makes WalkDir continue past it: SkipDir for a
 // directory, nil otherwise.
 //
-// Example: return w.skip(path, d, err).
-func (w *walkErrors) skip(
+// Example: return r.skip(path, d, err).
+func (r *entryErrors) skip(
 	path string,
 	d fs.DirEntry,
 	err error,
 ) error {
 	if !errors.Is(err, fs.ErrNotExist) {
-		w.errs = append(w.errs, fmt.Errorf("walking %q: %w", path, err))
+		r.errs = append(r.errs, ItemError{Item: path, Err: err})
 	}
 	if d != nil && d.IsDir() {
 		return fs.SkipDir
@@ -123,7 +140,7 @@ func (a Archiver) SweepStale(ctx context.Context) error {
 	for _, path := range sweeper.removed {
 		logger.Infof(ctx, "stale temp removed: %s", path)
 	}
-	return errors.Join(append(sweeper.walk.errs, walkErr, scratchErr)...)
+	return errors.Join(append(sweeper.entries.errs, walkErr, scratchErr)...)
 }
 
 // staleSweeper removes stale own temps and collects per-entry errors.
@@ -132,7 +149,7 @@ func (a Archiver) SweepStale(ctx context.Context) error {
 type staleSweeper struct {
 	removed []string
 	now     time.Time
-	walk    walkErrors
+	entries entryErrors
 }
 
 // visitCandidate removes a stale candidate temp beside a transcript.
@@ -144,7 +161,7 @@ func (s *staleSweeper) visitCandidate(
 	err error,
 ) error {
 	if err != nil {
-		return s.walk.skip(path, d, err)
+		return s.entries.skip(path, d, err)
 	}
 	if !d.Type().IsRegular() || !isCandidateName(d.Name()) {
 		return nil
@@ -184,14 +201,14 @@ func (s *staleSweeper) removeIfStale(
 	case errors.Is(err, fs.ErrNotExist):
 		return
 	default:
-		s.walk.errs = append(s.walk.errs, err)
+		s.entries.errs = append(s.entries.errs, err)
 		return
 	}
 	if s.now.Sub(info.ModTime()) < staleTempAge {
 		return
 	}
 	if err := os.RemoveAll(path); err != nil {
-		s.walk.errs = append(s.walk.errs, err)
+		s.entries.errs = append(s.entries.errs, err)
 		return
 	}
 	s.removed = append(s.removed, path)

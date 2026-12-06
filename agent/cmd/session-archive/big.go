@@ -131,20 +131,24 @@ func snapshotOf(path string) (fileSnapshot, error) {
 	return fileSnapshot{Dev: st.Dev, Inode: st.Ino, Size: info.Size(), MTime: info.ModTime()}, nil
 }
 
-// Big archives every oversized transcript and shrink backup under the sessions root. A transcript that is not live
-// is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to the backup root; when its
-// candidate is rejected it is only moved. A liveness failure returns at once; an unreadable subtree is skipped.
+// Big archives every file above a.BigLimit under the sessions root that is a transcript or shrink backup. A
+// transcript that is not live is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to
+// the backup root; when its candidate is rejected it is only moved. A non-positive BigLimit is an error. A liveness
+// failure returns at once; an unreadable subtree is skipped.
 //
 // Example: err := a.Big(ctx).
 func (a Archiver) Big(ctx context.Context) error {
+	if a.BigLimit <= 0 {
+		return fmt.Errorf("size limit must be positive, got %d", a.BigLimit)
+	}
 	logger.Infof(ctx, "big: scanning %q", a.Store.Sessions)
 	finder := bigTargetFinder{root: a.Store.Sessions, limit: a.BigLimit}
 	errs := []error{filepath.WalkDir(a.Store.Sessions, finder.visit)}
-	errs = append(errs, finder.walk.errs...)
+	errs = append(errs, finder.entries.errs...)
 	for _, t := range finder.targets {
-		stop, keep := classifyItemError(ctx, t.Path, a.archiveBig(ctx, t))
-		errs = append(errs, keep)
-		if stop {
+		err := keepItemError(ctx, t.Path, a.archiveBig(ctx, t))
+		errs = append(errs, err)
+		if errors.Is(err, errLivenessUnknown) {
 			break
 		}
 	}
@@ -160,7 +164,7 @@ type bigTargetFinder struct {
 	root    string
 	limit   int64
 	targets []bigTarget
-	walk    walkErrors
+	entries entryErrors
 }
 
 // visit is the finder's WalkDir visitor; vanished paths are skipped silently, unreadable ones recorded and skipped.
@@ -172,14 +176,14 @@ func (f *bigTargetFinder) visit(
 	err error,
 ) error {
 	if err != nil {
-		return f.walk.skip(path, d, err)
+		return f.entries.skip(path, d, err)
 	}
 	if !d.Type().IsRegular() || filepath.Dir(path) == f.root {
 		return nil
 	}
 	info, err := d.Info()
 	if err != nil {
-		return f.walk.skip(path, d, err)
+		return f.entries.skip(path, d, err)
 	}
 	if info.Size() <= f.limit {
 		return nil
@@ -190,7 +194,7 @@ func (f *bigTargetFinder) visit(
 	}
 	id, err := readTranscriptID(path)
 	if err != nil {
-		return f.walk.skip(path, d, err)
+		return f.entries.skip(path, d, err)
 	}
 	if id != "" {
 		f.targets = append(f.targets, bigTarget{Path: path, Kind: bigTranscript})
@@ -210,16 +214,13 @@ func (a Archiver) archiveBig(
 		return err
 	}
 	if a.Now.Sub(s0.MTime) < activeWindow {
-		logger.Infof(ctx, "skip active %s: modified within %v", t.Path, activeWindow)
+		logSkip(ctx, t.Path, Reason(fmt.Sprintf("active: modified within %v", activeWindow)))
 		return nil
 	}
 	why, err := a.bigLive(ctx, t)
-	if err != nil {
+	if err != nil || why != "" {
+		logSkip(ctx, t.Path, why)
 		return err
-	}
-	if why != "" {
-		logger.Infof(ctx, "skip live %s: %s", t.Path, why)
-		return nil
 	}
 	backup, err := a.Store.SessionBackupPath(t.Path)
 	if err != nil {
@@ -256,8 +257,8 @@ func (a Archiver) archiveBig(
 }
 
 // tryReplace builds the transcript's candidate, runs the omp gate on it and publishes it. A rejected candidate
-// (errNotCompactable, or a gate rejection) yields replaceMoveOnly; any of the tool's own failures, also alongside a
-// rejection, is an error and the item waits for the next run.
+// (structure that cannot be cut, or the gate's verdict) yields replaceMoveOnly; any of the tool's own failures, also
+// alongside a rejection, is an error and the item waits for the next run.
 //
 // Example: outcome, err := a.tryReplace(ctx, t, s0, backup).
 func (a Archiver) tryReplace(
@@ -266,18 +267,15 @@ func (a Archiver) tryReplace(
 	s0 fileSnapshot,
 	backup string,
 ) (replaceOutcome, error) {
-	candidate, err := buildCandidate(t.Path)
-	switch {
-	case err == nil:
-	case errors.Is(err, errNotCompactable):
-		logger.Warnf(ctx, "no replacement for %s, moving it only: %v", t.Path, err)
-		return replaceMoveOnly, nil
-	default:
+	candidate, rejection, err := a.buildCandidate(t.Path)
+	if err != nil {
 		return 0, err
 	}
-	rejection, err := a.Verifier.Verify(ctx, t.Path, candidate)
+	if rejection == "" {
+		rejection, err = a.Verifier.Verify(ctx, t.Path, candidate)
+	}
 	if err != nil || rejection != "" {
-		removeJoin(&err, candidate)
+		a.removeCandidate(&err, candidate)
 		if err != nil {
 			return 0, err
 		}
@@ -286,12 +284,30 @@ func (a Archiver) tryReplace(
 	}
 	outcome, err := a.publishCandidate(ctx, t, s0, candidate, backup)
 	if err != nil || outcome != replaceDone {
-		removeJoin(&err, candidate)
+		a.removeCandidate(&err, candidate)
 	}
 	return outcome, err
 }
 
-// moveBig preserves t's blobs, makes the final liveness/unchanged check and moves t to backup at once.
+// removeCandidate removes candidate (when there is one) and joins a removal failure into *errp, keeping its cause
+// inspectable.
+//
+// Example: a.removeCandidate(&err, candidate).
+func (a Archiver) removeCandidate(
+	errp *error,
+	candidate string,
+) {
+	if candidate == "" {
+		return
+	}
+	err := a.Mover.FS.Remove(candidate)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	*errp = errors.Join(*errp, fmt.Errorf("removing candidate %q: %w", candidate, err))
+}
+
+// moveBig preserves t's blobs, makes the final check and moves t to backup at once.
 //
 // Example: err := a.moveBig(ctx, t, s0, backup).
 func (a Archiver) moveBig(
@@ -304,8 +320,9 @@ func (a Archiver) moveBig(
 	if err != nil {
 		return err
 	}
-	ok, err := a.unchangedAndNotLive(ctx, t, s0)
-	if err != nil || !ok {
+	why, err := a.targetBlocker(ctx, t, s0)
+	if err != nil || why != "" {
+		logSkip(ctx, t.Path, why)
 		return err
 	}
 	dst, err := a.Mover.Move(t.Path, backup)
@@ -323,7 +340,7 @@ func (a Archiver) moveBig(
 func (a Archiver) bigLive(
 	ctx context.Context,
 	t bigTarget,
-) (string, error) {
+) (Reason, error) {
 	switch t.Kind {
 	case bigTranscript:
 		g, err := a.Store.GroupOf(t.Path)
@@ -342,68 +359,65 @@ func (a Archiver) bigLive(
 	}
 }
 
-// unchangedAndNotLive is the final check right before placement: t still matches s0 and is not live; when it does
-// not hold, the file is skipped this run.
+// targetBlocker is big's final check right before placement: why t may not be placed now (live, or changed since
+// s0), or "" when it may. The caller logs the reason.
 //
-// Example: ok, err := a.unchangedAndNotLive(ctx, t, s0).
-func (a Archiver) unchangedAndNotLive(
+// Example: why, err := a.targetBlocker(ctx, t, s0).
+func (a Archiver) targetBlocker(
 	ctx context.Context,
 	t bigTarget,
 	s0 fileSnapshot,
-) (bool, error) {
+) (Reason, error) {
 	why, err := a.bigLive(ctx, t)
-	if err != nil {
-		return false, err
-	}
-	if why != "" {
-		logger.Infof(ctx, "skip live %s: %s", t.Path, why)
-		return false, nil
+	if err != nil || why != "" {
+		return why, err
 	}
 	s1, err := snapshotOf(t.Path)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if s1 != s0 {
-		logger.Infof(ctx, "changed during the run, skipped %s", t.Path)
-		return false, nil
+		return reasonChanged, nil
 	}
-	return true, nil
+	return "", nil
 }
 
 // buildCandidate writes the tail-keep compaction of transcript path into a new temp file beside it, with the
 // original's permission bits, fsynced; it keeps its creation mtime until publish so the stale sweep's age test
-// protects it. On failure it removes the temp file; a failed removal is returned on its own (an own failure), never
-// joined to errNotCompactable.
+// protects it. A structure that cannot be cut is a rejection value, never an error; every I/O failure, a failed
+// close or temp removal included, is an error. On any rejection or error the temp file is removed and "" returned.
 //
-// Example: candidate, err := buildCandidate("/s/p/x.jsonl").
-func buildCandidate(path string) (_ string, _err error) {
+// Example: candidate, rejection, err := a.buildCandidate("/s/p/x.jsonl").
+func (a Archiver) buildCandidate(path string) (string, Reason, error) {
 	src, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	defer closeJoin(&_err, src)
 	info, err := src.Stat()
 	if err != nil {
-		return "", err
+		return "", "", errors.Join(err, src.Close())
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), candidatePattern(filepath.Base(path)))
 	if err != nil {
-		return "", err
+		return "", "", errors.Join(err, src.Close())
 	}
+	var rejection Reason
 	err = writeCandidate(src, tmp)
-	if err == nil {
+	if errors.Is(err, errNotCompactable) {
+		rejection, err = Reason(err.Error()), nil
+	}
+	if err == nil && rejection == "" {
 		err = tmp.Chmod(info.Mode().Perm())
 	}
-	if err == nil {
+	if err == nil && rejection == "" {
 		err = tmp.Sync()
 	}
-	if err = errors.Join(err, tmp.Close()); err == nil {
-		return tmp.Name(), nil
+	err = errors.Join(err, tmp.Close(), src.Close())
+	if err == nil && rejection == "" {
+		return tmp.Name(), "", nil
 	}
-	if rmErr := os.Remove(tmp.Name()); rmErr != nil {
-		return "", fmt.Errorf("removing candidate after %v: %w", err, rmErr)
-	}
-	return "", err
+	a.removeCandidate(&err, tmp.Name())
+	return "", rejection, err
 }
 
 // publishCandidate replaces transcript t with verified candidate: preserve the original's blobs, make the final
@@ -422,11 +436,12 @@ func (a Archiver) publishCandidate(
 	if err != nil {
 		return 0, err
 	}
-	ok, err := a.unchangedAndNotLive(ctx, t, s0)
+	why, err := a.targetBlocker(ctx, t, s0)
 	if err != nil {
 		return 0, err
 	}
-	if !ok {
+	if why != "" {
+		logSkip(ctx, t.Path, why)
 		return replaceSkipped, nil
 	}
 	dst, err := a.Mover.Link(t.Path, backup)

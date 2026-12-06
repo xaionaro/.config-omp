@@ -71,8 +71,8 @@ const (
 	placeLink
 )
 
-// FileSystem performs the same-filesystem placement primitives; tests substitute it to exercise the
-// cross-filesystem path deterministically.
+// FileSystem performs the same-filesystem placement primitives and file removal; tests substitute it to exercise
+// the cross-filesystem path and removal failures deterministically.
 //
 // Example: osFileSystem{}.RenameNoReplace(src, dst).
 type FileSystem interface {
@@ -90,6 +90,10 @@ type FileSystem interface {
 		src string,
 		dst string,
 	) error
+	// Remove removes the file path.
+	//
+	// Example: err := fsys.Remove("/s/p/.x.jsonl.session-archive-1.tmp").
+	Remove(path string) error
 }
 
 // osFileSystem is the real FileSystem: renameat2(RENAME_NOREPLACE) and link(2).
@@ -117,6 +121,13 @@ func (osFileSystem) Link(
 	return os.Link(src, dst)
 }
 
+// Remove implements FileSystem with unlink(2).
+//
+// Example: err := osFileSystem{}.Remove("/s/p/.x.jsonl.session-archive-1.tmp").
+func (osFileSystem) Remove(path string) error {
+	return os.Remove(path)
+}
+
 // renameNoReplace renames src to dst atomically, failing with EEXIST instead of replacing an existing dst.
 //
 // Example: err := renameNoReplace("/s/x", "/b/x").
@@ -129,7 +140,7 @@ func renameNoReplace(
 
 // Mover is the single owner of placing paths into the backup root; it never overwrites anything.
 //
-// Example: dst, err := Mover{FS: osFileSystem{}, RunTime: now, Scratch: s.Scratch()}.Move(src, dst, collisionSuffix).
+// Example: dst, err := Mover{FS: osFileSystem{}, RunTime: now, Scratch: s.Scratch()}.Move(src, dst).
 type Mover struct {
 	FS FileSystem
 	// RunTime names the suffixed collision candidate; one run uses one time.
@@ -191,8 +202,8 @@ func (m Mover) candidates(
 	}
 }
 
-// place is the one placement routine behind Move and Link: the same-filesystem primitive at each candidate, a
-// directory merge when a moved directory meets one, and for blobs a verified copy across filesystems.
+// place is the one placement routine behind Move, Link and PreserveBlob: it tries each candidate destination in
+// order until one is placed.
 //
 // Example: dst, err := m.place(placeMove, src, dst, collisionSuffix).
 func (m Mover) place(
@@ -209,28 +220,56 @@ func (m Mover) place(
 		return "", err
 	}
 	for i, cand := range cands {
-		err := m.direct(op, src, cand)
-		switch {
-		case err == nil:
-			return cand, syncDir(filepath.Dir(cand))
-		case errors.Is(err, unix.EEXIST) && policy == collisionPreserved:
-			return cand, nil
-		case errors.Is(err, unix.EEXIST) && i == 0 && op == placeMove:
-			merge, err := bothDirs(src, cand)
-			if err != nil {
-				return "", err
-			}
-			if merge {
-				return cand, m.merge(src, cand)
-			}
-		case errors.Is(err, unix.EEXIST):
-		case errors.Is(err, unix.EXDEV) && policy == collisionPreserved && op == placeLink:
-			return m.copyBlob(src, cand)
-		default:
-			return "", fmt.Errorf("placing %q at %q: %w", src, cand, err)
+		placed, err := m.placeAt(op, src, cand, policy, i == 0)
+		if err != nil || placed != "" {
+			return placed, err
 		}
 	}
 	return "", fmt.Errorf("placing %q: every destination %v exists: %w", src, cands, fs.ErrExist)
+}
+
+// placeAt places src at one candidate: the same-filesystem primitive; on collision a directory merge (first
+// candidate of a move) or, for blobs, success; across filesystems a verified blob copy. It returns the destination
+// used, or "" with no error when the candidate is taken and the next one should be tried.
+//
+// Example: placed, err := m.placeAt(placeMove, src, cand, collisionSuffix, true).
+func (m Mover) placeAt(
+	op placeOp,
+	src string,
+	cand string,
+	policy CollisionPolicy,
+	first bool,
+) (string, error) {
+	err := m.direct(op, src, cand)
+	switch {
+	case err == nil:
+		return cand, syncDir(filepath.Dir(cand))
+	case errors.Is(err, unix.EEXIST) && policy == collisionPreserved:
+		return cand, nil
+	case errors.Is(err, unix.EEXIST) && first && op == placeMove:
+		return m.mergeIfDirs(src, cand)
+	case errors.Is(err, unix.EEXIST):
+		return "", nil
+	case errors.Is(err, unix.EXDEV) && policy == collisionPreserved && op == placeLink:
+		return m.copyBlob(src, cand)
+	default:
+		return "", fmt.Errorf("placing %q at %q: %w", src, cand, err)
+	}
+}
+
+// mergeIfDirs merges directory src into existing directory dst and returns dst; when either is not a directory it
+// returns "" so the caller tries the next candidate.
+//
+// Example: placed, err := m.mergeIfDirs("/s/p/x", "/b/sessions/p/x").
+func (m Mover) mergeIfDirs(
+	src string,
+	dst string,
+) (string, error) {
+	merge, err := bothDirs(src, dst)
+	if err != nil || !merge {
+		return "", err
+	}
+	return dst, m.merge(src, dst)
 }
 
 // bothDirs reports whether a and b are both directories (not symlinks); a missing path means no, any other stat

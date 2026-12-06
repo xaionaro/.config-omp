@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/facebookincubator/go-belt/tool/logger"
 )
 
 const (
@@ -36,6 +38,29 @@ const (
 //
 // Example: errors.Is(err, errLivenessUnknown) after the lease CLI exits non-zero.
 var errLivenessUnknown = errors.New("cannot determine whether sessions are in use")
+
+// Reason says why an item is skipped this run or why a candidate is rejected; the empty Reason means proceed.
+//
+// Example: Reason("live: lease held [01a2...]") skips a group; Reason("") lets it move.
+type Reason string
+
+// reasonChanged is the Reason for an item modified during the run.
+//
+// Example: a transcript appended to while its candidate was verified.
+const reasonChanged Reason = "changed during the run"
+
+// logSkip logs that item is skipped this run for why; an empty why logs nothing.
+//
+// Example: logSkip(ctx, path, why).
+func logSkip(
+	ctx context.Context,
+	item string,
+	why Reason,
+) {
+	if why != "" {
+		logger.Infof(ctx, "skip %s: %s", item, why)
+	}
+}
 
 // LeaseReport is omp's answer to a session lease query: ids a running omp owns, and ids whose owner it cannot tell.
 //
@@ -125,7 +150,7 @@ type LiveCheck struct {
 func (c LiveCheck) GroupLive(
 	ctx context.Context,
 	entries []groupEntry,
-) (string, error) {
+) (Reason, error) {
 	ids, err := transcriptIDs(entries)
 	if err != nil {
 		return "", err
@@ -136,7 +161,7 @@ func (c LiveCheck) GroupLive(
 			return "", err
 		}
 		if report.Busy() {
-			return fmt.Sprintf("lease held %v unknown %v", report.Held, report.Unknown), nil
+			return Reason(fmt.Sprintf("live: lease held %v unknown %v", report.Held, report.Unknown)), nil
 		}
 	}
 	open, err := openPaths()
@@ -145,7 +170,7 @@ func (c LiveCheck) GroupLive(
 	}
 	for _, e := range entries {
 		if _, busy := open[e.Path]; busy {
-			return fmt.Sprintf("%q is open", e.Path), nil
+			return Reason(fmt.Sprintf("live: %q is open", e.Path)), nil
 		}
 	}
 	return "", nil
@@ -154,13 +179,13 @@ func (c LiveCheck) GroupLive(
 // FileLive returns why path is live ("is open"), or "" when no process has it open.
 //
 // Example: why, err := c.FileLive("/s/p/x.jsonl.shrink-1.bak").
-func (c LiveCheck) FileLive(path string) (string, error) {
+func (c LiveCheck) FileLive(path string) (Reason, error) {
 	open, err := openPaths()
 	if err != nil {
 		return "", err
 	}
 	if _, busy := open[path]; busy {
-		return fmt.Sprintf("%q is open", path), nil
+		return Reason(fmt.Sprintf("live: %q is open", path)), nil
 	}
 	return "", nil
 }
