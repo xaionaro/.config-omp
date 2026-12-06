@@ -101,7 +101,7 @@ func snapshotOf(path string) (fileSnapshot, error) {
 //
 // Example: err := a.Big(ctx).
 func (a Archiver) Big(ctx context.Context) error {
-	logger.Debugf(ctx, "big: scanning %q", a.Store.Sessions)
+	logger.Infof(ctx, "big: scanning %q", a.Store.Sessions)
 	finder := bigTargetFinder{root: a.Store.Sessions}
 	errs := []error{filepath.WalkDir(a.Store.Sessions, finder.visit)}
 	for _, t := range finder.targets {
