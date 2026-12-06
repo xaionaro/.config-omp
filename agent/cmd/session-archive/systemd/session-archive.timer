@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly archive of unused and oversized omp session transcripts
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
