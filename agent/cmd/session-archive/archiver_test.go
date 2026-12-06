@@ -1227,18 +1227,24 @@ func TestMirrorMergeWithChangeJournal(t *testing.T) {
 func TestReadTranscriptIDClassifies(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	windowHeader := `{"type":"session","id":"H","cwd":"` +
-		strings.Repeat("x", headerScanLimit-len(`{"type":"session","id":"H","cwd":""}`)) + `"}`
+	windowHeader := func(prefix string) string {
+		start := prefix + `{"type":"session","id":"H","cwd":"`
+		end := `"}`
+		return start + strings.Repeat("x", headerScanLimit-len(start)-len(end)) + end
+	}
+	title := `{"type":"title"}` + "\n"
 	for name, tc := range map[string]struct {
 		content string
 		id      SessionID
 	}{
-		"not JSON":       {"not json\n", ""},
-		"binary":         {"\x00\xff\xfe binary", ""},
-		"numeric id":     {`{"type":"session","id":5}` + "\n", ""},
-		"session header": {header("H"), "H"},
-		"newline-less":   {"{" + strings.Repeat("a", headerScanLimit+10), ""},
-		"full window":    {windowHeader + "\n", "H"},
+		"not JSON":            {"not json\n", ""},
+		"binary":              {"\x00\xff\xfe binary", ""},
+		"numeric id":          {`{"type":"session","id":5}` + "\n", ""},
+		"session header":      {header("H"), "H"},
+		"newline-less":        {"{" + strings.Repeat("a", headerScanLimit+10), ""},
+		"full window":         {windowHeader("") + "\n", "H"},
+		"clipped header":      {windowHeader("") + "!\n", ""},
+		"clipped after title": {windowHeader(title) + "!\n", ""},
 	} {
 		path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
 		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))

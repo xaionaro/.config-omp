@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	// headerScanLimit bounds how much of a file is read to recognize a session transcript header.
+	// headerScanLimit bounds the transcript header window, excluding a one-byte newline lookahead.
 	//
 	// Example: a transcript's `{"type":"session",...}` record lies within its first headerScanLimit bytes.
 	headerScanLimit = 16 << 10
@@ -494,11 +494,9 @@ func transcriptIDs(entries []groupEntry) ([]SessionID, error) {
 // Example: SessionID("01a1b3e4-a712-7360-b5ec-829e3c86bf29").
 type SessionID string
 
-// readTranscriptID returns the session id of transcript path, or "" when path is not a transcript: none of its
-// first headerRecordLimit records within headerScanLimit bytes is a session header. A record that is not JSON
-// (json.SyntaxError, including a record cut off at headerScanLimit) or not shaped like an entry
-// (json.UnmarshalTypeError, e.g. a numeric "id") is the normal outcome for a file that is not a transcript, so the
-// answer is ""; any other error is returned.
+// readTranscriptID returns the session id of transcript path, or "" if none of its first headerRecordLimit
+// complete records within headerScanLimit bytes is a session header. A JSON syntax or type error in a complete
+// record is a normal non-transcript result; any other error is returned.
 //
 // Example: id, err := readTranscriptID(".../x.jsonl").
 func readTranscriptID(path string) (_ SessionID, _err error) {
@@ -508,15 +506,19 @@ func readTranscriptID(path string) (_ SessionID, _err error) {
 	}
 	defer closeJoin(&_err, f)
 
-	head, err := io.ReadAll(io.LimitReader(f, headerScanLimit))
+	// One byte of lookahead distinguishes a newline at the boundary from a record that continues past it.
+	head, err := io.ReadAll(io.LimitReader(f, headerScanLimit+1))
 	if err != nil {
 		return "", err
 	}
 	// The head is already bounded and in memory, so it is split into records directly; a line scanner would apply
 	// the bound a second time and add an error of its own.
 	for record, rest := 0, head; record < headerRecordLimit && len(rest) > 0; record++ {
-		var line []byte
-		line, rest, _ = bytes.Cut(rest, []byte{'\n'})
+		line, next, terminated := bytes.Cut(rest, []byte{'\n'})
+		if !terminated && len(head) > headerScanLimit {
+			break
+		}
+		rest = next
 		var rec entryRecord
 		switch err := json.Unmarshal(line, &rec); {
 		case err == nil:
