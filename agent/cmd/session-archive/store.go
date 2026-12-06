@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"encoding/json"
@@ -496,10 +495,10 @@ func transcriptIDs(entries []groupEntry) ([]SessionID, error) {
 type SessionID string
 
 // readTranscriptID returns the session id of transcript path, or "" when path is not a transcript: none of its
-// first headerRecordLimit records within headerScanLimit bytes is a session header. Normal outcomes for a file that
-// is not a transcript, answered "": a record that is not JSON (json.SyntaxError) or not shaped like an entry
-// (json.UnmarshalTypeError, e.g. a numeric "id"), and a first record longer than headerScanLimit
-// (bufio.ErrTooLong), which carries no header. Any other error is returned.
+// first headerRecordLimit records within headerScanLimit bytes is a session header. A record that is not JSON
+// (json.SyntaxError, including a record cut off at headerScanLimit) or not shaped like an entry
+// (json.UnmarshalTypeError, e.g. a numeric "id") is the normal outcome for a file that is not a transcript, so the
+// answer is ""; any other error is returned.
 //
 // Example: id, err := readTranscriptID(".../x.jsonl").
 func readTranscriptID(path string) (_ SessionID, _err error) {
@@ -513,11 +512,13 @@ func readTranscriptID(path string) (_ SessionID, _err error) {
 	if err != nil {
 		return "", err
 	}
-	sc := bufio.NewScanner(bytes.NewReader(head))
-	sc.Buffer(make([]byte, 0, headerScanLimit), headerScanLimit)
-	for record := 0; record < headerRecordLimit && sc.Scan(); record++ {
+	// The head is already bounded and in memory, so it is split into records directly; a line scanner would apply
+	// the bound a second time and add an error of its own.
+	for record, rest := 0, head; record < headerRecordLimit && len(rest) > 0; record++ {
+		var line []byte
+		line, rest, _ = bytes.Cut(rest, []byte{'\n'})
 		var rec entryRecord
-		switch err := json.Unmarshal(sc.Bytes(), &rec); {
+		switch err := json.Unmarshal(line, &rec); {
 		case err == nil:
 		case errors.As(err, new(*json.SyntaxError)), errors.As(err, new(*json.UnmarshalTypeError)):
 			return "", nil
@@ -528,12 +529,7 @@ func readTranscriptID(path string) (_ SessionID, _err error) {
 			return SessionID(rec.ID), nil
 		}
 	}
-	switch err := sc.Err(); {
-	case err == nil, errors.Is(err, bufio.ErrTooLong):
-		return "", nil
-	default:
-		return "", err
-	}
+	return "", nil
 }
 
 // RootKind names a root the store resolves.

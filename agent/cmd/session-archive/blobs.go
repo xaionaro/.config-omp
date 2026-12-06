@@ -52,8 +52,8 @@ const (
 // case (no (?i), which would also match "ſ" for "s" and change the match length the chunked scan relies on).
 //
 // Example: "blob:sha256:<64 hex>" or "BLOB:SHA256:<64 HEX>" inside an image content part.
-var blobRefPattern = regexp.MustCompile(`\b` + asciiFoldPattern(blobRefPrefix) + `([` + blobHexDigits + `A-F]{` +
-	strconv.Itoa(blobHashLen) + `})\b`)
+var blobRefPattern = regexp.MustCompile(`\b` + asciiFoldPattern(blobRefPrefix) + `([` + blobHexDigits +
+	strings.ToUpper(blobHexDigits) + `]{` + strconv.Itoa(blobHashLen) + `})\b`)
 
 // blobNamePattern is omp's blob-store name pattern: the content sha256, optionally with an extension.
 //

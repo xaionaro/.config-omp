@@ -1227,6 +1227,8 @@ func TestMirrorMergeWithChangeJournal(t *testing.T) {
 func TestReadTranscriptIDClassifies(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
+	windowHeader := `{"type":"session","id":"H","cwd":"` +
+		strings.Repeat("x", headerScanLimit-len(`{"type":"session","id":"H","cwd":""}`)) + `"}`
 	for name, tc := range map[string]struct {
 		content string
 		id      SessionID
@@ -1236,6 +1238,7 @@ func TestReadTranscriptIDClassifies(t *testing.T) {
 		"numeric id":     {`{"type":"session","id":5}` + "\n", ""},
 		"session header": {header("H"), "H"},
 		"newline-less":   {"{" + strings.Repeat("a", headerScanLimit+10), ""},
+		"full window":    {windowHeader + "\n", "H"},
 	} {
 		path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
 		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
