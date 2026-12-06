@@ -37,7 +37,7 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
 ## Error Handling
 
 - Match explicitly suppressible errors with `errors.Is`/`errors.As`.
-- Build every error, including one without a cause such as `UnknownCodecError{Name: name}`, from a custom error type whose fields carry the context, never with `errors.New` or `fmt.Errorf`; `errors.Join` only combines errors built this way. Return an external contract's error in its documented form, such as `io.EOF` from `Read` or `*fs.PathError` from `fs.FS.Open`. Define one type per failure kind and reuse it across call sites:
+- Build every error, including one without a cause such as `UnknownCodecError{Name: name}`, from a custom error type whose fields carry the context, never with `errors.New` or `fmt.Errorf`. Pass `errors.Join` only errors built this way or received errors as they are. Return an external contract's error in its documented form, such as `io.EOF` from `Read` or `*fs.PathError` from `fs.FS.Open`. Define one type per failure kind and reuse it across call sites:
   ```go
   type DecodeError struct {
       Offset ByteOffset
