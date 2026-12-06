@@ -197,6 +197,9 @@ func (a Archiver) Run(
 	ctx context.Context,
 	cmd subcommand,
 ) error {
+	if err := a.Validate(); err != nil {
+		return err
+	}
 	var sweepErr error
 	if !a.DryRun {
 		sweepErr = a.SweepStale(ctx)

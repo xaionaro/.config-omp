@@ -39,7 +39,9 @@ type fakeLeases struct {
 	Held    map[SessionID]bool
 	Unknown map[SessionID]bool
 	Fail    bool
-	OnQuery func()
+	// FailCause, when set with Fail, is wrapped beside errLivenessUnknown, as a failed exec of omp would be.
+	FailCause error
+	OnQuery   func()
 }
 
 func (f fakeLeases) Query(_ context.Context, ids []SessionID) (LeaseReport, error) {
@@ -47,7 +49,7 @@ func (f fakeLeases) Query(_ context.Context, ids []SessionID) (LeaseReport, erro
 		f.OnQuery()
 	}
 	if f.Fail {
-		return LeaseReport{}, fmt.Errorf("%w: fake lease failure", errLivenessUnknown)
+		return LeaseReport{}, fmt.Errorf("%w: fake lease failure: %w", errLivenessUnknown, f.FailCause)
 	}
 	report := LeaseReport{Held: []SessionID{}, Unknown: []SessionID{}}
 	for _, id := range ids {
@@ -84,7 +86,6 @@ type exdevFS struct{}
 
 func (exdevFS) RenameNoReplace(string, string) error { return syscall.EXDEV }
 func (exdevFS) Link(string, string) error            { return syscall.EXDEV }
-func (exdevFS) Remove(path string) error             { return os.Remove(path) }
 
 // syncBuffer is a goroutine-safe log sink.
 type syncBuffer struct {
@@ -260,6 +261,16 @@ func TestUnusedKeepsOpenGroup(t *testing.T) {
 func TestLivenessFailureAborts(t *testing.T) {
 	t.Parallel()
 	failing := fakeLeases{Fail: true}
+
+	t.Run("unused, lease failure wrapping ENOENT", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		e.group(t, "a", old, "")
+		e.group(t, "b", old, "")
+		err := e.archiver(t, fakeLeases{Fail: true, FailCause: fs.ErrNotExist}, nil, false).All(e.ctx())
+		require.ErrorIs(t, err, errLivenessUnknown, "a missing omp is a liveness failure, not a vanished item")
+		assert.Nil(t, tree(t, e.Backup))
+	})
 
 	t.Run("unused", func(t *testing.T) {
 		t.Parallel()
@@ -456,8 +467,6 @@ func (f openOnLinkFS) Link(src, dst string) error {
 	return osFileSystem{}.Link(src, dst)
 }
 
-func (f openOnLinkFS) Remove(path string) error { return os.Remove(path) }
-
 func TestLiveDuringPreservation(t *testing.T) {
 	t.Parallel()
 	cases := map[string]func(t *testing.T, e *testEnv, ref string) string{
@@ -560,30 +569,42 @@ func TestOwnErrorsFailTheItem(t *testing.T) {
 	}
 }
 
-// failingRemoveFS is the real FileSystem except that removing a candidate temp fails.
-type failingRemoveFS struct{ osFileSystem }
+// chmodRejectingVerifier makes Dir unwritable (so the candidate cannot be removed), then rejects the candidate.
+type chmodRejectingVerifier struct{ Dir string }
 
-func (failingRemoveFS) Remove(path string) error {
-	if isCandidateName(filepath.Base(path)) {
-		return syscall.EACCES
+func (v chmodRejectingVerifier) Verify(context.Context, string, string) (Reason, error) {
+	if err := os.Chmod(v.Dir, 0o500); err != nil {
+		return "", err
 	}
-	return os.Remove(path)
+	return "responses differ", nil
 }
 
 func TestCandidateRemovalFailureFailsTheItem(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	path := e.sparse(t, "p/big.jsonl", header("BIG"), testBigLimit+1, old)
+	path := writeBigJournal(t, e, "p/big.jsonl", "")
+	dir := filepath.Dir(path)
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	a := e.archiver(t, fakeLeases{}, nil, false)
-	a.Mover.FS = failingRemoveFS{}
+	a.Verifier = chmodRejectingVerifier{Dir: dir}
 
 	err := a.Big(e.ctx())
 
-	require.ErrorIs(t, err, syscall.EACCES, "the removal failure is reported with its cause")
+	require.ErrorIs(t, err, fs.ErrPermission, "the removal failure is reported with its cause")
+	before := testBigLimit
 	info, statErr := os.Stat(path)
 	require.NoError(t, statErr, "not moved")
-	assert.Equal(t, int64(testBigLimit+1), info.Size(), "not replaced")
+	assert.Greater(t, info.Size(), int64(before), "not replaced")
 	assert.NoDirExists(t, filepath.Join(e.Backup, sessionsDirName))
+}
+
+func TestKeepItemError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	assert.NoError(t, keepItemError(ctx, "x", &fs.PathError{Op: "open", Path: "x", Err: syscall.ENOENT}), "vanished")
+	assert.Error(t, keepItemError(ctx, "x", errors.Join(fs.ErrNotExist, syscall.EACCES)), "ENOENT beside an own failure")
+	assert.ErrorIs(t, keepItemError(ctx, "x", fmt.Errorf("%w: %w", errLivenessUnknown, fs.ErrNotExist)), errLivenessUnknown)
+	assert.Error(t, keepItemError(ctx, "x", OmpStartError{Binary: "omp", Err: syscall.ENOENT}), "missing omp is an own failure")
 }
 
 // fakeOmpScript answers the gate's two requests; data is [1] for the first copy (original) and dataCand otherwise.

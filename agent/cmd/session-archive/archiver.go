@@ -31,22 +31,41 @@ const (
 // Example: errors.Is(err, errLockHeld) makes main exit 0.
 var errLockHeld = errors.New("another session-archive run holds the lock")
 
-// Archiver moves omp session files from a Store's sessions root into its backup root.
+// Archiver moves omp session files from a Store's sessions root into its backup root. Validate owns its config
+// invariants; Run and every duty check them before any side effect.
 //
-// Example: Archiver{Store: s, Live: LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}, Mover: m, MinAge: d}.Unused(ctx).
+// Example: Archiver{Store: s, Live: LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}, Mover: m, Verifier: v,
+// MinAge: defaultMinAge, BigLimit: bigLimit, Now: time.Now()}.Run(ctx, subcommandAll).
 type Archiver struct {
 	Store    Store
 	Live     LiveCheck
 	Mover    Mover
 	Verifier ResumeVerifier
-	// MinAge is how long a group must be unmodified before `unused` moves it; must be positive.
+	// MinAge is how long a group must be unmodified before `unused` moves it (flag -min-age); must be positive.
 	MinAge time.Duration
 	// BigLimit is the size above which `big` archives a file: bigLimit in production; must be positive.
 	BigLimit int64
-	// Now is the run's reference time for age checks.
+	// Now is the run's reference time for age checks; must be set.
 	Now time.Time
 	// DryRun logs planned actions and changes nothing.
 	DryRun bool
+}
+
+// Validate reports every violated config invariant: MinAge and BigLimit positive, Now set.
+//
+// Example: if err := a.Validate(); err != nil { return err } before sweeping.
+func (a Archiver) Validate() error {
+	var errs []error
+	if a.MinAge <= 0 {
+		errs = append(errs, fmt.Errorf("-min-age must be positive, got %v", a.MinAge))
+	}
+	if a.BigLimit <= 0 {
+		errs = append(errs, fmt.Errorf("size limit must be positive, got %d", a.BigLimit))
+	}
+	if a.Now.IsZero() {
+		errs = append(errs, errors.New("reference time is not set"))
+	}
+	return errors.Join(errs...)
 }
 
 // All runs Unused then Big and joins their errors, so a failure in one duty never stops the other; only a liveness
@@ -54,6 +73,9 @@ type Archiver struct {
 //
 // Example: err := a.All(ctx).
 func (a Archiver) All(ctx context.Context) error {
+	if err := a.Validate(); err != nil {
+		return err
+	}
 	unusedErr := a.Unused(ctx)
 	if errors.Is(unusedErr, errLivenessUnknown) {
 		return unusedErr
@@ -83,8 +105,10 @@ func (e ItemError) Unwrap() error {
 	return e.Err
 }
 
-// keepItemError returns what a duty loop keeps of one item's error: nil for success or a path that vanished during
-// the run (logged as a skip), an ItemError otherwise. It logs nothing else: the run's caller reports kept errors.
+// keepItemError returns what a duty loop keeps of one item's error: a liveness failure always (the loop stops on
+// it); nil for success or for an item that vanished during the run, i.e. every cause in the error is
+// fs.ErrNotExist (logged as a skip); an ItemError otherwise. It logs nothing else: the run's caller reports kept
+// errors.
 //
 // Example: err := keepItemError(ctx, t.Path, a.archiveBig(ctx, t)); if errors.Is(err, errLivenessUnknown) { break }.
 func keepItemError(
@@ -95,12 +119,33 @@ func keepItemError(
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, errLivenessUnknown):
+		return ItemError{Item: item, Err: err}
+	case onlyNotExist(err):
 		logSkip(ctx, item, Reason(fmt.Sprintf("%s: %v", reasonChanged, err)))
 		return nil
 	default:
 		return ItemError{Item: item, Err: err}
 	}
+}
+
+// onlyNotExist reports whether every cause in err's tree is fs.ErrNotExist, so a vanished path joined with any other
+// failure still counts as a failure.
+//
+// Example: onlyNotExist(errors.Join(os.ErrNotExist, syscall.EACCES)) is false.
+func onlyNotExist(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range joined.Unwrap() {
+			if e != nil && !onlyNotExist(e) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return onlyNotExist(wrapped)
+	}
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // entryErrors records per-entry failures of a walk or sweep (an unreadable entry, a failed stat or removal) so one

@@ -133,13 +133,13 @@ func snapshotOf(path string) (fileSnapshot, error) {
 
 // Big archives every file above a.BigLimit under the sessions root that is a transcript or shrink backup. A
 // transcript that is not live is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to
-// the backup root; when its candidate is rejected it is only moved. A non-positive BigLimit is an error. A liveness
+// the backup root; when its candidate is rejected it is only moved. An invalid config (Validate) is an error. A liveness
 // failure returns at once; an unreadable subtree is skipped.
 //
 // Example: err := a.Big(ctx).
 func (a Archiver) Big(ctx context.Context) error {
-	if a.BigLimit <= 0 {
-		return fmt.Errorf("size limit must be positive, got %d", a.BigLimit)
+	if err := a.Validate(); err != nil {
+		return err
 	}
 	logger.Infof(ctx, "big: scanning %q", a.Store.Sessions)
 	finder := bigTargetFinder{root: a.Store.Sessions, limit: a.BigLimit}
@@ -275,7 +275,7 @@ func (a Archiver) tryReplace(
 		rejection, err = a.Verifier.Verify(ctx, t.Path, candidate)
 	}
 	if err != nil || rejection != "" {
-		a.removeCandidate(&err, candidate)
+		removeJoin(&err, candidate)
 		if err != nil {
 			return 0, err
 		}
@@ -284,27 +284,11 @@ func (a Archiver) tryReplace(
 	}
 	outcome, err := a.publishCandidate(ctx, t, s0, candidate, backup)
 	if err != nil || outcome != replaceDone {
-		a.removeCandidate(&err, candidate)
+		// After a rename that succeeded before a later error the temp path is gone; removeJoin treats that as
+		// removed.
+		removeJoin(&err, candidate)
 	}
 	return outcome, err
-}
-
-// removeCandidate removes candidate (when there is one) and joins a removal failure into *errp, keeping its cause
-// inspectable.
-//
-// Example: a.removeCandidate(&err, candidate).
-func (a Archiver) removeCandidate(
-	errp *error,
-	candidate string,
-) {
-	if candidate == "" {
-		return
-	}
-	err := a.Mover.FS.Remove(candidate)
-	if err == nil || errors.Is(err, fs.ErrNotExist) {
-		return
-	}
-	*errp = errors.Join(*errp, fmt.Errorf("removing candidate %q: %w", candidate, err))
 }
 
 // moveBig preserves t's blobs, makes the final check and moves t to backup at once.
@@ -416,7 +400,7 @@ func (a Archiver) buildCandidate(path string) (string, Reason, error) {
 	if err == nil && rejection == "" {
 		return tmp.Name(), "", nil
 	}
-	a.removeCandidate(&err, tmp.Name())
+	removeJoin(&err, tmp.Name())
 	return "", rejection, err
 }
 

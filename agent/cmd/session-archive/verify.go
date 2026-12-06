@@ -222,7 +222,7 @@ func (v OmpResumeVerifier) resume(
 		return nil, "", err
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, "", err
+		return nil, "", OmpStartError{Binary: v.Binary, Err: err}
 	}
 
 	responses, protocolErr := sendAndRead(stdin, stdout)
@@ -338,4 +338,20 @@ func cloneFile(
 	}
 	_, err = io.Copy(out, in)
 	return err
+}
+
+// OmpStartError is the tool's own failure to start omp for the gate. It deliberately has no Unwrap: a missing omp
+// binary (ENOENT) must fail the item, never read as the transcript having vanished. errors.As exposes the cause.
+//
+// Example: var se OmpStartError; errors.As(err, &se) then se.Err.
+type OmpStartError struct {
+	Binary string
+	Err    error
+}
+
+// Error implements error.
+//
+// Example: "starting omp \"omp\": exec: not found".
+func (e OmpStartError) Error() string {
+	return fmt.Sprintf("starting omp %q: %v", e.Binary, e.Err)
 }

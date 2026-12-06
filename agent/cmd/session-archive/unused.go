@@ -18,13 +18,13 @@ const (
 )
 
 // Unused moves every group that is not live and whose newest file or directory mtime is older than a.MinAge to the
-// mirrored path under the backup root, keeping the group together. A non-positive MinAge is an error. A liveness
+// mirrored path under the backup root, keeping the group together. An invalid config (Validate) is an error. A liveness
 // failure returns at once; a group-local failure skips that group.
 //
 // Example: err := a.Unused(ctx).
 func (a Archiver) Unused(ctx context.Context) error {
-	if a.MinAge <= 0 {
-		return fmt.Errorf("minimum age must be positive, got %v", a.MinAge)
+	if err := a.Validate(); err != nil {
+		return err
 	}
 	logger.Infof(ctx, "unused: scanning %q for groups idle %v", a.Store.Sessions, a.MinAge)
 	groups, err := a.Store.ListGroups()

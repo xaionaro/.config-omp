@@ -71,8 +71,8 @@ const (
 	placeLink
 )
 
-// FileSystem performs the same-filesystem placement primitives and file removal; tests substitute it to exercise
-// the cross-filesystem path and removal failures deterministically.
+// FileSystem performs the same-filesystem placement primitives; tests substitute it to exercise the
+// cross-filesystem path deterministically.
 //
 // Example: osFileSystem{}.RenameNoReplace(src, dst).
 type FileSystem interface {
@@ -90,10 +90,6 @@ type FileSystem interface {
 		src string,
 		dst string,
 	) error
-	// Remove removes the file path.
-	//
-	// Example: err := fsys.Remove("/s/p/.x.jsonl.session-archive-1.tmp").
-	Remove(path string) error
 }
 
 // osFileSystem is the real FileSystem: renameat2(RENAME_NOREPLACE) and link(2).
@@ -119,13 +115,6 @@ func (osFileSystem) Link(
 	dst string,
 ) error {
 	return os.Link(src, dst)
-}
-
-// Remove implements FileSystem with unlink(2).
-//
-// Example: err := osFileSystem{}.Remove("/s/p/.x.jsonl.session-archive-1.tmp").
-func (osFileSystem) Remove(path string) error {
-	return os.Remove(path)
 }
 
 // renameNoReplace renames src to dst atomically, failing with EEXIST instead of replacing an existing dst.
@@ -440,7 +429,9 @@ func closeJoin(
 	*errp = errors.Join(*errp, c.Close())
 }
 
-// removeJoin removes path (file or tree) and joins any error into *errp; use it deferred for own temps.
+// removeJoin removes an own temp path (file or tree) and joins a failure into *errp with its cause kept. A path that
+// is already gone counts as removed: a published candidate was renamed over its transcript, and an empty path names
+// no temp.
 //
 // Example: defer removeJoin(&_err, scratchDir).
 func removeJoin(
