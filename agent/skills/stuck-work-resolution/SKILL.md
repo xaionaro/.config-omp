@@ -66,8 +66,6 @@ When escalation is unavoidable, report:
 
 | Symptom | Fix |
 | --- | --- |
-| "I'm stuck" without attempts | Bounce back; require the Required Record |
 | Brainstormer filters or chooses | Re-prompt: ideas only |
 | Explorer trusts another agent summary | Re-read source/docs independently |
-| User asked before SWR finishes | Continue internal resolution |
 | Stop-hook bypass used to avoid verification | Stop. Run SWR or state intentional dirty handoff |

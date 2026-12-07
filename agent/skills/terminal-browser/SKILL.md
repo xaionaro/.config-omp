@@ -79,7 +79,7 @@ Examples:
   terminal-browser open github.com/zenbu-labs --split down --size 0.4
 ```
 
-Other commands: `ls` lists browsers and tab ids; `setup` fixes terminal settings that block panes; `upgrade` installs the latest release; `new-tab [url]` opens a tab in an open browser. Run `terminal-browser <command> --help` for their options.
+Other commands: `ls` lists browsers and tab ids; `setup` fixes terminal settings that block panes; `upgrade` installs the latest release; `new-tab [url]` opens a tab, creating a browser if none exists; with multiple browsers, choose one with `--browser`. Run `terminal-browser <command> --help` for their options.
 
 ```
 $ terminal-browser shutdown --help

@@ -147,7 +147,7 @@ A `CLOSED` lane records `Completed: <UTC ISO8601>; no active forecast deadline.`
 and invents or revives no forecast deadline or recalibration. For an initial forecast, write `Forecast recalibration:
 unchanged — baseline <UTC ISO8601>; supporting evidence: <evidence>.`
 
-State dependencies and parallel work. For parallel children, report one critical-path deadline and never sum child deadlines ([parallel-children rule](../context-ledger/SKILL.md#log-ledger-and-forecasts)).
+State dependencies and parallel work. For parallel children, report one critical-path deadline and never sum child deadlines ([parallel-children rule](../context-ledger/SKILL.md#eci-scenario-forecasts)).
 
 #### ECI forecast scenario spread
 
@@ -189,7 +189,7 @@ them alongside safe work without delaying the update.
 
 ## Multi-Lane Mission Status
 
-For “where are we on each lane?” or “who works on each lane?”, report every in-scope lane known from the active plan, ledger, or test matrix. Include idle, waiting, and paused lanes; review, deploy, and proof stay within their lane; create a distinct lane only when work independently advances with separate ownership or synchronization.
+For “where are we on each lane?” or “who works on each lane?”, report every in-scope lane known from the active plan, ledger, or test matrix. Include idle, waiting, and paused lanes. Create a distinct lane only when work independently advances with separate ownership or synchronization.
 
 Use three separate status columns so source readiness cannot be mistaken for E2E completion.
 

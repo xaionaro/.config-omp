@@ -324,16 +324,14 @@ Can't check all boxes? You skipped TDD. Start over.
 
 | Problem | Solution |
 |---------|----------|
-| Don't know how to test | Write wished-for API. Write assertion first. Your owner decides. |
+| Don't know how to test | Write wished-for API. Write assertion first. Route any unresolved question under User questions in `~/.omp/agent/RULES.md`. |
 | Test too complicated | Design too complicated. Simplify interface. |
 | Must mock everything | Code too coupled. Use dependency injection. |
 | Test setup huge | Extract helpers. Still complex? Simplify design. |
 
 ## Debugging Integration
 
-Bug found? Write failing test reproducing it. Follow TDD cycle. Test proves fix and prevents regression.
-
-Prove each bug fix with discriminating evidence (testing-discipline); prefer a failing test where automation pays.
+For ECI main-path work, choose proof under [Overview](#overview). Otherwise, write a failing reproduction test and follow the TDD cycle.
 
 ## Testing Anti-Patterns
 

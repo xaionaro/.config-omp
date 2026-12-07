@@ -137,13 +137,15 @@ Brainstormers and exploratory RCA investigators use the Supervisor's own camp. A
 | `higher` | Other independent reviews, including Critics A/B, settled RCA review, and independent Step 4 E2E. |
 | `default` | Implementation; routine work; producer E2E; explorers, including Step 1 exploration. |
 
+For every spawn route, report the actual serving model and fallback in the Job update when observable. Do not infer either from configured selectors or retry chains.
+
 For a task-backed role above, spawn `eci-preset-<role>-<camp>-<profile>` without `model` or `effort`. Its generated ordered model list supplies the selected profile and authorized cross-provider fallback. If the named preset is unavailable or disabled, report the failure rather than substitute another agent. Current-session system and tool policy remains authoritative; existing per-call-pinned workers do not acquire fallback.
 
 Compare the preset's ordered selectors with the selected camp/profile and opposite camp/same profile in the YAML. On a concrete mismatch, do not dispatch the stale preset. When safe, regenerate by the operator route below, review the changes, and retry the intended spawn; otherwise report the exact conflict to the Supervisor and preserve user edits. Do not use a per-spawn build gate. A selector match does not establish the effective retry chain or serving model.
 
-Configured exact-model or provider retry keys can precede the list. If no listed candidate can authenticate, the runtime may use the parent model. Cross-provider fallback can put an independent reviewer in the Supervisor's camp; it does not change reviewer independence. Report actual serving model and fallback when observable; do not infer them from the list. Operator `task.agentModelOverrides` retains precedence.
+Configured exact-model or provider retry keys can precede the list. If no listed candidate can authenticate, the runtime may use the parent model. Cross-provider fallback can put an independent reviewer in the Supervisor's camp; it does not change reviewer independence. Operator `task.agentModelOverrides` retains precedence.
 
-Use each genuine specialist's agent kind, not a task-backed preset. Preserve each specialist's tool, spawn, and reporting contracts. For literal `scout`, `reviewer`, and `security-reviewer` spawns, preserve the agent's tool, spawn, output, and reporting contracts. Omit per-call `model` and `effort` so its configured agent model or inherited parent model, operator overrides, and retry fallback policy apply. A current-session system or tool instruction requiring a per-call model takes precedence; such a pinned spawn does not gain automatic fallback.
+Use each genuine specialist's agent kind, not a task-backed preset. Preserve each specialist's tool, spawn, output, and reporting contracts, including literal `scout`, `reviewer`, and `security-reviewer`. For those literal spawns, omit per-call `model` and `effort` so its configured agent model or inherited parent model, operator overrides, and retry fallback policy apply. A current-session system or tool instruction requiring a per-call model takes precedence; such a pinned spawn does not gain automatic fallback.
 
 This path does not dynamically apply the Supervisor's camp or the activity profile: the initial specialist model and effort may differ from the profile, and an independent review may run in the Supervisor's camp. Record the assigned profile and this routing limitation in the Job update.
 

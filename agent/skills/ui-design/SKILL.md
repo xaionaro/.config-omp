@@ -56,7 +56,7 @@ Forgetting one state is the most common UI bug. Enumerate explicitly per view.
 | 1 s – 10 s | Spinner with what's happening |
 | > 10 s | Progress bar with %, ETA, cancel button |
 
-Run long work off the UI thread. Show progress. Allow cancel.
+Keep the UI thread free of blocking waits. Run long work in the background. Show progress. Allow cancellation.
 
 ## Accessibility
 

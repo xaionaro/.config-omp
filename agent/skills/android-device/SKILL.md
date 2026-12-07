@@ -9,7 +9,7 @@ Routine health checks and fixes happen in-place in the current session; no separ
 
 **User data is sacred.** `fastboot erase userdata`, `fastboot erase metadata`, `fastboot -w`, and factory reset require explicit user request. Erasing user data is never a side effect of another operation.
 
-Reach the host IP over LAN. Use `adb forward` or `reverse` only for USB-only or unroutable devices, and state why.
+Prefer direct LAN access via the host IP. Use `adb forward` or `adb reverse` only when the required connection needs a tunnel, and state why (e.g. USB-only or no routable path).
 
 ## Experiment Hygiene
 

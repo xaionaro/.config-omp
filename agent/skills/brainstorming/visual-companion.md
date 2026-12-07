@@ -25,7 +25,7 @@ scripts/start-server.sh --project-dir /path/to/project
 
 Save `screen_dir` and `state_dir` from the response. Tell user to open the URL.
 
-**Finding connection info:** The server writes its startup JSON to `$STATE_DIR/server-info`. In foreground mode, take the startup JSON from the `server-started` event on its output. When using `--project-dir`, check `<project>/.omp/brainstorm/` for the session directory.
+**Finding connection info:** Take the startup JSON from the default-mode response or, in foreground mode, from the `server-started` event on its output. To recover connection details later, read `$STATE_DIR/server-info`. When using `--project-dir`, check `<project>/.omp/brainstorm/` for the session directory.
 
 **Note:** Pass the project root as `--project-dir` so mockups persist in `.omp/brainstorm/` and survive server restarts. Without it, files go to `/tmp` and get cleaned up. Remind the user to add `.omp/brainstorm/` to `.gitignore` if it's not already there.
 
@@ -38,13 +38,11 @@ Run `scripts/start-server.sh` with the shell execution tool:
 scripts/start-server.sh --project-dir /path/to/project
 ```
 
-If foreground mode is needed, run it as an omp named service whose ready log matches `server-started`; take the startup JSON from that event, because `server-info` is written after the log; stop the service when the visual companion is done:
+If foreground mode is needed, run it as an omp named service whose ready log matches `server-started`; take the startup JSON from that event, because `server-info` is written after the log. Stop it as [Cleaning Up](#cleaning-up) describes:
 
 ```bash
 scripts/start-server.sh --project-dir /path/to/project --foreground
 ```
-
-To recover the URL and port later, read `$STATE_DIR/server-info`.
 
 If the URL is unreachable from your browser (common in remote/containerized setups), bind a non-loopback host:
 
@@ -60,7 +58,7 @@ Use `--url-host` to control what hostname is printed in the returned URL JSON.
 ## The Loop
 
 1. **Check server is alive**, then **write HTML** to a new file in `screen_dir`:
-   - Before each write, check that `$STATE_DIR/server-info` exists. If it doesn't (or `$STATE_DIR/server-stopped` exists), the server has shut down — restart it with `start-server.sh` before continuing. The server auto-exits after 30 minutes of inactivity.
+   - Before each write, confirm the server is live. For a foreground named service, check the service's status; for a script-owned server, check the startup URL. If the owner confirms the server stopped, restart through the same launch route and use its new startup JSON. Use `server-info` only to recover connection details; its absence does not prove shutdown. The server auto-exits after 30 minutes of inactivity.
    - Use semantic filenames: `platform.html`, `visual-style.html`, `layout.html`
    - **Never reuse filenames** — each screen gets a fresh file. For iterations use `layout-v2.html`, `layout-v3.html`.
    - Write or update screen HTML with normal omp file edits; do not use shell heredocs or `cat` commands
@@ -234,11 +232,9 @@ If `$STATE_DIR/events` doesn't exist, the user didn't interact with the browser 
 
 ## Cleaning Up
 
-```bash
-scripts/stop-server.sh $SESSION_DIR
-```
+Foreground named service: stop it with `o2ctl services stop <name>`. Do not run `stop-server.sh` against its PID file. Script-owned background server: run `scripts/stop-server.sh "$SESSION_DIR"`.
 
-If the session used `--project-dir`, mockup files persist in `.omp/brainstorm/` for later reference. Only `/tmp` sessions get deleted on stop.
+Keep project-backed mockups. After the named service stops, remove its session directory only if this run created it in the configured temporary root.
 
 ## Reference
 

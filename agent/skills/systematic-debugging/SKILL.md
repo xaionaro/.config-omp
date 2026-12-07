@@ -168,7 +168,7 @@ Batch the fixes for several diagnosed bugs under test-driven-development's [Batc
 
 **Other work:**
 
-1. **Create a failing repro before fixing:** automated test, one-off script, or direct before/after run (testing-discipline Discriminating proof)
+1. **Reproduce the failure before fixing it.** Use the simplest failing automated test when possible, or a one-off script if no test framework is available. Follow [test-driven-development](../test-driven-development/SKILL.md).
 
 2. **Implement Single Fix**
    - Address the root cause identified
@@ -243,7 +243,7 @@ If you catch yourself thinking:
 | "Issue is simple, don't need process" | Simple issues have root causes too. Process is fast for simple bugs. |
 | "Emergency, no time for process" | Systematic debugging is FASTER than guess-and-check thrashing. |
 | "Just try this first, then investigate" | First fix sets the pattern. Do it right from the start. |
-| "I'll write test after confirming fix works" | Untested fixes don't stick. Test first proves it. A faithful direct before/after repro proves it too. |
+| "I'll write test after confirming fix works" | Untested fixes don't stick. Test first proves it. Under Phase 4's ECI entry, a faithful direct before/after repro also proves the fix. |
 | "Multiple fixes at once saves time" | Bundling guesses makes their effects hard to isolate. Under [ECI Phase 4](#phase-4-implementation), batch independently diagnosed fixes and keep each fix’s causal evidence attributable. |
 | "Reference too long, I'll adapt the pattern" | Partial understanding guarantees bugs. Read it completely. |
 | "I see the problem, let me fix it" | Seeing symptoms ≠ understanding root cause. |
