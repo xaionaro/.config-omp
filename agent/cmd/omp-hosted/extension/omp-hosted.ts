@@ -53,6 +53,8 @@ interface ControlMessage {
 	notice?: string;
 	ok?: boolean;
 	reason?: string;
+	/** status: the current branch leaf, the entry a stopped journal ends its history at. */
+	leafId?: string;
 	/** arm: the one-use intent; resumed/confirm/continuationStarted: its token. */
 	intent?: GoalRestoreIntent;
 	token?: string;
@@ -189,6 +191,7 @@ export default function ompHosted(pi: HostedAPI): void {
 		jobs: liveJobs(c),
 		goal: c.sessionModes?.getState().goal.status ?? "unknown",
 		goalId: goalIdOf(latestGoalRecord(c)),
+		leafId: c.sessionManager.getBranch().at(-1)?.id,
 		draft: c.hasUI ? c.ui.getEditorText() : "",
 	});
 

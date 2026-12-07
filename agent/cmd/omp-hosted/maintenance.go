@@ -872,7 +872,7 @@ func (m Maintainer) restore(
 	s.unmet, s.record = unmet, record
 	continuation := ContinuationNone
 	if successor == SuccessorGoalRestore {
-		continuation = m.continueGoal(ctx, s, watcher, predecessor, cut, sealed.GoalID, info.Size())
+		continuation = m.continueGoal(ctx, s, watcher, predecessor, cut, sealed.GoalID, sealed.LeafID, identityOf(info), info.Size())
 		if continuation == ContinuationFailed {
 			return fail("continuing the goal", GoalRestoreError{GoalID: sealed.GoalID, Reason: "no confirmed resume"})
 		}

@@ -88,13 +88,14 @@ func (m Maintainer) deferBusy(
 
 // continueGoal arms the C4 successor with a one-use intent and waits for its resume report naming the new native
 // resume entry. It confirms the startup command only when that exact entry, for the same goal, is durable in the
-// journal after offset; it does not wait for the continuation there, which stock schedules only after the command
+// journal after offset, extends stoppedLeaf (the predecessor's branch at the cut) and lies in the still-placed file
+// anchor; it does not wait for the continuation there, which stock schedules only after the command
 // returns. A resume that stock persisted budget-limited is Gated. Otherwise the goal counts as admitted only on the
 // successor's first native continuation turn: stock's goal-continuation message on the branch grown from the resume
 // entry, and the extension's report that a run started with it, in either order. A refusal, a missing record or the
 // budget's end without that witness is ContinuationFailed and is never retried.
 //
-// Example: c := m.continueGoal(ctx, s, watcher, 1, SealQuiet, goalID, sizeAtStart).
+// Example: c := m.continueGoal(ctx, s, watcher, 1, SealQuiet, goalID, sealed.LeafID, placed, sizeAtStart).
 func (m Maintainer) continueGoal(
 	ctx context.Context,
 	s *session,
@@ -102,6 +103,8 @@ func (m Maintainer) continueGoal(
 	predecessor int,
 	cut SealDecision,
 	goalID string,
+	stoppedLeaf string,
+	anchor fileIdentity,
 	offset int64,
 ) ContinuationOutcome {
 	intent, err := NewGoalRestoreIntent(predecessor, s.gen.Number, s.journal, s.id, goalID, cut)
@@ -119,7 +122,7 @@ func (m Maintainer) continueGoal(
 	durable := m.awaitJournal(ctx, s, watcher, func() (bool, error) {
 		var found bool
 		var err error
-		status, found, err = ResumeRecord(s.journal, offset, goalID, resumed.EntryID)
+		status, found, err = ResumeRecord(s.journal, anchor, offset, goalID, resumed.EntryID, stoppedLeaf)
 		return found, err
 	})
 	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpConfirm, Token: intent.Token, OK: durable}); err != nil || !durable {

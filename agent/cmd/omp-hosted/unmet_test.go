@@ -114,33 +114,6 @@ func journalWith(
 	return path
 }
 
-func TestResumeRecordNamesTheExactNewEntry(t *testing.T) {
-	t.Parallel()
-	before := `{"type":"mode_change","id":"old","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}`
-	journal := journalWith(t, before,
-		`{"type":"mode_change","id":"other","mode":"goal","data":{"goal":{"id":"OTHER","status":"active"}}}`,
-		`{"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"budget-limited"}}}`)
-	offset := int64(len(before) + 1)
-
-	for name, tc := range map[string]struct {
-		entry, goal string
-		found       bool
-	}{
-		"the reported entry":               {"r", "G", true},
-		"a preexisting record":             {"old", "G", false},
-		"another goal's record":            {"other", "G", false},
-		"no reported entry":                {"", "G", false},
-		"the reported entry, another goal": {"r", "OTHER", false},
-	} {
-		status, found, err := ResumeRecord(journal, offset, tc.goal, tc.entry)
-		require.NoError(t, err, name)
-		assert.Equal(t, tc.found, found, name)
-		if found {
-			assert.Equal(t, goalBudgetLimited, status, "the persisted status decides a native gate")
-		}
-	}
-}
-
 func TestContinuationWitnessNeedsTheTaggedTurnOnTheResumedBranch(t *testing.T) {
 	t.Parallel()
 	resume := `{"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}`
@@ -165,4 +138,56 @@ func TestContinuationWitnessNeedsTheTaggedTurnOnTheResumedBranch(t *testing.T) {
 		require.NoError(t, err, name)
 		assert.Equal(t, tc.witness, ok, name)
 	}
+}
+
+func TestResumeRecordNamesTheExactNewEntryOnTheStoppedBranch(t *testing.T) {
+	t.Parallel()
+	before := `{"type":"message","id":"L","parentId":"x"}` + "\n" + `{"type":"message","id":"S","parentId":"x"}`
+	journal := journalWith(t, before,
+		`{"type":"mode_change","id":"old","parentId":"L","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}`,
+		`{"type":"mode_change","id":"pause","parentId":"L","mode":"goal_paused","data":{"goal":{"id":"G"}}}`,
+		`{"type":"mode_change","id":"r","parentId":"pause","mode":"goal","data":{"goal":{"id":"G","status":"budget-limited"}}}`,
+		`{"type":"mode_change","id":"sib","parentId":"S","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}`,
+		`{"type":"mode_change","id":"other","parentId":"L","mode":"goal","data":{"goal":{"id":"OTHER","status":"active"}}}`)
+	offset := int64(len(before) + 1)
+	info, err := os.Stat(journal)
+	require.NoError(t, err)
+	anchor := identityOf(info)
+
+	for name, tc := range map[string]struct {
+		entry, goal, leaf string
+		found             bool
+	}{
+		"the reported entry, through stock's auto-pause": {"r", "G", "L", true},
+		"a sibling branch's resume":                      {"sib", "G", "L", false},
+		"the right entry, another stopped leaf":          {"r", "G", "S", false},
+		"an unknown stopped leaf":                        {"r", "G", "", false},
+		"another goal's record":                          {"other", "G", "L", false},
+		"no reported entry":                              {"", "G", "L", false},
+		"the reported entry, another goal":               {"r", "OTHER", "L", false},
+	} {
+		status, found, err := ResumeRecord(journal, anchor, offset, tc.goal, tc.entry, tc.leaf)
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.found, found, name)
+		if found {
+			assert.Equal(t, goalBudgetLimited, status, "the persisted status decides a native gate")
+		}
+	}
+
+	copied := journalWith(t, strings.Split(strings.TrimSuffix(string(mustRead(t, journal)), "\n"), "\n")...)
+	require.NoError(t, os.Rename(copied, journal))
+	_, found, err := ResumeRecord(journal, anchor, offset, "G", "r", "L")
+	assert.ErrorAs(t, err, &JournalReplacedError{}, "a same-path rewrite after placement confirms nothing")
+	assert.False(t, found)
+}
+
+// mustRead returns path's content.
+func mustRead(
+	t *testing.T,
+	path string,
+) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return data
 }

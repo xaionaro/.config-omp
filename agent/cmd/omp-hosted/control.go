@@ -194,6 +194,8 @@ type ControlMessage struct {
 	Reason string             `json:"reason,omitempty"`
 	Token  string             `json:"token,omitempty"`
 	Intent *GoalRestoreIntent `json:"intent,omitempty"`
+	// LeafID is the current branch leaf a status sample reports: the history a cut's successor must extend.
+	LeafID string `json:"leafId,omitempty"`
 	// EntryID is the journal entry a resume report names.
 	EntryID string `json:"entryId,omitempty"`
 	// Conn is the host-side epoch of the connection a received message came on; never sent.

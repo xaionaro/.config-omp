@@ -197,26 +197,68 @@ func scanAfter(
 }
 
 // ResumeRecord finds, after offset (the journal's size when the successor started), the successor's reported
-// resume entry entryID: a mode_change to the goal mode of goalID, not a record that was already there. It returns
-// the goal status that record persists (stock persists "budget-limited" for an exhausted budget).
+// resume entry entryID: a mode_change to the goal mode of goalID, not a record that was already there, whose
+// parent chain through the entries written since offset reaches stoppedLeaf, the leaf the predecessor stopped at.
+// The journal must still be the placed file anchor: a rewrite since placement proves nothing. It returns the goal
+// status that record persists (stock persists "budget-limited" for an exhausted budget).
 //
-// Example: status, ok, err := ResumeRecord(journal, sizeAtStart, intent.GoalID, resumed.EntryID).
+// Example: status, ok, err := ResumeRecord(journal, anchor, sizeAtStart, intent.GoalID, resumed.EntryID, leaf).
 func ResumeRecord(
 	journal string,
+	anchor fileIdentity,
 	offset int64,
 	goalID string,
 	entryID string,
+	stoppedLeaf string,
 ) (string, bool, error) {
+	if entryID == "" || stoppedLeaf == "" {
+		return "", false, nil
+	}
+	info, err := os.Stat(journal)
+	if err != nil {
+		return "", false, err
+	}
+	if identityOf(info) != anchor {
+		return "", false, JournalReplacedError{Journal: journal}
+	}
 	status := ""
+	parents := map[string]string{}
 	found, err := scanAfter(journal, offset, func(e journalEntry) bool {
-		if entryID == "" || e.ID != entryID || e.Type != modeChangeEntry || e.Mode != goalActiveMode ||
-			e.Data.Goal.ID != goalID {
+		parents[e.ID] = e.ParentID
+		if e.ID != entryID || e.Type != modeChangeEntry || e.Mode != goalActiveMode || e.Data.Goal.ID != goalID {
 			return false
 		}
 		status = e.Data.Goal.Status
 		return true
 	})
-	return status, found, err
+	if err != nil || !found {
+		return "", false, err
+	}
+	// Walk up from the resume through what the successor wrote; the walk must leave it at the stopped leaf.
+	parent := parents[entryID]
+	for seen := 0; seen < len(parents); seen++ {
+		next, written := parents[parent]
+		if !written {
+			break
+		}
+		parent = next
+	}
+	return status, parent == stoppedLeaf, nil
+}
+
+// JournalReplacedError is a journal whose file changed identity after placement, so no record in it can confirm
+// a handoff.
+//
+// Example: JournalReplacedError{Journal: "/h/p/x.jsonl"}.
+type JournalReplacedError struct {
+	Journal string
+}
+
+// Error names the journal.
+//
+// Example: `"/h/p/x.jsonl" was replaced after placement`.
+func (e JournalReplacedError) Error() string {
+	return strconv.Quote(e.Journal) + " was replaced after placement"
 }
 
 // ContinuationWitnessed reports whether journal holds, after offset, stock's native goal-continuation message on
