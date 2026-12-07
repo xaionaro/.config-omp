@@ -23,7 +23,7 @@ func outstanding(
 	r := Record{
 		Identity: Identity{Generation: 1, Journal: journal, SessionID: "S", Version: v},
 		State:    Outstanding, Since: time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC), Reason: "busy",
-		Continuation: "failed",
+		Continuation: "failed", Episode: "e1",
 	}
 	if err := Update(dir, journal, func(*Record) *Record { return &r }); err != nil {
 		t.Fatal(err)
@@ -65,7 +65,9 @@ func TestReconcileTouchesOnlyTheExactEpisode(t *testing.T) {
 			dir := t.TempDir()
 			before := outstanding(t, dir, moved.Journal, v)
 
-			changed, err := Reconcile(dir, tc.outcome, 100<<20)
+			o := tc.outcome
+			o.Episode = before.Episode
+			changed, err := Reconcile(dir, o, 100<<20)
 
 			if err != nil {
 				t.Fatal(err)
@@ -173,5 +175,19 @@ func TestReconcileCreatesNothingAndNeverWaits(t *testing.T) {
 	}
 	if changed, err := Reconcile(dir, ColdOutcome{Journal: journal, SessionID: "S", Episode: "e1"}, 1); err != nil || !changed {
 		t.Fatalf("the captured episode resolves: %v %v", changed, err)
+	}
+}
+
+func TestReconcileNeedsACapturedEpisode(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	v := Version{Dev: 1, Ino: 2, Size: 150 << 20, ModNs: 3}
+	outstanding(t, dir, "/h/p/x.jsonl", v)
+
+	changed, err := Reconcile(dir, ColdOutcome{Journal: "/h/p/x.jsonl", SessionID: "S", Version: v,
+		Archive: "cold-moved"}, 100<<20)
+
+	if err != nil || changed {
+		t.Fatalf("changed=%v err=%v: a cold outcome without its captured episode resolves nothing", changed, err)
 	}
 }

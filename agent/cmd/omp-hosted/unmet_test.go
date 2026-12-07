@@ -92,7 +92,7 @@ func TestHostNeverOverwritesAColdResolution(t *testing.T) {
 		time.Now().UTC(), v.Size, "busy")
 	require.NoError(t, err)
 	changed, err := unmetrecord.Reconcile(dir, unmetrecord.ColdOutcome{Journal: "/h/p/x.jsonl", SessionID: "S",
-		Version: v, Archive: "cold-moved", Location: "/b/x"}, maintenanceSize)
+		Version: v, Archive: "cold-moved", Location: "/b/x", Episode: u.Episode}, maintenanceSize)
 	require.NoError(t, err)
 	require.True(t, changed)
 
@@ -220,6 +220,27 @@ func TestHostRecordClaimsOnlyWhatWasProven(t *testing.T) {
 
 	other := *u
 	other.Episode = unmetrecord.NewEpisode()
-	require.NoError(t, other.Resolve(dir, Resolution{Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20}))
+	require.ErrorAs(t, other.Resolve(dir, Resolution{Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20}),
+		&StaleEpisodeError{}, "an update for another episode is stale")
 	assert.Equal(t, UnmetOutstanding, readUnmet(t, u.Path(dir)).State, "another episode never writes this one")
+}
+
+func TestASecondOversizeEpisodeBeginsFresh(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	v := unmetrecord.Version{Dev: 1, Ino: 2, Size: 150 << 20, ModNs: 3}
+	id := JournalIdentity{Generation: 1, Journal: "/h/p/x.jsonl", SessionID: "S", Version: v}
+	first, err := EnterUnmetBound(dir, id, time.Now().UTC(), v.Size, "busy")
+	require.NoError(t, err)
+	require.NoError(t, first.Retire(dir, "session switched"))
+
+	id.Generation = 2
+	second, err := EnterUnmetBound(dir, id, time.Now().UTC(), v.Size, "busy")
+	require.NoError(t, err)
+
+	got := readUnmet(t, second.Path(dir))
+	assert.Equal(t, UnmetOutstanding, got.State, "a later episode begins, not stuck behind the retired one")
+	assert.Equal(t, 2, got.Identity.Generation)
+	assert.Equal(t, second.Episode, got.Episode)
+	assert.ErrorAs(t, first.Grow(dir, v), &StaleEpisodeError{}, "the old episode's handle is stale")
 }
