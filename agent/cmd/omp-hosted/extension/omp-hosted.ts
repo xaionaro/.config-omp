@@ -41,7 +41,6 @@ interface ControlMessage {
 		| "status"
 		| "shutdown"
 		| "draft"
-		| "notify"
 		| "fence"
 		| "fenced"
 		| "unfence"
@@ -166,7 +165,11 @@ export default function ompHosted(pi: HostedAPI): void {
 	let armed: GoalRestoreIntent | undefined;
 	let consumed = false;
 	let onArm: ((intent: GoalRestoreIntent) => void) | undefined;
+	/** Ends the wait for an intent when the launcher's connection closes. */
+	let onArmAbort: (() => void) | undefined;
 	let onConfirm: ((ok: boolean) => void) | undefined;
+	/** The launcher's connection closed: no intent or confirmation can arrive any more. */
+	let disconnected = false;
 	/** A draft held until the first goal continuation started, so it cannot block the startup tick. */
 	let heldDraft: string | undefined;
 
@@ -226,13 +229,18 @@ export default function ompHosted(pi: HostedAPI): void {
 	/** Resumes the goal only when its newest record is still this generation's own maintenance pause. */
 	const unfence = async (c: HostedContext): Promise<void> => {
 		const pause = maintenancePause;
-		maintenancePause = undefined;
 		const record = latestGoalRecord(c);
 		if (!pause || !c.sessionModes || record?.id !== pause.entryId) {
+			maintenancePause = undefined;
 			if (pause) c.ui.notify("omp-hosted: the goal's pause is no longer the maintenance pause; left as is", "warning");
 			return;
 		}
-		await c.sessionModes.set({ mode: "goal", action: "resume" });
+		const result = await c.sessionModes.set({ mode: "goal", action: "resume" });
+		if (!result.ok) {
+			c.ui.notify("omp-hosted: stock refused to resume the goal the maintenance fence paused; it stays paused", "error");
+			return;
+		}
+		maintenancePause = undefined;
 	};
 
 	/** Acts on one launcher request; the socket opens only after the first session event set ctx. */
@@ -253,11 +261,20 @@ export default function ompHosted(pi: HostedAPI): void {
 				c.shutdown();
 				return;
 			case "quietShutdown": {
-				// The last check before stock's own close, which latches and rechecks admission itself: a refusal
-				// here leaves the session running; after shutdown() the close is committed and not undone.
+				// The last check before stock's own close, which latches and rechecks admission itself: the request
+				// must name this session (and, for a goal cut, the goal this generation's own fence paused), and the
+				// session must still be quiet; otherwise it is refused and the session goes on. After shutdown() the
+				// close is committed and not undone.
 				const now = sample(c);
-				if (!quiet(now)) {
-					send({ op: "shutdownAnswer", seq: m.seq ?? 0, ok: false, reason: "work was admitted" });
+				const record = latestGoalRecord(c);
+				const sameTarget =
+					m.sessionFile === now.sessionFile &&
+					m.sessionId === now.sessionId &&
+					(!m.goalId ||
+						(maintenancePause?.goalId === m.goalId && record?.id === maintenancePause.entryId));
+				if (!sameTarget || !quiet(now)) {
+					const reason = sameTarget ? "work was admitted" : "not the session or fence the request names";
+					send({ op: "shutdownAnswer", seq: m.seq ?? 0, ok: false, reason });
 					return;
 				}
 				send({ op: "shutdownAnswer", seq: m.seq ?? 0, ok: true });
@@ -281,9 +298,6 @@ export default function ompHosted(pi: HostedAPI): void {
 			case "confirm":
 				if (armed && m.token === armed.token) onConfirm?.(m.ok === true);
 				return;
-			case "notify":
-				if (m.notice) c.ui.notify(m.notice, "warning");
-				return;
 		}
 	};
 
@@ -297,11 +311,21 @@ export default function ompHosted(pi: HostedAPI): void {
 			for (let end = pendingLine.indexOf("\n"); end >= 0; end = pendingLine.indexOf("\n")) {
 				const message = JSON.parse(pendingLine.slice(0, end)) as ControlMessage;
 				pendingLine = pendingLine.slice(end + 1);
-				chain = chain.then(() => handle(message));
+				chain = chain
+					.then(() => handle(message))
+					.catch((error: unknown) => {
+						ctx?.ui.notify(`omp-hosted: control request ${message.op} failed: ${String(error)}`, "error");
+					});
 			}
 		});
 		socket.on("error", (error: Error) => {
 			ctx?.ui.notify(`omp-hosted control channel: ${error.message}`, "error");
+		});
+		socket.on("close", () => {
+			// Without the launcher nothing can arm or confirm a resume: end both waits as failures.
+			disconnected = true;
+			onArmAbort?.();
+			onConfirm?.(false);
 		});
 	};
 
@@ -338,10 +362,17 @@ export default function ompHosted(pi: HostedAPI): void {
 			c.ui.notify("omp-hosted: /goal-restore only runs once, in a launcher handoff", "error");
 			return;
 		}
-		const arm = Promise.withResolvers<GoalRestoreIntent>();
+		const arm = Promise.withResolvers<GoalRestoreIntent | undefined>();
 		onArm = arm.resolve;
+		onArmAbort = () => arm.resolve(undefined);
+		if (disconnected) arm.resolve(undefined);
 		const intent = armed ?? (await arm.promise);
 		consumed = true;
+		if (!intent) {
+			c.ui.notify("omp-hosted: the launcher is gone; the goal stays paused", "error");
+			c.shutdown();
+			return;
+		}
 		await c.waitForIdle();
 		const record = latestGoalRecord(c);
 		const matches =
@@ -357,6 +388,7 @@ export default function ompHosted(pi: HostedAPI): void {
 		}
 		const confirmation = Promise.withResolvers<boolean>();
 		onConfirm = confirmation.resolve;
+		if (disconnected) confirmation.resolve(false);
 		const confirmed = confirmation.promise;
 		const result = await c.sessionModes.set({ mode: "goal", action: "resume" });
 		send({ op: "resumed", token: intent.token, ok: result.ok, goal: c.sessionModes.getState().goal.status });

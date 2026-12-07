@@ -109,27 +109,50 @@ type PlaceResult struct {
 	Reason Reason `json:"reason,omitempty"`
 }
 
-// Place bounds the hosted journal path, whose writer the caller has stopped: it records an independent byte-exact
-// backup of the version it found, then publishes a verified tail-keep candidate of at most a.BigLimit bytes at the
-// same path. A journal that is held or open, changes, or is no transcript is a placeConflict and nothing changes;
-// a journal without such a candidate stays in place, unchanged, as placeNotCompactable. A path below no hosted root
-// is a NotHostedError and one within the bound a NotOversizedError; every other failure is an error and leaves the
-// original in place.
+// StoppedVersion is the journal version a caller observed after stopping its writer: Place acts only on that
+// version.
 //
-// Example: res, err := a.Place(ctx, "/a/hosted-sessions/--p--/2026-12-07T10-00-00-000Z_01a2.jsonl").
+// Example: StoppedVersion{Dev: 2049, Ino: 1234, Size: 150 << 20, ModNs: 1765000000000000000}.
+type StoppedVersion struct {
+	Dev   uint64
+	Ino   uint64
+	Size  int64
+	ModNs int64
+}
+
+// matches reports whether v is the stopped version.
+//
+// Example: if !expect.matches(v) { conflict }.
+func (s StoppedVersion) matches(v fileVersion) bool {
+	return s.Dev == v.Dev && s.Ino == v.Ino && s.Size == v.Size && s.ModNs == v.ModTime().UnixNano()
+}
+
+// Place bounds the hosted journal path, whose writer the caller has stopped at version expect: it records an
+// independent byte-exact backup of that version, then publishes a verified tail-keep candidate of at most
+// a.BigLimit bytes at the same path. A journal that is not expect, is held or open (its session ancestry included),
+// changes, or is no transcript is a placeConflict and nothing changes; a journal without such a candidate stays in
+// place, unchanged, as placeNotCompactable. A path that is not canonical (a symlink in any component) or below no
+// hosted root is a NotHostedError and one within the bound a NotOversizedError; every other failure is an error and
+// leaves the original in place.
+//
+// Example: res, err := a.Place(ctx, "/a/hosted-sessions/--p--/2026-12-07T10-00-00-000Z_01a2.jsonl", expect).
 func (a Archiver) Place(
 	ctx context.Context,
 	path string,
+	expect StoppedVersion,
 ) (PlaceResult, error) {
 	if err := a.Validate(); err != nil {
 		return PlaceResult{}, err
 	}
-	if r, ok := a.Store.rootOf(path); !ok || r.Dir != a.Store.Hosted {
+	if r, ok := a.Store.rootOf(path); !ok || r.Dir != a.Store.Hosted || !canonical(path) {
 		return PlaceResult{}, NotHostedError{Path: path, Hosted: a.Store.Hosted}
 	}
 	v, err := statVersion(path)
 	if err != nil {
 		return PlaceResult{}, err
+	}
+	if !expect.matches(v) {
+		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: reasonChanged}, nil
 	}
 	if v.Size <= a.BigLimit {
 		return PlaceResult{}, NotOversizedError{Path: path, Size: v.Size, Limit: a.BigLimit}
@@ -148,6 +171,17 @@ func (a Archiver) Place(
 	return a.publishPlacement(ctx, t, backup)
 }
 
+// canonical reports whether path is absolute, clean and free of symlinks in every component.
+//
+// Example: canonical("/a/hosted-sessions/--p--/x.jsonl").
+func canonical(path string) bool {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	return err == nil && resolved == path
+}
+
 // placeTarget classifies the observed hosted journal e and checks that nothing holds it: a reason when it changed,
 // is no transcript, or is live.
 //
@@ -164,7 +198,7 @@ func (a Archiver) placeTarget(
 	if _, transcript := class.Transcript(); !transcript {
 		return t, reasonNotTranscript, nil
 	}
-	why, err := a.bigLive(ctx, t, false)
+	why, err := a.bigLive(ctx, t, true)
 	return t, why, err
 }
 
@@ -223,12 +257,16 @@ func (a Archiver) publishPlacement(
 	if rejection == "" {
 		rejection, err = a.Verifier.Verify(ctx, t.Entry.Path, candidate)
 	}
-	if err != nil || rejection != "" {
+	if err != nil {
+		removeJoin(&err, candidate)
+		return res, err
+	}
+	if rejection != "" {
 		removeJoin(&err, candidate)
 		res.Outcome, res.Reason = placeNotCompactable, rejection
 		return res, err
 	}
-	why, err := a.targetBlocker(ctx, t, false)
+	why, err := a.targetBlocker(ctx, t, true)
 	if err != nil || why != "" {
 		removeJoin(&err, candidate)
 		res.Outcome, res.Reason = placeConflict, why

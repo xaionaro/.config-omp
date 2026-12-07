@@ -32,6 +32,9 @@ type cutRig struct {
 type fakeState struct {
 	busy        bool
 	refuseClose bool
+	// silentClose never answers a quiet shutdown; with exitSilently the generation exits anyway.
+	silentClose  bool
+	exitSilently bool
 }
 
 // newCutRig starts generation 1 and a fake extension answering per state.
@@ -52,19 +55,22 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = out.Close() })
 	stock := filepath.Join(dir, "stock")
-	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700))
+	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700))
 	r.m = Maintainer{
 		Host:     Host{Stock: stock, Archive: "/bin/false"},
 		Term:     &Terminal{in: devnull, out: out},
 		Control:  control,
 		UnmetDir: filepath.Join(dir, "unmet"),
+		Budget:   2 * time.Second,
 	}
 	g := startShell(t, `trap 'touch `+dir+`/termed; exit 0' TERM; while [ ! -f `+dir+`/close ]; do sleep 0.05; done`)
 	r.s = &session{gen: g, journal: r.journal, id: "S", oversize: true}
+	r.m.Term.Open(g.PTY)
 	conn, err := net.Dial("unix", control.Path)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	go r.fake(conn, state)
+	go r.helloAfterTerm(conn)
 	select {
 	case hello := <-control.Events():
 		require.Equal(t, OpHello, hello.Op)
@@ -100,6 +106,12 @@ func (r *cutRig) fake(
 			send(ControlMessage{Op: OpStatus, Seq: m.Seq, Generation: 1, SessionFile: r.journal, SessionID: "S",
 				Goal: "inactive", Idle: !state.busy, Jobs: &jobs})
 		case OpQuietShutdown:
+			if state.silentClose {
+				if state.exitSilently {
+					_ = os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600)
+				}
+				continue
+			}
 			send(ControlMessage{Op: OpShutdownAnswer, Seq: m.Seq, Generation: 1, OK: !state.refuseClose})
 			if !state.refuseClose {
 				go func() {
@@ -107,12 +119,18 @@ func (r *cutRig) fake(
 					_ = os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600)
 				}()
 			}
-		case OpShutdown:
-			_ = os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600)
-			go func() {
-				time.Sleep(200 * time.Millisecond)
-				send(ControlMessage{Op: OpHello, Generation: 2, SessionFile: r.journal, SessionID: "S"})
-			}()
+		}
+	}
+}
+
+// helloAfterTerm plays the successor's extension: once generation 1 got SIGTERM, generation 2 reports the same
+// session.
+func (r *cutRig) helloAfterTerm(conn net.Conn) {
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if r.termed() {
+			line, _ := json.Marshal(ControlMessage{Op: OpHello, Generation: 2, SessionFile: r.journal, SessionID: "S"})
+			_, _ = conn.Write(append(line, '\n'))
+			return
 		}
 	}
 }
@@ -142,12 +160,26 @@ func (r *cutRig) decide(
 	size int64,
 ) error {
 	t.Helper()
-	jobs := 0
-	r.s.size, r.s.trigger = size, TriggerFor(size)
-	status := ControlMessage{Op: OpStatus, Generation: 1, SessionFile: r.journal, SessionID: "S", Goal: "inactive",
-		Idle: !busy, Jobs: &jobs}
+	return r.decideAfter(t, busy, size, func() {})
+}
+
+// decideAfter grows the real journal to size, lets the maintainer observe it, runs change (a native rewrite, say)
+// and then decides on a status sample of the given readiness.
+func (r *cutRig) decideAfter(
+	t *testing.T,
+	busy bool,
+	size int64,
+	change func(),
+) error {
+	t.Helper()
+	require.NoError(t, os.Truncate(r.journal, size))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	r.m.evaluate(ctx, r.s)
+	change()
+	jobs := 0
+	status := ControlMessage{Op: OpStatus, Generation: 1, SessionFile: r.journal, SessionID: "S", Goal: "inactive",
+		Idle: !busy, Jobs: &jobs}
 	return r.m.decide(ctx, r.s, nil, status)
 }
 
@@ -158,6 +190,7 @@ func TestQuietCutClosesNativelyWithoutSignals(t *testing.T) {
 	require.NoError(t, r.decide(t, false, maintenanceSize+1))
 
 	require.NotNil(t, r.s.closing, "stock committed the close; the handoff waits for the real exit")
+	assert.Equal(t, closeCommitted, r.s.closing.State)
 	assert.Same(t, g.PTY, r.m.Term.target.Load(), "ingress reopens after the commit, so a close prompt stays answerable")
 	assert.False(t, r.saw(OpShutdown), "no forced shutdown below the ceiling")
 	select {
@@ -179,10 +212,71 @@ func TestQuietCutLateAdmissionRefusalKeepsSession(t *testing.T) {
 	select {
 	case <-g.Exited():
 		t.Fatal("a refused close must leave the generation running")
-	case <-time.After(500 * time.Millisecond):
+	default:
 	}
 	assert.False(t, r.termed())
 	require.NoError(t, g.Retire(context.Background()))
+}
+
+// count returns how many op messages the fake extension received.
+func (r *cutRig) count(op Op) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, o := range r.seen {
+		if o == op {
+			n++
+		}
+	}
+	return n
+}
+
+func TestQuietCloseWithoutAnswerIsNeitherRefusalNorCommitment(t *testing.T) {
+	t.Parallel()
+	t.Run("no answer within the budget", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{silentClose: true})
+		g := r.s.gen
+		require.NoError(t, r.decide(t, false, maintenanceSize+1))
+
+		require.NotNil(t, r.s.closing, "the request stays outstanding")
+		assert.Equal(t, closeAwaitingAnswer, r.s.closing.State, "no answer is not a commitment")
+		assert.Same(t, g.PTY, r.m.Term.target.Load(), "stock's own close UI stays reachable")
+		ctx := context.Background()
+		r.m.evaluate(ctx, r.s)
+		assert.Equal(t, 1, r.count(OpQuietShutdown), "the close is not requested again")
+		select {
+		case <-g.Exited():
+			t.Fatal("no answer must not stop the session")
+		default:
+		}
+		assert.False(t, r.termed(), "no answer never leads to a signal")
+
+		r.m.lateCloseAnswer(ctx, r.s, ControlMessage{Op: OpShutdownAnswer, Seq: r.s.closing.Seq, Generation: 1, OK: true})
+		assert.Equal(t, closeCommitted, r.s.closing.State, "a late commitment still continues the handoff")
+		require.NoError(t, g.Retire(ctx))
+	})
+	t.Run("the generation exits before answering", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{silentClose: true, exitSilently: true})
+		require.NoError(t, r.decide(t, false, maintenanceSize+1))
+
+		require.NotNil(t, r.s.closing)
+		assert.Equal(t, closeAwaitingAnswer, r.s.closing.State, "an exit without an answer is not a committed cut")
+	})
+}
+
+// assertUntouched checks that generation g is running and got no signal, right after a synchronous decision.
+func (r *cutRig) assertUntouched(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.s.gen.Exited():
+		t.Fatal("the session must keep running")
+	default:
+	}
+	assert.False(t, r.termed(), "no signal reached the session")
+	assert.False(t, r.saw(OpShutdown) || r.saw(OpQuietShutdown), "nothing asked the session to stop")
+	assert.Same(t, r.s.gen.PTY, r.m.Term.target.Load(), "ingress is open")
 }
 
 func TestBusyCutOnlyAtTheCeiling(t *testing.T) {
@@ -192,13 +286,28 @@ func TestBusyCutOnlyAtTheCeiling(t *testing.T) {
 		r := newCutRig(t, fakeState{busy: true})
 		require.NoError(t, r.decide(t, true, ceilingSize-1))
 		assert.NotNil(t, r.s.record, "the unmet bound is recorded")
-		assert.False(t, r.saw(OpShutdown) || r.saw(OpQuietShutdown), "nothing asks the busy session to stop")
-		select {
-		case <-r.s.gen.Exited():
-			t.Fatal("a busy session below the ceiling keeps running")
-		case <-time.After(500 * time.Millisecond):
-		}
-		assert.False(t, r.termed())
+		r.assertUntouched(t)
+		require.NoError(t, r.s.gen.Retire(context.Background()))
+	})
+	t.Run("an observed ceiling that shrank before the cut is no authorization", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{busy: true})
+		require.NoError(t, r.decideAfter(t, true, ceilingSize, func() {
+			require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
+		}))
+		r.assertUntouched(t)
+		require.NoError(t, r.s.gen.Retire(context.Background()))
+	})
+	t.Run("a replaced journal at the ceiling is no authorization", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{busy: true})
+		require.NoError(t, r.decideAfter(t, true, ceilingSize, func() {
+			other := r.journal + ".new"
+			require.NoError(t, os.WriteFile(other, nil, 0o600))
+			require.NoError(t, os.Truncate(other, ceilingSize))
+			require.NoError(t, os.Rename(other, r.journal))
+		}))
+		r.assertUntouched(t)
 		require.NoError(t, r.s.gen.Retire(context.Background()))
 	})
 	t.Run("busy at the ceiling is forced", func(t *testing.T) {
@@ -206,16 +315,16 @@ func TestBusyCutOnlyAtTheCeiling(t *testing.T) {
 		r := newCutRig(t, fakeState{busy: true})
 		first := r.s.gen
 		require.NoError(t, r.decide(t, true, ceilingSize))
-		assert.True(t, r.saw(OpShutdown), "the ceiling stops the busy session")
+		assert.True(t, r.termed(), "the ceiling retires the busy session gracefully first")
+		assert.NotSame(t, first, r.s.gen, "a successor took over")
+		t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
 		select {
 		case <-first.Exited():
 		default:
-			t.Fatal("the forced cut stopped the busy generation before the successor")
+			t.Fatal("the forced cut stopped the busy generation")
 		}
-		assert.NotSame(t, first, r.s.gen, "a successor took over")
 		out, err := os.ReadFile(filepath.Join(r.dir, "term.out"))
 		require.NoError(t, err)
 		assert.True(t, strings.Contains(string(out), forcedSealWarning), "the user is warned first")
-		require.NoError(t, r.s.gen.Retire(context.Background()))
 	})
 }

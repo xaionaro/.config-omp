@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -124,6 +126,18 @@ type Maintainer struct {
 	Overlay string
 	// UnmetDir holds the unmet-bound records.
 	UnmetDir string
+	// Budget bounds one sealed handoff; zero is handoffBudget.
+	Budget time.Duration
+}
+
+// budget returns the sealed-handoff budget.
+//
+// Example: ctx, cancel := context.WithTimeout(ctx, m.budget()).
+func (m Maintainer) budget() time.Duration {
+	if m.Budget == 0 {
+		return handoffBudget
+	}
+	return m.Budget
 }
 
 // session is the maintainer's state about the current generation.
@@ -134,6 +148,8 @@ type session struct {
 	// journal and id are what the generation's extension last reported it writes.
 	journal string
 	id      string
+	// file is the journal's identity when its size was last read; a cut needs the same file at decision time.
+	file fileIdentity
 	// oversize reports a journal above maintenanceSize in this episode.
 	oversize bool
 	trigger  SizeTrigger
@@ -145,16 +161,58 @@ type session struct {
 	unmet bool
 	// record is the unmet-bound record of a deferred session, or of a cut that has not proven the bound.
 	record *UnmetBound
-	// closing is a quiet cut whose native shutdown the generation committed to; its exit continues the handoff.
-	closing *committedCut
+	// closing is a quiet cut whose native shutdown request is outstanding; see closeState.
+	closing *quietClose
+	// switched is a hello of the current generation that arrived while a cut waited for another answer; Run
+	// applies it as soon as the wait ends.
+	switched *ControlMessage
 }
 
-// committedCut is a quiet cut after stock accepted the shutdown request: the cut and the sample taken under seal.
+// fileIdentity is a file's device and inode.
 //
-// Example: s.closing = &committedCut{Cut: SealNormal, Sealed: sealed}.
-type committedCut struct {
+// Example: fileIdentity{Dev: 2049, Ino: 1234}.
+type fileIdentity struct {
+	Dev uint64
+	Ino uint64
+}
+
+// identityOf returns info's file identity.
+//
+// Example: id := identityOf(info).
+func identityOf(info os.FileInfo) fileIdentity {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileIdentity{}
+	}
+	return fileIdentity{Dev: st.Dev, Ino: st.Ino}
+}
+
+// closeState is how far a quiet close got: stock's answer decides between committed and refused, and no answer is
+// neither.
+//
+// Example: closeAwaitingAnswer after a send whose answer did not arrive within the budget.
+type closeState int
+
+const (
+	// closeAwaitingAnswer is a close request without an answer: neither a refusal nor a commitment.
+	//
+	// Example: the answer was lost or delayed past the budget.
+	closeAwaitingAnswer closeState = iota
+	// closeCommitted is a close stock accepted; the generation's exit continues the handoff.
+	//
+	// Example: {"op":"shutdownAnswer","ok":true}.
+	closeCommitted
+)
+
+// quietClose is a quiet cut whose close request was sent: the cut, the sample taken under seal and the request's
+// sequence number, which its late answer must carry.
+//
+// Example: s.closing = &quietClose{Cut: SealNormal, Sealed: sealed, Seq: 7}.
+type quietClose struct {
 	Cut    SealDecision
 	Sealed ControlMessage
+	Seq    int
+	State  closeState
 }
 
 // Run starts the first generation with the user's arguments and keeps its journal bounded; it returns the exit
@@ -174,15 +232,24 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 	m.Term.Open(g.PTY)
 	s := &session{gen: g}
 	for {
+		if hello := s.switched; hello != nil {
+			s.switched = nil
+			m.attach(ctx, s, watcher, *hello)
+			m.evaluate(ctx, s)
+		}
 		select {
 		case <-s.gen.Exited():
 			m.Term.Seal()
 			err := s.gen.Settle(ctx, settleGrace)
-			if s.closing != nil && err == nil {
-				if err := m.finishHandoff(ctx, s, watcher, *s.closing); err != nil {
+			if s.closing != nil && s.closing.State == closeCommitted && err == nil {
+				if err := m.continueAfterClose(ctx, s, watcher); err != nil {
 					return m.abandon(ctx, s, err)
 				}
 				continue
+			}
+			if s.closing != nil {
+				m.Term.Notice("omp-hosted: the session exited while its maintenance close had no answer from stock; " +
+					"it is not restarted")
 			}
 			m.placeAfterExit(ctx, s, err)
 			return s.gen.ExitCode(), joinClose(err, s.gen)
@@ -203,6 +270,22 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 			return 1, ctx.Err()
 		}
 	}
+}
+
+// continueAfterClose finishes a committed quiet close once its generation exited and settled, within a fresh
+// handoffBudget: the native exit itself may take any time and is not part of the budget.
+//
+// Example: err := m.continueAfterClose(ctx, s, watcher).
+func (m Maintainer) continueAfterClose(
+	ctx context.Context,
+	s *session,
+	watcher *fsnotify.Watcher,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, m.budget())
+	defer cancel()
+	c := *s.closing
+	s.closing = nil
+	return m.finishHandoff(ctx, s, watcher, c.Cut, c.Sealed)
 }
 
 // onMessage applies one extension message of the current generation; others are stale and ignored.
@@ -233,8 +316,34 @@ func (m Maintainer) onMessage(
 		}
 		s.seq = 0
 		return m.decide(ctx, s, watcher, msg)
+	case OpShutdownAnswer:
+		m.lateCloseAnswer(ctx, s, msg)
+		return nil
 	default:
 		return nil
+	}
+}
+
+// lateCloseAnswer applies stock's answer to a close request that had none when its wait ended: a commitment lets
+// the exit continue the handoff, a refusal ends the close (undoing only the cut's own goal fence).
+//
+// Example: m.lateCloseAnswer(ctx, s, answer).
+func (m Maintainer) lateCloseAnswer(
+	ctx context.Context,
+	s *session,
+	answer ControlMessage,
+) {
+	c := s.closing
+	if c == nil || c.State != closeAwaitingAnswer || answer.Seq != c.Seq {
+		return
+	}
+	if answer.OK {
+		c.State = closeCommitted
+		return
+	}
+	s.closing = nil
+	if c.Cut == SealQuiet {
+		m.send(ctx, ControlMessage{Op: OpUnfence})
 	}
 }
 
@@ -283,10 +392,10 @@ func (m Maintainer) evaluate(
 	if err != nil {
 		return
 	}
-	s.size = info.Size()
+	s.size, s.file = info.Size(), identityOf(info)
 	s.trigger = TriggerFor(s.size)
 	if s.record != nil && s.record.CurrentSize != s.size {
-		if _, err := s.record.Grow(m.UnmetDir, s.size); err != nil {
+		if err := s.record.Grow(m.UnmetDir, s.size); err != nil {
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 		}
 	}
@@ -305,11 +414,25 @@ func (m Maintainer) requestStatus(
 ) {
 	s.seq++
 	if err := m.Control.Send(ControlMessage{Op: OpStatus, Seq: s.seq}); err != nil {
+		s.seq = 0
 		logger.Warnf(ctx, "omp-hosted: status request: %v", err)
 	}
 }
 
-// decide acts on a fresh sample: wait, defer a busy session with its unmet-bound record, or cut.
+// send sends m, logging a failure: for requests whose answer nothing awaits.
+//
+// Example: m.send(ctx, ControlMessage{Op: OpUnfence}).
+func (m Maintainer) send(
+	ctx context.Context,
+	msg ControlMessage,
+) {
+	if err := m.Control.Send(msg); err != nil {
+		logger.Warnf(ctx, "omp-hosted: %s request: %v", msg.Op, err)
+	}
+}
+
+// decide acts on a fresh sample: wait, defer a busy session with its unmet-bound record, or cut. An unknown goal
+// mode never cuts; above the bound it is recorded as unmet with that reason.
 //
 // Example: err := m.decide(ctx, s, watcher, status).
 func (m Maintainer) decide(
@@ -320,10 +443,13 @@ func (m Maintainer) decide(
 ) error {
 	decision := DecideSeal(readinessOf(status), s.trigger)
 	switch decision {
-	case SealNotNeeded, SealWait:
+	case SealNotNeeded:
+		return nil
+	case SealWait:
+		m.deferBusy(ctx, s, status, unmetReasonUnknownMode)
 		return nil
 	case SealDefer:
-		m.deferBusy(ctx, s, status)
+		m.deferBusy(ctx, s, status, "")
 		return nil
 	case SealNormal, SealQuiet:
 		m.quietCut(ctx, s, decision, status)
@@ -364,10 +490,12 @@ func (m Maintainer) sealAndConfirm(
 }
 
 // quietCut takes a cut at a quiet point: under seal it confirms the quiet sample, fences an active goal, and asks
-// the extension for stock's own settled shutdown, which makes the final admission check. A refusal before stock
-// committed reopens ingress and the session goes on. Once stock committed, ingress reopens too, so a genuine close
-// prompt stays answerable through stock's own UI, and the generation's actual exit continues the handoff
-// (finishHandoff); nothing signals the still-live generation, however long its exit takes.
+// the extension for stock's own settled shutdown, which makes the final admission check. Stock's answer decides:
+// a refusal reopens ingress, undoes the cut's own fence and the session goes on; a commitment reopens ingress, so a
+// genuine close prompt stays answerable through stock's own UI, and the generation's actual exit continues the
+// handoff. No answer (lost, late, or the generation exiting first) is neither: ingress reopens for stock's own
+// close UI, the fence stays, the request is not repeated, and a late answer still decides (lateCloseAnswer).
+// Nothing signals the still-live generation, however long its exit takes.
 //
 // Example: m.quietCut(ctx, s, SealNormal, status).
 func (m Maintainer) quietCut(
@@ -376,7 +504,7 @@ func (m Maintainer) quietCut(
 	cut SealDecision,
 	before ControlMessage,
 ) {
-	ctx, cancel := context.WithTimeout(ctx, handoffBudget)
+	ctx, cancel := context.WithTimeout(ctx, m.budget())
 	defer cancel()
 	sealed, ok := m.sealAndConfirm(ctx, s, cut, before)
 	if !ok {
@@ -386,50 +514,101 @@ func (m Maintainer) quietCut(
 		m.Term.Open(s.gen.PTY)
 		return
 	}
-	committed, err := m.quietShutdown(ctx, s)
-	if err != nil || !committed {
-		if cut == SealQuiet {
-			_ = m.Control.Send(ControlMessage{Op: OpUnfence})
-		}
-		m.Term.Open(s.gen.PTY)
-		return
+	target := ControlMessage{Op: OpQuietShutdown, SessionFile: s.journal, SessionID: s.id}
+	if cut == SealQuiet {
+		target.GoalID = sealed.GoalID
 	}
-	s.closing = &committedCut{Cut: cut, Sealed: sealed}
+	seq, answer, err := m.quietShutdown(ctx, s, target)
 	m.Term.Open(s.gen.PTY)
-	m.Term.Notice("omp-hosted: closing this session at a quiet point to archive its journal; it reopens here")
+	var notSent NotConnectedError
+	switch {
+	case errors.As(err, &notSent), answer != nil && !answer.OK:
+		if cut == SealQuiet {
+			m.send(ctx, ControlMessage{Op: OpUnfence})
+		}
+	case answer != nil:
+		s.closing = &quietClose{Cut: cut, Sealed: sealed, Seq: seq, State: closeCommitted}
+		m.Term.Notice("omp-hosted: closing this session at a quiet point to archive its journal; it reopens here")
+	default:
+		s.closing = &quietClose{Cut: cut, Sealed: sealed, Seq: seq, State: closeAwaitingAnswer}
+		m.Term.Notice("omp-hosted: a maintenance close was requested and stock has not answered; it is not " +
+			"requested again, and the session is restarted only if stock confirms it")
+	}
 }
 
-// quietShutdown asks the extension to recheck quiet and request stock's settled shutdown, and waits for its answer:
-// committed means stock accepted the request; false is a refusal before that point.
+// quietShutdown asks the extension to recheck quiet and request stock's settled shutdown, and waits for its answer;
+// nil without an error is no answer (the generation exited first), and an error is no answer either unless it is a
+// NotConnectedError, which means the request was never sent.
 //
-// Example: committed, err := m.quietShutdown(ctx, s).
+// Example: seq, answer, err := m.quietShutdown(ctx, s, target).
 func (m Maintainer) quietShutdown(
 	ctx context.Context,
 	s *session,
-) (bool, error) {
+	target ControlMessage,
+) (int, *ControlMessage, error) {
 	s.seq++
 	seq := s.seq
-	if err := m.Control.Send(ControlMessage{Op: OpQuietShutdown, Seq: seq}); err != nil {
-		return false, err
+	target.Seq = seq
+	if err := m.Control.Send(target); err != nil {
+		s.seq = 0
+		return seq, nil, err
 	}
+	msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpShutdownAnswer && msg.Seq == seq })
+	s.seq = 0
+	var exited GenerationExitedError
+	switch {
+	case errors.As(err, &exited):
+		return seq, nil, nil
+	case err != nil:
+		return seq, nil, err
+	default:
+		return seq, &msg, nil
+	}
+}
+
+// await waits for the current generation's message matching match; a hello from that generation (a session
+// switch) ends the wait as a SessionSwitchedError and is kept for Run.
+//
+// Example: msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpFenced }).
+func (m Maintainer) await(
+	ctx context.Context,
+	s *session,
+	match func(ControlMessage) bool,
+) (ControlMessage, error) {
 	for {
 		select {
 		case msg := <-m.Control.Events():
-			if msg.Generation == s.gen.Number && msg.Op == OpShutdownAnswer && msg.Seq == seq {
-				s.seq = 0
-				return msg.OK, nil
+			switch {
+			case msg.Generation != s.gen.Number:
+			case match(msg):
+				return msg, nil
+			case msg.Op == OpHello:
+				s.switched = &msg
+				return ControlMessage{}, SessionSwitchedError{Journal: msg.SessionFile}
 			}
 		case <-s.gen.Exited():
-			return true, nil
+			return ControlMessage{}, GenerationExitedError{Number: s.gen.Number}
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return ControlMessage{}, ctx.Err()
 		}
 	}
 }
 
-// forcedCut takes the ceiling's busy cut: under seal it confirms the fresh known target, warns, stops the
-// generation (SIGTERM, then SIGKILL of the family: the only cut that may signal live work) and finishes the
-// handoff.
+// ceilingHolds re-reads the journal at the moment of a busy cut: it must still be the file the decision saw and at
+// or above ceilingSize.
+//
+// Example: if !ceilingHolds(s) { reopen ingress }.
+func ceilingHolds(s *session) bool {
+	info, err := os.Stat(s.journal)
+	if err != nil {
+		return false
+	}
+	return identityOf(info) == s.file && TriggerFor(info.Size()) == TriggerCeiling
+}
+
+// forcedCut takes the ceiling's busy cut: under seal it confirms the fresh known target and re-reads the journal,
+// which must still be the same file at or above the ceiling; it warns, retires the generation (SIGTERM, then
+// SIGKILL of the family: the only cut that signals live work) and finishes the handoff within the same budget.
 //
 // Example: err := m.forcedCut(ctx, s, watcher, SealForced, status).
 func (m Maintainer) forcedCut(
@@ -439,10 +618,15 @@ func (m Maintainer) forcedCut(
 	cut SealDecision,
 	before ControlMessage,
 ) error {
-	ctx, cancel := context.WithTimeout(ctx, handoffBudget)
+	ctx, cancel := context.WithTimeout(ctx, m.budget())
 	defer cancel()
 	sealed, ok := m.sealAndConfirm(ctx, s, cut, before)
 	if !ok {
+		return nil
+	}
+	if !ceilingHolds(s) {
+		m.Term.Open(s.gen.PTY)
+		m.evaluate(ctx, s)
 		return nil
 	}
 	switch cut {
@@ -451,55 +635,52 @@ func (m Maintainer) forcedCut(
 	case SealForcedGoal:
 		m.Term.Notice(forcedGoalWarning)
 	}
-	if err := m.Control.Send(ControlMessage{Op: OpShutdown}); err != nil {
-		logger.Warnf(ctx, "omp-hosted: shutdown request: %v", err)
-	}
-	if err := s.gen.Settle(ctx, retireGrace); err != nil {
+	if err := s.gen.Retire(ctx); err != nil {
 		return HandoffError{Journal: s.journal, Step: "stopping the generation", Err: err}
 	}
-	return m.finishHandoff(ctx, s, watcher, committedCut{Cut: cut, Sealed: sealed})
+	return m.finishHandoff(ctx, s, watcher, cut, sealed)
 }
 
-// finishHandoff continues a cut whose generation stopped and settled: it places the journal and restores the
-// session in the cut's successor, recording the outcomes, all within handoffBudget.
+// finishHandoff continues a cut whose generation stopped and settled, within ctx's budget: it places the stopped
+// version of the journal, restores the session in the cut's successor and records the archive and continuation
+// outcomes, also when a step fails.
 //
-// Example: err := m.finishHandoff(ctx, s, watcher, *s.closing).
+// Example: err := m.finishHandoff(ctx, s, watcher, SealNormal, sealed).
 func (m Maintainer) finishHandoff(
 	ctx context.Context,
 	s *session,
 	watcher *fsnotify.Watcher,
-	c committedCut,
+	cut SealDecision,
+	sealed ControlMessage,
 ) error {
-	ctx, cancel := context.WithTimeout(ctx, handoffBudget)
-	defer cancel()
-	s.closing = nil
 	if err := s.gen.Close(); err != nil {
 		logger.Warnf(ctx, "omp-hosted: closing the pty: %v", err)
 	}
+	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID}
 	outcome, report, err := m.place(ctx, s.journal)
 	notice := ""
 	switch outcome {
 	case PlacePlaced:
 	case PlaceConflict:
+		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone})
 		return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceConflictError{Reason: report.Reason}}
+	case PlaceNotCompactable:
+		s.unmet = true
+		notice = "omp-hosted: the journal is not compactable (" + placeFailureText(report, err) + "); the original " +
+			"is kept, backed up at " + report.Backup + ", and the bound stays unmet"
 	default:
 		s.unmet = true
-		notice = "omp-hosted: the journal could not be bounded (" + placeFailureText(report, err) + "); the original " +
-			"is kept and backed up, the bound stays unmet"
+		notice = "omp-hosted: placing the journal failed (" + placeFailureText(report, err) + "); the bound stays unmet"
 	}
-	switch c.Cut {
+	switch cut {
 	case SealForced:
 		notice = joinNotice(notice, forcedSealNotice)
 	case SealForcedGoal:
-		notice = joinNotice(notice, "omp-hosted: the goal was cut mid-step at 200 MiB and continues from the journal; "+
-			"the original is at "+report.Backup)
+		notice = joinNotice(notice, "omp-hosted: the goal was cut mid-step at 200 MiB and continues from the journal")
 	}
-	continuation, err := m.restore(ctx, s, watcher, c.Cut, c.Sealed, notice)
-	if err != nil {
-		return err
-	}
-	m.recordOutcome(ctx, s, c.Cut, c.Sealed, Resolution{Archive: outcome, Size: report.Size, Continuation: continuation})
-	return nil
+	continuation, err := m.restore(ctx, s, watcher, cut, sealed, notice)
+	m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Size: report.Size, Continuation: continuation})
+	return err
 }
 
 // sameCut reports whether the sample taken after the seal still supports cut as decided from before: the same
@@ -522,6 +703,8 @@ func sameCut(
 		return goal == GoalActive && sealed.GoalID != "" && sealed.GoalID == before.GoalID && readinessOf(sealed).quiet()
 	case SealForcedGoal:
 		return goal == GoalActive && sealed.GoalID != "" && sealed.GoalID == before.GoalID
+	case SealNormal:
+		return (goal == GoalInactive || goal == GoalPaused) && readinessOf(sealed).quiet()
 	default:
 		return goal == GoalInactive || goal == GoalPaused
 	}
@@ -565,37 +748,39 @@ func (m Maintainer) sample(
 	s *session,
 ) (ControlMessage, error) {
 	m.requestStatus(ctx, s)
-	for {
-		select {
-		case msg := <-m.Control.Events():
-			if msg.Generation == s.gen.Number && msg.Op == OpStatus && msg.Seq == s.seq {
-				s.seq = 0
-				return msg, nil
-			}
-		case <-s.gen.Exited():
-			return ControlMessage{}, GenerationExitedError{Number: s.gen.Number}
-		case <-ctx.Done():
-			return ControlMessage{}, ctx.Err()
-		}
+	seq := s.seq
+	if seq == 0 {
+		return ControlMessage{}, NotConnectedError{Op: OpStatus}
 	}
+	msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpStatus && msg.Seq == seq })
+	s.seq = 0
+	return msg, err
 }
 
-// place runs `session-archive place` on the stopped journal with the stock binary for verification.
+// place runs `session-archive place` on the stopped version of journal, read now that its writer is gone, with
+// the stock binary for verification.
 //
 // Example: outcome, report, err := m.place(ctx, journal).
 func (m Maintainer) place(
 	ctx context.Context,
 	journal string,
 ) (PlaceOutcome, PlaceReport, error) {
-	wait := handoffBudget / 4
+	info, err := os.Stat(journal)
+	if err != nil {
+		return PlaceFailed, PlaceReport{}, err
+	}
+	id := identityOf(info)
+	expect := strconv.FormatUint(id.Dev, 10) + ":" + strconv.FormatUint(id.Ino, 10) + ":" +
+		strconv.FormatInt(info.Size(), 10) + ":" + strconv.FormatInt(info.ModTime().UnixNano(), 10)
+	wait := m.budget() / 4
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = time.Until(deadline) / 4
 	}
-	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-omp", m.Host.Stock,
+	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-omp", m.Host.Stock,
 		"-lock-wait", wait.String())
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	err := cmd.Run()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err = cmd.Run()
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
@@ -603,7 +788,7 @@ func (m Maintainer) place(
 	case errors.As(err, &exitErr):
 		outcome, report, parseErr := ParsePlaceResult(stdout.Bytes(), exitErr.ExitCode())
 		if outcome == PlaceFailed && parseErr == nil {
-			parseErr = err
+			parseErr = PlaceCommandError{Err: err, Stderr: strings.TrimSpace(stderr.String())}
 		}
 		return outcome, report, parseErr
 	default:
@@ -613,9 +798,10 @@ func (m Maintainer) place(
 
 // restore starts the cut's successor on the journal with the predecessor's runtime options, waits until its
 // extension reports the same journal and session, continues the goal after a goal cut (continueGoal), and only then
-// reopens ingress; a successor writing another journal is reported as a fork and never armed. The predecessor's
-// draft and the notice reach the successor's composer and UI (after a goal cut, the draft waits for the first
-// continuation). It returns the goal's continuation outcome.
+// reopens ingress. A successor that does not report back, writes another journal or whose goal continuation was not
+// confirmed is retired without ever receiving ingress, and the handoff fails with the journal's path; nothing is
+// armed again. The predecessor's draft and the notice reach the successor's composer and UI (after a goal cut, the
+// draft waits for the first continuation). It returns the goal's continuation outcome.
 //
 // Example: continuation, err := m.restore(ctx, s, watcher, SealNormal, sealed, notice).
 func (m Maintainer) restore(
@@ -637,28 +823,33 @@ func (m Maintainer) restore(
 	}
 	predecessor, journal, id, unmet, record := s.gen.Number, s.journal, s.id, s.unmet, s.record
 	s.gen = g
+	fail := func(step string, cause error) (ContinuationOutcome, error) {
+		// The budget may be spent by now; retirement has its own bound.
+		retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*retireGrace)
+		defer cancel()
+		return ContinuationFailed, errors.Join(HandoffError{Journal: journal, Step: step, Err: cause}, g.Retire(retireCtx))
+	}
 	hello, err := m.awaitHello(ctx, g)
-	if err != nil {
-		m.Term.Open(g.PTY)
-		m.Term.Notice("omp-hosted: the restored session did not report back (" + err.Error() + "); journal " + journal)
-		return ContinuationFailed, nil
+	switch {
+	case err != nil:
+		return fail("waiting for the restored session", err)
+	case hello.SessionFile != journal || hello.SessionID != id:
+		return fail("restoring the session", ForkError{Journal: hello.SessionFile})
 	}
 	s.record = nil
 	m.attach(ctx, s, watcher, hello)
-	s.unmet, s.record = unmet && hello.SessionFile == journal, record
+	s.unmet, s.record = unmet, record
 	continuation := ContinuationNone
-	switch {
-	case hello.SessionFile != journal || hello.SessionID != id:
-		notice = joinNotice(notice, "omp-hosted: the restored session writes "+strconv.Quote(hello.SessionFile)+
-			" instead of "+strconv.Quote(journal)+"; another omp may hold the session")
-		continuation = ContinuationFailed
-	case successor == SuccessorGoalRestore:
+	if successor == SuccessorGoalRestore {
 		continuation = m.continueGoal(ctx, s, watcher, predecessor, cut, sealed.GoalID, info.Size())
+		if continuation == ContinuationFailed {
+			return fail("continuing the goal", GoalRestoreError{GoalID: sealed.GoalID, Reason: "no confirmed resume"})
+		}
 	}
 	m.Term.Open(g.PTY)
 	if sealed.Draft != "" || notice != "" {
 		draft := ControlMessage{Op: OpDraft, Text: sealed.Draft, Notice: notice,
-			AfterContinuation: continuation == ContinuationAdmitted}
+			AfterContinuation: continuation == ContinuationResumed}
 		if err := m.Control.Send(draft); err != nil {
 			m.Term.Notice(notice)
 		}
@@ -751,6 +942,59 @@ func (e HandoffError) Error() string {
 //
 // Example: errors.As(err, &PlaceConflictError{}).
 func (e HandoffError) Unwrap() error {
+	return e.Err
+}
+
+// SessionSwitchedError is a wait that ended because the generation switched to another session.
+//
+// Example: SessionSwitchedError{Journal: "/h/p/y.jsonl"}.
+type SessionSwitchedError struct {
+	Journal string
+}
+
+// Error names the new journal.
+//
+// Example: `session switched to "/h/p/y.jsonl"`.
+func (e SessionSwitchedError) Error() string {
+	return "session switched to " + strconv.Quote(e.Journal)
+}
+
+// ForkError is a successor that writes another journal than the one it was started on.
+//
+// Example: ForkError{Journal: "/h/p/y.jsonl"}.
+type ForkError struct {
+	Journal string
+}
+
+// Error names the journal the successor writes.
+//
+// Example: `the successor writes "/h/p/y.jsonl"; another omp may hold the session`.
+func (e ForkError) Error() string {
+	return "the successor writes " + strconv.Quote(e.Journal) + "; another omp may hold the session"
+}
+
+// PlaceCommandError is a `session-archive place` run that failed without a report, with its stderr.
+//
+// Example: PlaceCommandError{Err: exitErr, Stderr: "run lock held"}.
+type PlaceCommandError struct {
+	Err    error
+	Stderr string
+}
+
+// Error names the failure and what the archiver printed.
+//
+// Example: "exit status 1: run lock held".
+func (e PlaceCommandError) Error() string {
+	if e.Stderr == "" {
+		return e.Err.Error()
+	}
+	return e.Err.Error() + ": " + e.Stderr
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.As(err, &exitErr).
+func (e PlaceCommandError) Unwrap() error {
 	return e.Err
 }
 

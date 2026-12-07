@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -55,7 +56,7 @@ func TestPlaceReplacesRecentHostedTranscript(t *testing.T) {
 	sum := fileSum(t, path)
 	a := e.archiver(t, fakeLeases{}, nil, false)
 
-	res, err := a.Place(e.ctx(), path)
+	res, err := a.Place(e.ctx(), path, stopped(t, path))
 
 	require.NoError(t, err)
 	assert.Equal(t, placePlaced, res.Outcome)
@@ -149,7 +150,7 @@ func TestPlaceKeepsIrreducibleOriginal(t *testing.T) {
 			}
 			sum := fileSum(t, path)
 
-			res, err := e.archiver(t, fakeLeases{}, tc.verifyErr, false).Place(e.ctx(), path)
+			res, err := e.archiver(t, fakeLeases{}, tc.verifyErr, false).Place(e.ctx(), path, stopped(t, path))
 
 			require.NoError(t, err)
 			assert.Equal(t, placeNotCompactable, res.Outcome)
@@ -168,7 +169,7 @@ func TestPlaceMidsizeCandidateMissesPreference(t *testing.T) {
 	a := e.archiver(t, fakeLeases{}, nil, false)
 	a.BigLimit = compactLimit + testBigLimit/2
 
-	res, err := a.Place(e.ctx(), path)
+	res, err := a.Place(e.ctx(), path, stopped(t, path))
 
 	require.NoError(t, err)
 	assert.Equal(t, placePlaced, res.Outcome, "a verified candidate within the bound replaces the original")
@@ -181,7 +182,7 @@ func TestPlaceMidsizeCandidateMissesPreference(t *testing.T) {
 	a.BigLimit = compactLimit
 	other := writeHostedJournal(t, e, "q/live.jsonl", strings.Repeat("y", compactLimit), testNow)
 	sum := fileSum(t, other)
-	res, err = a.Place(e.ctx(), other)
+	res, err = a.Place(e.ctx(), other, stopped(t, other))
 	require.NoError(t, err)
 	assert.Equal(t, placeNotCompactable, res.Outcome, "a candidate above the bound is no live replacement")
 	assert.Equal(t, sum, fileSum(t, other))
@@ -195,7 +196,7 @@ func TestPlaceConflict(t *testing.T) {
 		path := writeHostedJournal(t, e, "p/live.jsonl", "", testNow)
 		sum := fileSum(t, path)
 
-		res, err := e.archiver(t, fakeLeases{Held: map[SessionID]bool{"HOSTED": true}}, nil, false).Place(e.ctx(), path)
+		res, err := e.archiver(t, fakeLeases{Held: map[SessionID]bool{"HOSTED": true}}, nil, false).Place(e.ctx(), path, stopped(t, path))
 
 		require.NoError(t, err)
 		assert.Equal(t, placeConflict, res.Outcome)
@@ -209,7 +210,7 @@ func TestPlaceConflict(t *testing.T) {
 		path := writeBigJournal(t, e, "p/big.jsonl", "")
 		sum := fileSum(t, path)
 
-		_, err := e.archiver(t, fakeLeases{}, nil, false).Place(e.ctx(), path)
+		_, err := e.archiver(t, fakeLeases{}, nil, false).Place(e.ctx(), path, stopped(t, path))
 
 		require.ErrorAs(t, err, &NotHostedError{})
 		assert.Equal(t, sum, fileSum(t, path))
@@ -236,4 +237,59 @@ func TestRunLockWaitIsBounded(t *testing.T) {
 	require.NoError(t, err, "a lock freed within the wait is taken")
 	require.NoError(t, <-released)
 	require.NoError(t, lock.Close())
+}
+
+// stopped returns path's current version as a caller that stopped its writer observes it.
+func stopped(t *testing.T, path string) StoppedVersion {
+	t.Helper()
+	v, err := statVersion(path)
+	require.NoError(t, err)
+	return StoppedVersion{Dev: v.Dev, Ino: v.Ino, Size: v.Size, ModNs: v.ModTime().UnixNano()}
+}
+
+func TestPlaceActsOnlyOnTheStoppedVersion(t *testing.T) {
+	t.Parallel()
+	t.Run("a different version at the path is a conflict", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		path := writeHostedJournal(t, e, "p/live.jsonl", "", testNow)
+		expect := stopped(t, path)
+		replacement := writeHostedJournal(t, e, "p/other.jsonl", "", testNow)
+		require.NoError(t, os.Rename(replacement, path))
+		sum := fileSum(t, path)
+
+		res, err := e.archiver(t, fakeLeases{}, nil, false).Place(e.ctx(), path, expect)
+
+		require.NoError(t, err)
+		assert.Equal(t, placeConflict, res.Outcome, "the stopped version is gone; another file is never placed")
+		assert.Equal(t, sum, fileSum(t, path), "the file now at the path is untouched")
+		assert.Nil(t, tree(t, e.Backup), "no backup of the wrong file")
+		assert.Zero(t, e.Verifys)
+	})
+	t.Run("a symlinked ancestor is not a hosted path", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		path := writeHostedJournal(t, e, "p/live.jsonl", "", testNow)
+		link := filepath.Join(filepath.Dir(filepath.Dir(path)), "alias")
+		require.NoError(t, os.Symlink(filepath.Dir(path), link))
+		via := filepath.Join(link, filepath.Base(path))
+		sum := fileSum(t, path)
+
+		_, err := e.archiver(t, fakeLeases{}, nil, false).Place(e.ctx(), via, stopped(t, via))
+
+		require.ErrorAs(t, err, &NotHostedError{})
+		assert.Equal(t, sum, fileSum(t, path))
+	})
+	t.Run("a verifier failure is an error, not irreducibility", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		path := writeHostedJournal(t, e, "p/live.jsonl", "", testNow)
+		sum := fileSum(t, path)
+
+		res, err := e.archiver(t, fakeLeases{}, errors.New("stock exited 1"), false).Place(e.ctx(), path, stopped(t, path))
+
+		require.Error(t, err)
+		assert.NotEqual(t, placeNotCompactable, res.Outcome, "an operational failure never claims irreducibility")
+		assert.Equal(t, sum, fileSum(t, path), "the original stays")
+	})
 }

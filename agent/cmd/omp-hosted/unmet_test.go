@@ -27,25 +27,23 @@ func TestUnmetBoundLifecycle(t *testing.T) {
 	since := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	id := JournalIdentity{Generation: 2, Journal: "/h/p/x.jsonl", SessionID: "S", GoalID: "G"}
 
-	u, warn, err := EnterUnmetBound(dir, id, since, 150<<20)
+	u, err := EnterUnmetBound(dir, id, since, 150<<20, id.waitReason())
 	require.NoError(t, err)
-	assert.True(t, warn, "entering the wait warns once")
 	path := u.Path(dir)
 	got := readUnmet(t, path)
 	assert.Equal(t, UnmetOutstanding, got.State)
 	assert.Equal(t, int64(150<<20), got.EntrySize)
 	assert.Equal(t, since, got.Since)
 
-	warn, err = u.Grow(dir, 160<<20)
-	require.NoError(t, err)
-	assert.False(t, warn, "growth updates the record without another warning")
+	require.NoError(t, u.Grow(dir, 160<<20))
 	assert.Equal(t, int64(160<<20), readUnmet(t, path).CurrentSize)
 
 	for name, outcome := range map[string]Resolution{
-		"placement not compactable": {Kind: ResolvedQuiet, Archive: PlaceNotCompactable, Goal: true, Continuation: ContinuationAdmitted},
+		"placement not compactable": {Kind: ResolvedQuiet, Archive: PlaceNotCompactable, Goal: true, Continuation: ContinuationGated},
 		"placement conflict":        {Kind: ResolvedCeiling, Archive: PlaceConflict, Goal: true, Continuation: ContinuationNone},
-		"placed but too big":        {Kind: ResolvedQuiet, Archive: PlacePlaced, Size: maintenanceSize + 1, Goal: true, Continuation: ContinuationAdmitted},
+		"placed but too big":        {Kind: ResolvedQuiet, Archive: PlacePlaced, Size: maintenanceSize + 1, Goal: true, Continuation: ContinuationGated},
 		"placed, activation failed": {Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20, Goal: true, Continuation: ContinuationFailed},
+		"placed, resume only":       {Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20, Goal: true, Continuation: ContinuationResumed},
 		"exit without placement":    {Kind: ResolvedRestart, Archive: PlaceFailed},
 	} {
 		require.NoError(t, u.Resolve(dir, outcome), name)
@@ -56,20 +54,24 @@ func TestUnmetBoundLifecycle(t *testing.T) {
 	}
 
 	require.NoError(t, u.Resolve(dir, Resolution{Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20, Goal: true,
-		Continuation: ContinuationAdmitted}))
+		Continuation: ContinuationGated}))
 	got = readUnmet(t, path)
-	assert.Equal(t, UnmetResolved, got.State, "a placed bounded journal with its continuation resolves")
+	assert.Equal(t, UnmetResolved, got.State, "a placed bounded journal with its continuation disposed resolves")
 	assert.Equal(t, ResolvedQuiet, got.Kind)
 
-	_, err = os.Stat(filepath.Join(dir, ".tmp"))
-	assert.True(t, os.IsNotExist(err), "records are written atomically, no temp left")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "records are written atomically, no temp left")
+	assert.Equal(t, filepath.Base(path), entries[0].Name())
+	other := &UnmetBound{Identity: JournalIdentity{Journal: "/h/q/x.jsonl"}}
+	assert.NotEqual(t, path, other.Path(dir), "equal base names in different stores keep separate records")
 }
 
 func TestUnmetBoundSwitchRetiresWithoutClaim(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	u, _, err := EnterUnmetBound(dir, JournalIdentity{Generation: 1, Journal: "/h/p/a.jsonl", SessionID: "A", GoalID: "G"},
-		time.Now().UTC(), 150<<20)
+	u, err := EnterUnmetBound(dir, JournalIdentity{Generation: 1, Journal: "/h/p/a.jsonl", SessionID: "A", GoalID: "G"},
+		time.Now().UTC(), 150<<20, "busy")
 	require.NoError(t, err)
 
 	require.NoError(t, u.Retire(dir, "session switched"))

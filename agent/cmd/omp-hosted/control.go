@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	"github.com/xaionaro-go/observability"
@@ -41,14 +42,21 @@ const (
 	// Example: 0o600.
 	privateFilePerm = 0o600
 
-	// controlEventBuffer is how many extension messages wait for the maintainer before older ones are dropped;
-	// every message only prompts a fresh status request, so a dropped one loses nothing.
+	// controlEventBuffer is how many extension messages wait for the maintainer before the reader blocks; no
+	// message is dropped.
 	//
 	// Example: 64.
 	controlEventBuffer = 64
+
+	// controlWriteTimeout bounds one control write, so a stalled extension cannot hold the maintainer.
+	//
+	// Example: 5 s.
+	controlWriteTimeout = 5 * time.Second
 )
 
 // extensionSource is the stock omp extension each generation loads.
+//
+// Example: os.WriteFile(path, extensionSource, privateFilePerm).
 //
 //go:embed extension/omp-hosted.ts
 var extensionSource []byte
@@ -79,10 +87,6 @@ const (
 	//
 	// Example: {"op":"draft","text":"half-typed","notice":"..."}.
 	OpDraft Op = "draft"
-	// OpNotify shows a notice in the generation's UI.
-	//
-	// Example: {"op":"notify","notice":"journal bound unmet"}.
-	OpNotify Op = "notify"
 	// OpFence asks for the quiet-point fence of the active goal GoalID; OpFenced answers it.
 	//
 	// Example: {"op":"fence","seq":4,"goalId":"G"}.
@@ -184,12 +188,7 @@ func (c *Control) accept(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		c.mu.Lock()
-		if c.conn != nil {
-			_ = c.conn.Close()
-		}
-		c.conn = conn
-		c.mu.Unlock()
+		c.replace(conn)
 		observability.Go(ctx,
 			// read the connection's messages into the event queue until it closes.
 			func(ctx context.Context) { c.read(ctx, conn) },
@@ -197,7 +196,22 @@ func (c *Control) accept(ctx context.Context) {
 	}
 }
 
-// read decodes conn's lines into the event queue; a malformed line is logged and skipped.
+// replace makes conn the current connection, closing the previous one.
+//
+// Example: c.replace(conn).
+func (c *Control) replace(conn net.Conn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil {
+		if err := c.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Debugf(context.Background(), "omp-hosted: closing the replaced control connection: %v", err)
+		}
+	}
+	c.conn = conn
+}
+
+// read decodes conn's lines into the event queue; a malformed line is logged and skipped. A full queue blocks the
+// reader rather than dropping a message: answers and hellos are single-shot.
 //
 // Example: c.read(ctx, conn).
 func (c *Control) read(
@@ -214,9 +228,12 @@ func (c *Control) read(
 		}
 		select {
 		case c.events <- m:
-		default:
-			logger.Debugf(ctx, "omp-hosted: control event queue full, dropping %s", m.Op)
+		case <-ctx.Done():
+			return
 		}
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, net.ErrClosed) {
+		logger.Warnf(ctx, "omp-hosted: control channel: %v", err)
 	}
 }
 
@@ -227,7 +244,8 @@ func (c *Control) Events() <-chan ControlMessage {
 	return c.events
 }
 
-// Send writes m to the current generation's extension; without a connection it is a NotConnectedError.
+// Send writes m to the current generation's extension within controlWriteTimeout; without a connection it is a
+// NotConnectedError, which means nothing was sent.
 //
 // Example: err := c.Send(ControlMessage{Op: OpStatus, Seq: 3}).
 func (c *Control) Send(m ControlMessage) error {
@@ -239,6 +257,9 @@ func (c *Control) Send(m ControlMessage) error {
 	defer c.mu.Unlock()
 	if c.conn == nil {
 		return NotConnectedError{Op: m.Op}
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(controlWriteTimeout)); err != nil {
+		return err
 	}
 	_, err = c.conn.Write(append(line, '\n'))
 	return err

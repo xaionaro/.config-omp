@@ -198,13 +198,18 @@ func run(
 	case subcommandPlace:
 		f := placeFlags{
 			Path:     fset.String("path", "", "the stopped hosted journal to bound"),
+			Expect:   fset.String("expect", "", "the stopped version dev:ino:size:mtime-ns; place acts only on it"),
 			Omp:      fset.String("omp", ompBinary, "the omp build the verifier resumes with (the launcher's stock binary)"),
 			LockWait: fset.Duration("lock-wait", defaultPlaceLockWait, "how long to wait for a running archive run"),
 		}
 		if err := parseFlags(fset, args[1:]); err != nil {
 			return err
 		}
-		return runPlace(ctx, roots, f, out)
+		expect, ok := ParseStoppedVersion(*f.Expect)
+		if *f.Path == "" || !ok {
+			return UsageError{Problem: missingFlagProblem, Name: "path and -expect"}
+		}
+		return runPlace(ctx, roots, f, expect, out)
 	case subcommandHostedDir:
 		cwd := fset.String("cwd", "", "the project dir omp runs in")
 		if err := parseFlags(fset, args[1:]); err != nil {
@@ -242,8 +247,27 @@ type storeFlags struct {
 // Example: *f.Path is the journal to bound.
 type placeFlags struct {
 	Path     *string
+	Expect   *string
 	Omp      *string
 	LockWait *time.Duration
+}
+
+// ParseStoppedVersion reads a stopped version written as dev:ino:size:mtime-ns; ok is false for any other text.
+//
+// Example: v, ok := ParseStoppedVersion("2049:1234:157286400:1765000000000000000").
+func ParseStoppedVersion(text string) (StoppedVersion, bool) {
+	parts := strings.Split(text, ":")
+	if len(parts) != 4 {
+		return StoppedVersion{}, false
+	}
+	dev, errDev := strconv.ParseUint(parts[0], 10, 64)
+	ino, errIno := strconv.ParseUint(parts[1], 10, 64)
+	size, errSize := strconv.ParseInt(parts[2], 10, 64)
+	mod, errMod := strconv.ParseInt(parts[3], 10, 64)
+	if err := errors.Join(errDev, errIno, errSize, errMod); err != nil {
+		return StoppedVersion{}, false
+	}
+	return StoppedVersion{Dev: dev, Ino: ino, Size: size, ModNs: mod}, true
 }
 
 // parseFlags parses args into fset and refuses positional arguments.
@@ -314,14 +338,16 @@ func runArchiveDuty(
 }
 
 // runPlace waits a bounded time for the run lock (contention is a failure: the launcher waits on this result),
-// places the journal and writes its PlaceResult as one JSON line to out; an outcome other than placed is a
-// PlaceOutcomeError after the line is written.
+// places the stopped version expect of the journal and writes its PlaceResult as one JSON line to out; an outcome
+// other than placed is a PlaceOutcomeError after the line is written. An error writes no line: the launcher then
+// knows only that placement failed, never that the original is unchanged.
 //
-// Example: err := runPlace(ctx, roots, f, os.Stdout).
+// Example: err := runPlace(ctx, roots, f, expect, os.Stdout).
 func runPlace(
 	ctx context.Context,
 	roots storeFlags,
 	f placeFlags,
+	expect StoppedVersion,
 	out io.Writer,
 ) (_err error) {
 	lock, err := AcquireRunLockWait(ctx, os.Getenv("XDG_RUNTIME_DIR"), *f.LockWait)
@@ -334,7 +360,7 @@ func runPlace(
 	if err != nil {
 		return err
 	}
-	res, err := newArchiver(store, *f.Omp, false, defaultMinAge).Place(ctx, *f.Path)
+	res, err := newArchiver(store, *f.Omp, false, defaultMinAge).Place(ctx, *f.Path, expect)
 	if err != nil {
 		return err
 	}

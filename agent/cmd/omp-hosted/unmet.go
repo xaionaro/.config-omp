@@ -104,7 +104,7 @@ const (
 
 // ContinuationOutcome is what became of the goal after a goal cut.
 //
-// Example: ContinuationAdmitted.
+// Example: ContinuationResumed.
 type ContinuationOutcome string
 
 const (
@@ -112,10 +112,11 @@ const (
 	//
 	// Example: a restart resolution.
 	ContinuationNone ContinuationOutcome = ""
-	// ContinuationAdmitted is the same goal resumed, its record durable in the journal.
+	// ContinuationResumed is the same goal resumed, its active record durable in the journal; that a continuation
+	// run was admitted is not observed, so this does not prove the bound.
 	//
 	// Example: the successor's active-goal record confirmed.
-	ContinuationAdmitted ContinuationOutcome = "admitted"
+	ContinuationResumed ContinuationOutcome = "resumed-unconfirmed"
 	// ContinuationGated is the same goal resumed into stock's budget gate, with no run claimed.
 	//
 	// Example: a spent token budget.
@@ -138,7 +139,7 @@ type JournalIdentity struct {
 
 // Resolution is the observed result of an attempt to end a wait.
 //
-// Example: Resolution{Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20, Continuation: ContinuationAdmitted}.
+// Example: Resolution{Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20, Goal: true, Continuation: ContinuationGated}.
 type Resolution struct {
 	Kind    ResolutionKind
 	Archive PlaceOutcome
@@ -149,7 +150,7 @@ type Resolution struct {
 }
 
 // proves reports whether r establishes the bound: a placed journal within it and, after a goal cut, the goal's
-// continuation admitted or gated by stock.
+// continuation positively disposed by stock (gated); a resume record alone proves no admitted run.
 //
 // Example: if r.proves() { record resolved }.
 func (r Resolution) proves() bool {
@@ -157,14 +158,14 @@ func (r Resolution) proves() bool {
 		return false
 	}
 	if r.Goal {
-		return r.Continuation == ContinuationAdmitted || r.Continuation == ContinuationGated
+		return r.Continuation == ContinuationGated
 	}
 	return true
 }
 
 // UnmetBound is one journal's unmet-bound record.
 //
-// Example: u, warn, err := EnterUnmetBound(dir, id, time.Now().UTC(), size).
+// Example: u, err := EnterUnmetBound(dir, id, time.Now().UTC(), size, reason).
 type UnmetBound struct {
 	Identity     JournalIdentity     `json:"identity"`
 	State        UnmetState          `json:"state"`
@@ -191,39 +192,40 @@ func UnmetDir() (string, error) {
 	return filepath.Join(home, ".local", "state", unmetDirInState), nil
 }
 
-// EnterUnmetBound starts a wait for id's journal at size bytes and writes its record; warn reports that this is
-// the wait's start, the only moment the terminal warning is shown.
+// EnterUnmetBound starts a wait for id's journal at size bytes for reason and writes its record.
 //
-// Example: u, warn, err := EnterUnmetBound(dir, id, time.Now().UTC(), 150<<20).
+// Example: u, err := EnterUnmetBound(dir, id, time.Now().UTC(), 150<<20, id.waitReason()).
 func EnterUnmetBound(
 	dir string,
 	id JournalIdentity,
 	since time.Time,
 	size int64,
-) (*UnmetBound, bool, error) {
+	reason string,
+) (*UnmetBound, error) {
 	u := &UnmetBound{
 		Identity: id, State: UnmetOutstanding, Since: since, EntrySize: size, CurrentSize: size,
-		Reason: id.waitReason(), Archive: PlaceFailed,
+		Reason: reason, Archive: PlaceFailed,
 	}
-	return u, true, u.write(dir)
+	return u, u.write(dir)
 }
 
-// Path returns the record's file in dir.
+// Path returns the record's file in dir, named after the journal's whole path, so equal base names in different
+// project stores never share a record.
 //
 // Example: path := u.Path(dir).
 func (u *UnmetBound) Path(dir string) string {
-	return filepath.Join(dir, filepath.Base(u.Identity.Journal)+unmetRecordSuffix)
+	return filepath.Join(dir, strings.ReplaceAll(strings.TrimPrefix(u.Identity.Journal, "/"), "/", "%")+unmetRecordSuffix)
 }
 
-// Grow records the journal's new size; it never asks for another warning.
+// Grow records the journal's new size.
 //
-// Example: warn, err := u.Grow(dir, size).
+// Example: err := u.Grow(dir, size).
 func (u *UnmetBound) Grow(
 	dir string,
 	size int64,
-) (bool, error) {
+) error {
 	u.CurrentSize = size
-	return false, u.write(dir)
+	return u.write(dir)
 }
 
 // Resolve records an attempt's outcomes; the record resolves only when r proves the bound, and otherwise stays

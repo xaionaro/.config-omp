@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -18,7 +19,8 @@ const (
 	//
 	// Example: printed when a busy goal's journal reaches 200 MiB.
 	forcedGoalWarning = "omp-hosted: the journal reached 200 MiB while the goal was working; stopping it now. The " +
-		"interrupted step continues from the journal and may repeat effects it already had (commands, commits, messages)."
+		"interrupted step continues from the journal and may repeat effects it already had (commands, commits, " +
+		"messages); queued input will not be replayed and may need to be entered again."
 
 	// forcedSealWarning is shown before the only mid-turn cut of a non-goal session.
 	//
@@ -26,17 +28,24 @@ const (
 	forcedSealWarning = "omp-hosted: the journal reached 200 MiB mid-turn; stopping the session now. Unfinished work " +
 		"continues natively and may repeat effects it already had; queued input will not be replayed and may need to " +
 		"be entered again."
+
+	// unmetReasonUnknownMode is the recorded reason of a journal over the bound whose goal mode cannot be read.
+	//
+	// Example: a generation without mode control.
+	unmetReasonUnknownMode = "goal mode unknown; no cut can be authorized"
 )
 
-// deferBusy starts or continues the wait of a busy session below the ceiling: the first time it writes the
-// unmet-bound record and shows the one warning; ingress stays open, nothing is cut, and later growth only updates the
-// record.
+// deferBusy starts or continues the wait of a session over the bound that cannot be cut now (busy below the
+// ceiling, or of unknown mode): the first time it writes the unmet-bound record with reason (empty: the busy
+// reason of its identity) and shows the one warning; ingress stays open, nothing is cut, and later growth only
+// updates the record.
 //
-// Example: m.deferBusy(ctx, s, status).
+// Example: m.deferBusy(ctx, s, status, "").
 func (m Maintainer) deferBusy(
 	ctx context.Context,
 	s *session,
 	status ControlMessage,
+	reason string,
 ) {
 	if s.record != nil {
 		return
@@ -46,19 +55,20 @@ func (m Maintainer) deferBusy(
 		goalID = status.GoalID
 	}
 	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: goalID}
-	record, warn, err := EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size)
+	if reason == "" {
+		reason = id.waitReason()
+	}
+	record, err := EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size, reason)
 	if err != nil {
 		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 	}
 	s.record = record
-	if warn {
-		m.Term.Notice(id.Warning())
-		logger.Infof(ctx, "omp-hosted: %s is %d bytes; waiting for a quiet point", s.journal, s.size)
-	}
+	m.Term.Notice(id.Warning())
+	logger.Warnf(ctx, "omp-hosted: %s is %d bytes and not archived: %s", s.journal, s.size, reason)
 }
 
 // fence asks the generation to fence the active goal goalID and waits for the answer; false leaves the goal as the
-// extension left it (its own pause undone) and the cut is not taken.
+// extension left it (only its own pause undone) and the cut is not taken.
 //
 // Example: if !m.fence(ctx, s, goalID) { reopen ingress }.
 func (m Maintainer) fence(
@@ -69,22 +79,16 @@ func (m Maintainer) fence(
 	s.seq++
 	seq := s.seq
 	if err := m.Control.Send(ControlMessage{Op: OpFence, Seq: seq, GoalID: goalID}); err != nil {
+		s.seq = 0
 		return false
 	}
-	for {
-		select {
-		case msg := <-m.Control.Events():
-			if msg.Generation == s.gen.Number && msg.Op == OpFenced && msg.Seq == seq {
-				s.seq = 0
-				return msg.OK
-			}
-		case <-s.gen.Exited():
-			return false
-		case <-ctx.Done():
-			_ = m.Control.Send(ControlMessage{Op: OpUnfence})
-			return false
-		}
+	msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpFenced && msg.Seq == seq })
+	s.seq = 0
+	if err != nil {
+		m.send(ctx, ControlMessage{Op: OpUnfence})
+		return false
 	}
+	return msg.OK
 }
 
 // continueGoal arms the C4 successor with a one-use intent, waits for its resume report, confirms it only when the
@@ -108,7 +112,7 @@ func (m Maintainer) continueGoal(
 	if err := m.Control.Send(ControlMessage{Op: OpArm, Intent: &intent}); err != nil {
 		return ContinuationFailed
 	}
-	resumed, err := m.awaitResumed(ctx, s, intent.Token)
+	resumed, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpResumed && msg.Token == intent.Token })
 	if err != nil || !resumed.OK {
 		return ContinuationFailed
 	}
@@ -119,29 +123,7 @@ func (m Maintainer) continueGoal(
 	if ParseGoalStatus(resumed.Goal) != GoalActive {
 		return ContinuationGated
 	}
-	return ContinuationAdmitted
-}
-
-// awaitResumed waits for the successor's resume report for token.
-//
-// Example: msg, err := m.awaitResumed(ctx, s, token).
-func (m Maintainer) awaitResumed(
-	ctx context.Context,
-	s *session,
-	token string,
-) (ControlMessage, error) {
-	for {
-		select {
-		case msg := <-m.Control.Events():
-			if msg.Generation == s.gen.Number && msg.Op == OpResumed && msg.Token == token {
-				return msg, nil
-			}
-		case <-s.gen.Exited():
-			return ControlMessage{}, GenerationExitedError{Number: s.gen.Number}
-		case <-ctx.Done():
-			return ControlMessage{}, ctx.Err()
-		}
-	}
+	return ContinuationResumed
 }
 
 // awaitDurableResume checks the journal for the successor's resume record and re-checks on every write to it until
@@ -171,16 +153,16 @@ func (m Maintainer) awaitDurableResume(
 	}
 }
 
-// recordOutcome records a cut's archive and continuation outcomes: a goal cut, or any cut of a journal that already
-// has a record, resolves the record only on a proven outcome; a cut that left the bound unmet without a record gets
-// one, so the unmet bound is always reported.
+// recordOutcome records a cut's archive and continuation outcomes for the predecessor's journal id: a cut of a
+// journal that already has a record resolves it only on a proven outcome; a cut that left the bound unmet without a
+// record gets one, so the unmet bound is always reported.
 //
-// Example: m.recordOutcome(ctx, s, SealQuiet, sealed, Resolution{Archive: PlacePlaced, Size: size}).
+// Example: m.recordOutcome(ctx, s, id, SealQuiet, Resolution{Archive: PlacePlaced, Size: size}).
 func (m Maintainer) recordOutcome(
 	ctx context.Context,
 	s *session,
+	id JournalIdentity,
 	cut SealDecision,
-	sealed ControlMessage,
 	r Resolution,
 ) {
 	switch cut {
@@ -190,32 +172,38 @@ func (m Maintainer) recordOutcome(
 		r.Kind = ResolvedCeiling
 	}
 	r.Goal = SuccessorFor(cut) == SuccessorGoalRestore
-	if !r.Goal && s.record != nil && s.record.Identity.GoalID != "" {
+	record := s.record
+	if record != nil && record.Identity.Journal != id.Journal {
+		record = nil
+	}
+	if !r.Goal && record != nil && record.Identity.GoalID != "" {
 		r.Kind = ResolvedGoalLeft
 	}
-	if s.record == nil && r.proves() {
+	if record == nil && r.proves() {
 		return
 	}
-	if s.record == nil {
-		id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID}
-		record, _, err := EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size)
+	if record == nil {
+		var err error
+		record, err = EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size, id.waitReason())
 		if err != nil {
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 			return
 		}
-		s.record = record
 	}
-	if err := s.record.Resolve(m.UnmetDir, r); err != nil {
+	if err := record.Resolve(m.UnmetDir, r); err != nil {
 		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 	}
-	if s.record.State == UnmetResolved {
+	switch {
+	case record.State == UnmetResolved:
 		s.record = nil
+	case record.Identity.Journal == s.journal:
+		s.record = record
 	}
 }
 
-// placeAfterExit handles a generation that exited on its own with an unmet bound outstanding: once the family
-// settled, it places the stopped journal if still oversized and records the result as a restart resolution; it
-// never relaunches and never arms a goal continuation.
+// placeAfterExit handles a generation that exited on its own: once the family settled, it places the stopped
+// journal if it is over the bound now, whether or not a wait was recorded, and records the result as a restart
+// resolution (an unmet result gets a record); it never relaunches and never arms a goal continuation.
 //
 // Example: m.placeAfterExit(ctx, s, settleErr).
 func (m Maintainer) placeAfterExit(
@@ -223,16 +211,34 @@ func (m Maintainer) placeAfterExit(
 	s *session,
 	settleErr error,
 ) {
-	if s.record == nil || settleErr != nil || s.journal == "" || TriggerFor(s.size) == TriggerNone {
+	if settleErr != nil || s.journal == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, handoffBudget)
+	info, err := os.Stat(s.journal)
+	if err != nil || TriggerFor(info.Size()) == TriggerNone {
+		return
+	}
+	s.size = info.Size()
+	ctx, cancel := context.WithTimeout(ctx, m.budget())
 	defer cancel()
 	outcome, report, err := m.place(ctx, s.journal)
 	if err != nil {
 		logger.Warnf(ctx, "omp-hosted: placing %s after exit: %v", s.journal, err)
 	}
-	if err := s.record.Resolve(m.UnmetDir, Resolution{Kind: ResolvedRestart, Archive: outcome, Size: report.Size}); err != nil {
+	r := Resolution{Kind: ResolvedRestart, Archive: outcome, Size: report.Size}
+	if s.record == nil {
+		if r.proves() {
+			return
+		}
+		id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id}
+		record, err := EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size, "exited over the bound")
+		if err != nil {
+			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+			return
+		}
+		s.record = record
+	}
+	if err := s.record.Resolve(m.UnmetDir, r); err != nil {
 		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 	}
 }

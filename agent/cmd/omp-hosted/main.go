@@ -1,10 +1,11 @@
 // Command omp-hosted runs interactive stock omp sessions so that their journals stay bounded without changing omp:
 // the shell alias `omp='omp-hosted run'` enrolls a terminal session, which then runs as a sequence of stock omp
-// generations on a pty the launcher owns, in a private per-project session store. When the journal grows past
-// 100 MiB the launcher stops the generation at a safe point, has `session-archive place` replace the journal by a
-// verified compaction (the original kept in ~/tmp/backup/omp-agent), and restores the same session on the same
-// terminal with stock `omp --restore`. Every other invocation (print, RPC, subcommands, no terminal, explicit
-// external stores) passes through to stock omp unchanged.
+// generations on a pty the launcher owns, in a private per-project session store. Past 100 MiB the launcher waits
+// for a quiet point, lets stock close the generation, has `session-archive place` replace the stopped journal by a
+// verified compaction (the original kept in ~/tmp/backup/omp-agent) and continues the same session on the same
+// terminal; a busy session is cut only at 200 MiB, and a bound it cannot meet is reported as unmet. Every other
+// invocation (print, RPC, subcommands, no terminal, explicit external stores) passes through to stock omp
+// unchanged, without needing the archiver.
 //
 // Usage:
 //
@@ -54,12 +55,19 @@ const (
 	//
 	// Example: printed for -h and, on stderr, for a wrong command line.
 	usageText = "usage: omp-hosted run [omp arguments...]\n" +
-		"  runs an interactive omp session with its journal kept below 100 MiB; other omp invocations pass through"
+		"  runs an interactive omp session and keeps its journal bounded near 100 MiB at quiet points, reporting an " +
+		"unmet bound when it cannot; other omp invocations pass through"
 
 	// exitUsage is the status of a wrong command line.
 	//
 	// Example: omp-hosted all -h exits 2.
 	exitUsage = 2
+
+	// anyHostedDir is the root, within which every session path lies: classifying with it decides pass-through on
+	// everything but the session store, before the hosted store is known.
+	//
+	// Example: cli.Classify(args, true, anyHostedDir).
+	anyHostedDir = "/"
 )
 
 // main runs the launcher and exits with its status.
@@ -93,8 +101,10 @@ func launch(
 	return code
 }
 
-// runOmp resolves the stock binary and its command line, then hosts the invocation or execs stock omp in place
-// with the arguments unchanged.
+// runOmp resolves the stock binary and execs it in place with the arguments unchanged unless the invocation is an
+// interactive session the launcher can host: a definite pass-through (no terminal, a stock command such as
+// `update`, print/RPC, an external store) never needs the archiver, and a hosted prerequisite that fails (stock
+// help, the archiver, its store) runs stock omp unhosted with a warning instead of failing the user's command.
 //
 // Example: code, err := runOmp(ctx, []string{"--model", "opus"}).
 func runOmp(
@@ -105,32 +115,81 @@ func runOmp(
 	if err != nil {
 		return 1, err
 	}
-	help, err := exec.CommandContext(ctx, stock, "--help").Output()
-	if err != nil {
-		return 1, StockHelpError{Binary: stock, Err: err}
+	help := func() (StockCLI, error) {
+		out, err := exec.CommandContext(ctx, stock, "--help").Output()
+		if err != nil {
+			return StockCLI{}, StockHelpError{Binary: stock, Err: err}
+		}
+		return ParseStockHelp(string(out))
 	}
-	cli, err := ParseStockHelp(string(help))
-	if err != nil {
-		return 1, err
+	plan := planLaunch(args, IsTerminal(os.Stdin, os.Stdout), help, func() (string, string, error) { return hostedStore(ctx) })
+	if plan.Kind == LaunchPassthrough {
+		if plan.Unhosted != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "omp-hosted: running omp unhosted, its journal is not bounded: %v\n", plan.Unhosted)
+		}
+		return 1, syscall.Exec(stock, append([]string{stockName}, args...), os.Environ())
 	}
+	h := Host{Stock: stock, Archive: plan.Archive, CLI: plan.CLI, Args: args, SessionDir: plan.SessionDir}
+	return h.Run(ctx)
+}
+
+// launchPlan is how an invocation runs: hosted with its CLI table, archiver and store, or passed through,
+// with Unhosted naming the hosted prerequisite that failed, if one did.
+//
+// Example: launchPlan{Kind: LaunchPassthrough}.
+type launchPlan struct {
+	Kind       LaunchKind
+	CLI        StockCLI
+	Archive    string
+	SessionDir string
+	Unhosted   error
+}
+
+// planLaunch decides how args run, asking for each hosted prerequisite only when the previous answer still allows
+// hosting: no terminal passes through at once; stock's help classifies commands, print/RPC and the like before
+// the archiver is consulted; the archiver's store decides session paths last.
+//
+// Example: plan := planLaunch(args, true, help, store).
+func planLaunch(
+	args []string,
+	terminal bool,
+	help func() (StockCLI, error),
+	store func() (string, string, error),
+) launchPlan {
+	if !terminal {
+		return launchPlan{Kind: LaunchPassthrough}
+	}
+	cli, err := help()
+	if err != nil {
+		return launchPlan{Kind: LaunchPassthrough, Unhosted: err}
+	}
+	if cli.Classify(args, terminal, anyHostedDir) == LaunchPassthrough {
+		return launchPlan{Kind: LaunchPassthrough}
+	}
+	archive, sessionDir, err := store()
+	if err != nil {
+		return launchPlan{Kind: LaunchPassthrough, Unhosted: err}
+	}
+	return launchPlan{Kind: cli.Classify(args, terminal, sessionDir), CLI: cli, Archive: archive, SessionDir: sessionDir}
+}
+
+// hostedStore finds the archiver and asks it for the current project's hosted session dir.
+//
+// Example: archive, dir, err := hostedStore(ctx).
+func hostedStore(ctx context.Context) (string, string, error) {
 	archive, err := exec.LookPath(archiveName)
 	if err != nil {
-		return 1, err
+		return "", "", err
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
-		return 1, err
+		return "", "", err
 	}
 	out, err := exec.CommandContext(ctx, archive, "hosted-dir", "-cwd", cwd).Output()
 	if err != nil {
-		return 1, err
+		return "", "", err
 	}
-	sessionDir := strings.TrimSpace(string(out))
-	if cli.Classify(args, IsTerminal(os.Stdin, os.Stdout), sessionDir) == LaunchPassthrough {
-		return 1, syscall.Exec(stock, append([]string{stockName}, args...), os.Environ())
-	}
-	h := Host{Stock: stock, Archive: archive, CLI: cli, Args: args, SessionDir: sessionDir}
-	return h.Run(ctx)
+	return archive, strings.TrimSpace(string(out)), nil
 }
 
 // resolveStock returns the real stock omp from PATH, refusing the launcher itself (a PATH entry named omp that is
