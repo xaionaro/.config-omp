@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -187,4 +188,26 @@ func shortDir(t *testing.T) string {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
+}
+
+func TestWrapperPassesAnAlternateAgentRootThroughUnhosted(t *testing.T) {
+	t.Parallel()
+	dir, record := fakeStock(t)
+	calls := filepath.Join(dir, "archive.calls")
+	writeExecutable(t, filepath.Join(dir, "session-archive"), "#!/bin/sh\necho called >> "+calls+"\necho /x\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, wrapperBinary(t), "run", "fix it")
+	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "HOME=" + t.TempDir(), "XDG_RUNTIME_DIR=" + t.TempDir(),
+		"PI_CODING_AGENT_DIR=" + t.TempDir()}
+	ptmx, err := pty.Start(cmd)
+	require.NoError(t, err)
+	defer ptmx.Close()
+	var out strings.Builder
+	_, _ = io.Copy(&out, ptmx)
+	_ = cmd.Wait()
+
+	assert.Equal(t, []string{"fix it"}, recordedArgv(t, record), "stock gets the argv unchanged")
+	assert.Contains(t, out.String(), "running omp unhosted", "the unhosted run is reported, not called bounded")
+	assert.NoFileExists(t, calls, "no hosted store is looked up or written")
 }

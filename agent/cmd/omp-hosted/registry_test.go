@@ -50,3 +50,18 @@ func TestEnrollFollowsThePinnedStockRegistry(t *testing.T) {
 		assert.Equal(t, hosted, ok, "%q", args)
 	}
 }
+
+func TestAnAlternateAgentRootIsNotHosted(t *testing.T) {
+	t.Parallel()
+	getenv := func(name string) string {
+		if name == "PI_CODING_AGENT_DIR" {
+			return "/elsewhere/agent"
+		}
+		return ""
+	}
+
+	_, report, ok := Enroll([]string{"fix it"}, true, getenv)
+
+	assert.False(t, ok, "stock with another agent root never writes the default hosted store")
+	assert.Contains(t, report, "PI_CODING_AGENT_DIR", "the unhosted run names why")
+}

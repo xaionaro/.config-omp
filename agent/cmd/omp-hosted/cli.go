@@ -101,7 +101,7 @@ func reservedTopLevelWord(args []string) bool {
 // invocation through.
 //
 // Example: OMP_PROFILE=work.
-var excludingEnv = []string{"OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_SESSION_DIR"}
+var excludingEnv = []string{"OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_SESSION_DIR", "PI_CODING_AGENT_DIR"}
 
 // Enrollment is an invocation the launcher may host: its runtime options, normalized for successors, and the
 // session it selects, if any.
