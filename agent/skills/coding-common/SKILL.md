@@ -119,7 +119,7 @@ Same concept means the same name everywhere. The same name means the same thing 
 
 ## Inspiration ideas
 
-Consider growth in proportion to its evidence. Build now only for growth that a requirement, committed plan, or measured trend supports. For merely plausible growth, however costly to retrofit, keep later change easy, such as through a clean domain boundary, and build nothing for it now. Consider these techniques when applicable:
+Evaluate designs against a 10–100× increase in the project's capabilities, features, or needs. Choose the best design for that growth up front. Consider these techniques when applicable:
 
 ### Design and APIs
 
