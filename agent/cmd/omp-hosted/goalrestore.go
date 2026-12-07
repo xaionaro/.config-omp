@@ -56,6 +56,36 @@ const (
 	// Example: {"goal":{"status":"budget-limited"}}.
 	goalBudgetLimited = "budget-limited"
 
+	// goalActiveStatus is the goal status stock persists for a running goal.
+	//
+	// Example: {"goal":{"status":"active"}}.
+	goalActiveStatus = "active"
+
+	// customEntry is stock's journal entry type for an extension or session marker that is no message.
+	//
+	// Example: {"type":"custom","customType":"session_exit"}.
+	customEntry = "custom"
+
+	// messageEntry is stock's journal entry type for a conversation message.
+	//
+	// Example: {"type":"message","message":{"role":"assistant"}}.
+	messageEntry = "message"
+
+	// sessionExitType marks stock's own record of a session ending, written by the stopped generation.
+	//
+	// Example: {"type":"custom","customType":"session_exit","data":{"reason":"sigterm"}}.
+	sessionExitType = "session_exit"
+
+	// sessionActivationType marks stock's own record of a session reopening, written by the successor.
+	//
+	// Example: {"type":"custom","customType":"session_activation"}.
+	sessionActivationType = "session_activation"
+
+	// sessionEntry is stock's journal header type; its id is the session ID.
+	//
+	// Example: {"type":"session","version":3,"id":"S"}.
+	sessionEntry = "session"
+
 	// goalActiveMode is stock's journal mode of an active goal (goals/runtime.ts persist "goal").
 	//
 	// Example: {"mode":"goal"}.
@@ -172,6 +202,37 @@ type journalEntry struct {
 			GoalAccounting
 		} `json:"goal"`
 	} `json:"data"`
+	Message struct {
+		Role       string          `json:"role"`
+		StopReason string          `json:"stopReason"`
+		Content    json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+// isGoalMode reports whether e is a mode_change of goalID to mode.
+//
+// Example: if e.isGoalMode(goalPausedMode, intent.GoalID) { it is the startup pause }.
+func (e journalEntry) isGoalMode(
+	mode string,
+	goalID GoalID,
+) bool {
+	return e.Type == modeChangeEntry && e.Mode == mode && e.Data.Goal.ID == goalID
+}
+
+// isStockPassage reports whether e is one of the entries stock itself writes between a signal stop and the
+// successor's startup pause, and nothing else: its session_exit and session_activation markers and the empty
+// aborted assistant reply of the interrupted turn (observed on stock 19.4.8).
+//
+// Example: a pause whose parent chain to the stopped leaf holds only such entries descends from that leaf.
+func (e journalEntry) isStockPassage() bool {
+	switch {
+	case e.Type == customEntry && (e.CustomType == sessionExitType || e.CustomType == sessionActivationType):
+		return true
+	case e.Type == messageEntry:
+		return e.Message.Role == "assistant" && e.Message.StopReason == "aborted" && string(e.Message.Content) == "[]"
+	default:
+		return false
+	}
 }
 
 // scanAfter calls visit for each decodable entry of journal after offset until visit returns true or the file
@@ -191,9 +252,54 @@ func scanAfter[E any](
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return false, err
 	}
-	r := bufio.NewReader(f)
+	return scanEntries(f, visit)
+}
+
+// openJournal opens a journal for an anchored read; the identity check runs on what it returns.
+//
+// Example: f, err := openJournal("/h/p/x.jsonl").
+var openJournal = os.Open
+
+// scanAnchored is scanAfter on the placed file anchor itself, from offset up to end (end < 0: its current end):
+// the opened file must be anchor, so a file installed at the path at any moment proves nothing.
+//
+// Example: found, err := scanAnchored(journal, anchor, offset, -1, visit).
+func scanAnchored[E any](
+	journal string,
+	anchor fileIdentity,
+	offset int64,
+	end int64,
+	visit func(E) bool,
+) (_ bool, _err error) {
+	f, err := openJournal(journal)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _err = errors.Join(_err, f.Close()) }()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if identityOf(info) != anchor {
+		return false, JournalReplacedError{Journal: journal}
+	}
+	if end < 0 {
+		end = info.Size()
+	}
+	return scanEntries(io.NewSectionReader(f, offset, end-offset), visit)
+}
+
+// scanEntries calls visit for each decodable JSON line of r until visit returns true or r ends; it reports whether
+// visit stopped it.
+//
+// Example: found, err := scanEntries(f, visit).
+func scanEntries[E any](
+	r io.Reader,
+	visit func(E) bool,
+) (bool, error) {
+	lines := bufio.NewReader(r)
 	for {
-		line, err := r.ReadBytes('\n')
+		line, err := lines.ReadBytes('\n')
 		var e E
 		if json.Unmarshal(line, &e) == nil && visit(e) {
 			return true, nil
@@ -209,10 +315,11 @@ func scanAfter[E any](
 }
 
 // ResumeRecord finds, after offset (the journal's size when the successor started), the successor's reported
-// resume entry entryID: a mode_change to the goal mode of goalID, not a record that was already there, whose
-// parent chain through the entries written since offset reaches stoppedLeaf, the leaf the predecessor stopped at.
-// The journal must still be the placed file anchor: a rewrite since placement proves nothing. It returns the goal
-// status that record persists (stock persists "budget-limited" for an exhausted budget).
+// resume entry entryID: a mode_change of goalID to the goal mode persisting the status a resume can have (active,
+// or stock's budget-limited gate), written directly on stock's startup pause of that goal, which in turn descends
+// from stoppedLeaf, the leaf the predecessor stopped at, through stock's own passage entries only. It reads the
+// placed file anchor itself: a rewrite or substitute since placement proves nothing. It returns the persisted
+// status.
 //
 // Example: status, ok, err := ResumeRecord(journal, anchor, sizeAtStart, intent.GoalID, resumed.EntryID, leaf).
 func ResumeRecord(
@@ -226,36 +333,39 @@ func ResumeRecord(
 	if entryID == "" || stoppedLeaf == "" {
 		return "", false, nil
 	}
-	info, err := os.Stat(journal)
-	if err != nil {
-		return "", false, err
-	}
-	if identityOf(info) != anchor {
-		return "", false, JournalReplacedError{Journal: journal}
-	}
-	status := ""
-	parents := map[EntryID]EntryID{}
-	found, err := scanAfter(journal, offset, func(e journalEntry) bool {
-		parents[e.ID] = e.ParentID
-		if e.ID != entryID || e.Type != modeChangeEntry || e.Mode != goalActiveMode || e.Data.Goal.ID != goalID {
-			return false
-		}
-		status = e.Data.Goal.Status
-		return true
+	written := map[EntryID]journalEntry{}
+	found, err := scanAnchored(journal, anchor, offset, -1, func(e journalEntry) bool {
+		written[e.ID] = e
+		return e.ID == entryID
 	})
 	if err != nil || !found {
 		return "", false, err
 	}
-	// Walk up from the resume through what the successor wrote; the walk must leave it at the stopped leaf.
-	parent := parents[entryID]
-	for seen := 0; seen < len(parents); seen++ {
-		next, written := parents[parent]
-		if !written {
+	resume := written[entryID]
+	status := resume.Data.Goal.Status
+	if !resume.isGoalMode(goalActiveMode, goalID) || (status != goalActiveStatus && status != goalBudgetLimited) {
+		return "", false, nil
+	}
+	pause, ok := written[resume.ParentID]
+	if !ok || !pause.isGoalMode(goalPausedMode, goalID) {
+		return "", false, nil
+	}
+	// Up from the pause through what the successor wrote: only stock's passage entries, then the stopped leaf.
+	parent := pause.ParentID
+	for range len(written) {
+		e, ok := written[parent]
+		if !ok {
 			break
 		}
-		parent = next
+		if !e.isStockPassage() {
+			return "", false, nil
+		}
+		parent = e.ParentID
 	}
-	return status, parent == stoppedLeaf, nil
+	if parent != stoppedLeaf {
+		return "", false, nil
+	}
+	return status, true, nil
 }
 
 // JournalReplacedError is a journal whose file changed identity after placement, so no record in it can confirm
@@ -273,20 +383,21 @@ func (e JournalReplacedError) Error() string {
 	return strconv.Quote(e.Journal) + " was replaced after placement"
 }
 
-// ContinuationWitnessed reports whether journal holds, after offset, the native goal-continuation message messageID
-// on the branch that grows from the resume entry resumeID: that custom_message, tagged goal-continuation, whose
-// parent chain reaches resumeID.
+// ContinuationWitnessed reports whether the placed file anchor at journal holds, after offset, exactly one native
+// goal-continuation message matching turn on the branch that grows from the resume entry resumeID: a custom_message
+// tagged goal-continuation whose parent chain reaches resumeID. A substitute at the path proves nothing.
 //
-// Example: ok, err := ContinuationWitnessed(journal, sizeAtStart, resumeID, started.EntryID).
+// Example: ok, err := ContinuationWitnessed(journal, anchor, sizeAtStart, resumeID, turn).
 func ContinuationWitnessed(
 	journal string,
+	anchor fileIdentity,
 	offset int64,
 	resumeID EntryID,
 	turn TurnFingerprint,
 ) (bool, error) {
 	branch := map[EntryID]struct{}{}
 	matches := 0
-	_, err := scanAfter(journal, offset, func(e continuationEntry) bool {
+	_, err := scanAnchored(journal, anchor, offset, -1, func(e continuationEntry) bool {
 		_, onBranch := branch[e.ParentID]
 		switch {
 		case e.ID == resumeID && resumeID != "":
@@ -368,39 +479,81 @@ type GoalAccounting struct {
 	TokenBudget     json.Number `json:"tokenBudget,omitempty"`
 }
 
-// AccountingAt returns the accounting of goalID's newest goal mode entry on the branch ending at leaf.
+// StoppedBranch returns the leaf the predecessor actually stopped at and the goal's accounting there, read from the
+// placed file anchor up to end (its size at placement): the journal must be the session sessionID's own (its first
+// stock session header names it), sampled must be on it, and the stopped leaf is the end of the single chain that
+// grew from sampled after the final sample (sampled itself when nothing did). A fork below sampled names no stopped
+// branch. The accounting is that of goalID's newest goal mode entry on the branch ending at the stopped leaf.
 //
-// Example: acc, found, err := AccountingAt(journal, "p", "G").
-func AccountingAt(
+// Example: leaf, acc, err := StoppedBranch(journal, anchor, size, "S", sealed.LeafID, "G").
+func StoppedBranch(
 	journal string,
-	leaf EntryID,
+	anchor fileIdentity,
+	end int64,
+	sessionID SessionID,
+	sampled EntryID,
 	goalID GoalID,
-) (GoalAccounting, bool, error) {
-	type node struct {
-		parent EntryID
-		goal   bool
-		acc    GoalAccounting
+) (EntryID, GoalAccounting, error) {
+	// fail reports that no stopped branch can be armed, and why.
+	fail := func(reason string) (EntryID, GoalAccounting, error) {
+		return "", GoalAccounting{}, StoppedBranchError{Journal: journal, Reason: reason}
 	}
-	nodes := map[EntryID]node{}
-	if _, err := scanAfter(journal, 0, func(e journalEntry) bool {
-		n := node{parent: e.ParentID}
-		if e.Type == modeChangeEntry && (e.Mode == goalActiveMode || e.Mode == goalPausedMode) && e.Data.Goal.ID == goalID {
-			n.goal, n.acc = true, e.Data.Goal.GoalAccounting
+	var header *journalEntry
+	nodes := map[EntryID]journalEntry{}
+	children := map[EntryID][]EntryID{}
+	if _, err := scanAnchored(journal, anchor, 0, end, func(e journalEntry) bool {
+		if e.Type == sessionEntry && header == nil {
+			header = &e
+			return false
 		}
-		nodes[e.ID] = n
+		nodes[e.ID] = e
+		children[e.ParentID] = append(children[e.ParentID], e.ID)
 		return false
 	}); err != nil {
-		return GoalAccounting{}, false, err
+		return "", GoalAccounting{}, err
 	}
-	for id, steps := leaf, 0; id != "" && steps <= len(nodes); steps++ {
-		n, ok := nodes[id]
+	if header == nil || string(header.ID) != string(sessionID) {
+		return fail("the journal is not the session's own")
+	}
+	if _, ok := nodes[sampled]; !ok {
+		return fail("the sampled leaf is not in the journal")
+	}
+	leaf := sampled
+	for range len(nodes) {
+		next := children[leaf]
+		if len(next) == 0 {
+			break
+		}
+		if len(next) > 1 {
+			return fail("the branch forked after the final sample")
+		}
+		leaf = next[0]
+	}
+	id := leaf
+	for range len(nodes) {
+		e, ok := nodes[id]
 		if !ok {
 			break
 		}
-		if n.goal {
-			return n.acc, true, nil
+		if e.isGoalMode(goalActiveMode, goalID) || e.isGoalMode(goalPausedMode, goalID) {
+			return leaf, e.Data.Goal.GoalAccounting, nil
 		}
-		id = n.parent
+		id = e.ParentID
 	}
-	return GoalAccounting{}, false, nil
+	return fail("no accounting of the goal on the stopped branch")
+}
+
+// StoppedBranchError is a stopped journal from which no exact stopped branch and accounting can be armed.
+//
+// Example: StoppedBranchError{Journal: "/h/p/x.jsonl", Reason: "the branch forked after the final sample"}.
+type StoppedBranchError struct {
+	Journal string
+	Reason  string
+}
+
+// Error names the journal and the reason.
+//
+// Example: `no stopped branch in "/h/p/x.jsonl": the branch forked after the final sample`.
+func (e StoppedBranchError) Error() string {
+	return "no stopped branch in " + strconv.Quote(e.Journal) + ": " + e.Reason
 }

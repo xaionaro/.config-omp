@@ -72,14 +72,22 @@ const (
 	ResolvedGoalLeft = unmetrecord.KindGoalLeft
 )
 
-// unmetWarning returns the terminal warning for a wait on id: the goal wording when a native goal is involved.
+// unmetWarning returns the terminal warning for a wait on id: for a busy wait (no reason) the goal or session
+// wording; for any other wait the actual reason no cut can be taken.
 //
-// Example: t.Notice(unmetWarning(id)).
-func unmetWarning(id JournalIdentity) string {
-	if id.GoalID != "" {
+// Example: t.Notice(unmetWarning(id, unmetReasonModeControlDisabled)).
+func unmetWarning(
+	id JournalIdentity,
+	reason string,
+) string {
+	switch {
+	case reason != "":
+		return "This journal is over 100 MiB and has not been archived: " + reason + "."
+	case id.GoalID != "":
 		return unmetGoalWarning
+	default:
+		return unmetBaseWarning
 	}
-	return unmetBaseWarning
 }
 
 // waitReason returns the recorded reason of a busy wait on id.
@@ -103,44 +111,29 @@ func canonicalJournal(journal string) string {
 	return journal
 }
 
-// ContinuationOutcome is what became of the goal after a goal cut.
+// ContinuationOutcome is what became of the goal after a goal cut: the record's own closed set.
 //
 // Example: ContinuationAdmitted.
-type ContinuationOutcome uint8
+type ContinuationOutcome = unmetrecord.Continuation
 
 const (
 	// ContinuationNone is no goal continuation attempted.
 	//
 	// Example: a restart resolution.
-	ContinuationNone ContinuationOutcome = iota
-	// ContinuationAdmitted is the same goal's first native continuation turn started on the resumed branch: the
-	// tagged goal-continuation message journaled and its run started. It claims no provider success.
+	ContinuationNone = unmetrecord.ContinuationNone
+	// ContinuationAdmitted is the same goal's first native continuation turn started on the resumed branch.
 	//
 	// Example: the successor journaled goal-continuation after its resume entry and started that run.
-	ContinuationAdmitted
+	ContinuationAdmitted = unmetrecord.ContinuationAdmitted
 	// ContinuationGated is the same goal resumed into stock's budget gate, with no run claimed.
 	//
 	// Example: a spent token budget.
-	ContinuationGated
+	ContinuationGated = unmetrecord.ContinuationGated
 	// ContinuationFailed is an activation that failed or stayed ambiguous; it is never retried.
 	//
 	// Example: no durable resume record.
-	ContinuationFailed
+	ContinuationFailed = unmetrecord.ContinuationFailed
 )
-
-// continuationNames are the outcomes' record spellings; ContinuationNone is written as nothing.
-//
-// Example: continuationNames[ContinuationGated] is "gated".
-var continuationNames = map[ContinuationOutcome]string{
-	ContinuationNone: "", ContinuationAdmitted: "admitted", ContinuationGated: "gated", ContinuationFailed: "failed",
-}
-
-// String returns c's record spelling.
-//
-// Example: ContinuationAdmitted.String() is "admitted".
-func (c ContinuationOutcome) String() string {
-	return continuationNames[c]
-}
 
 // Resolution is the observed result of an attempt to end a wait.
 //
@@ -154,6 +147,8 @@ type Resolution struct {
 	Continuation ContinuationOutcome
 	// Location is where the archiver kept the original, when it reported one.
 	Location string
+	// Checked is the stopped journal version the attempt acted on; zero when none was checked.
+	Checked unmetrecord.Version
 }
 
 // proves reports whether r establishes the bound: a placed journal within it and, after a goal cut, the goal's
@@ -218,6 +213,18 @@ func (u *UnmetBound) begin(dir string) error {
 	})
 }
 
+// matches reports whether u is the episode of id: the same predecessor generation, canonical journal and session,
+// and, when goal is set (a goal cut), the same goal. A goal-left non-goal cut still matches its original episode.
+//
+// Example: if !s.record.matches(id, r.Goal) { drop the handle }.
+func (u *UnmetBound) matches(
+	id JournalIdentity,
+	goal bool,
+) bool {
+	return u.Identity.Generation == id.Generation && u.Identity.Journal == canonicalJournal(id.Journal) &&
+		u.Identity.SessionID == id.SessionID && (!goal || u.Identity.GoalID == id.GoalID)
+}
+
 // Path returns the record's file in dir.
 //
 // Example: path := u.Path(dir).
@@ -225,48 +232,71 @@ func (u *UnmetBound) Path(dir string) string {
 	return unmetrecord.Path(dir, u.Identity.Journal)
 }
 
-// Grow records the journal's new size and version, the version a cold archival must match to reconcile it.
+// Grow records the journal's new size and version, the version a cold archival must match to reconcile it; a
+// settled record (resolved, or holding a cold result) keeps its own.
 //
 // Example: err := u.Grow(dir, unmetrecord.VersionOf(info)).
 func (u *UnmetBound) Grow(
 	dir string,
 	v unmetrecord.Version,
 ) error {
-	return u.edit(dir, func(r *unmetrecord.Record) {
-		// A committed cold result is its own fact about the file; the host's growth never overwrites it.
-		if strings.HasPrefix(r.Archive, unmetrecord.ColdArchivePrefix) {
-			return
-		}
-		r.CurrentSize, r.Identity.Version = v.Size, v
-	})
+	return u.edit(dir,
+		// The change grows an unsettled record to v.
+		//
+		// Example: run by edit on the freshly loaded record.
+		func(r *unmetrecord.Record) bool {
+			if settled(r) {
+				return false
+			}
+			r.CurrentSize, r.Identity.Version = v.Size, v
+			return true
+		})
 }
 
-// Resolve records an attempt's outcomes; the record resolves only when r proves the bound, and otherwise stays
-// outstanding with the outcomes beside it.
+// Resolve records an attempt's own facts: a newly observed continuation always, and on an unsettled record its
+// archive outcome, the location and placed size it observed and the checked version it acted on. The record
+// resolves only when the attempt, with the continuation the record holds, proves the bound; otherwise it stays
+// outstanding with the facts beside it. A settled record's cold or resolved facts are never rewritten.
 //
 // Example: err := u.Resolve(dir, Resolution{Kind: ResolvedQuiet, Archive: outcome, Size: size, Continuation: c}).
 func (u *UnmetBound) Resolve(
 	dir string,
 	r Resolution,
 ) error {
-	return u.edit(dir, func(rec *unmetrecord.Record) {
-		// Only this attempt's own facts: its archive and continuation results, and a location or size it observed.
-		rec.Archive, rec.Continuation = r.Archive.String(), r.Continuation.String()
-		if r.Location != "" {
-			rec.Location = r.Location
-		}
-		if r.Archive == PlacePlaced {
-			rec.CurrentSize = r.Size
-		}
-		rec.State, rec.Kind = UnmetOutstanding, unmetrecord.KindNone
-		// A resolution kind is a claim: only proof earns it; the archive and continuation facts stay beside it.
-		if r.proves() {
-			rec.State, rec.Kind = UnmetResolved, r.Kind
-		}
-	})
+	return u.edit(dir,
+		// The change writes this attempt's facts and any newly observed continuation.
+		//
+		// Example: run by edit on the freshly loaded record.
+		func(rec *unmetrecord.Record) bool {
+			// An absent observation is no evidence: a continuation already recorded stands.
+			observed := r.Continuation != ContinuationNone && r.Continuation != rec.Continuation
+			if observed {
+				rec.Continuation = r.Continuation
+			}
+			if settled(rec) {
+				return observed
+			}
+			rec.Archive = r.Archive.String()
+			if r.Location != "" {
+				rec.Location = r.Location
+			}
+			if r.Checked != (unmetrecord.Version{}) {
+				rec.Identity.Version, rec.CurrentSize = r.Checked, r.Checked.Size
+			}
+			if r.Archive == PlacePlaced {
+				rec.CurrentSize = r.Size
+			}
+			rec.State, rec.Kind = UnmetOutstanding, unmetrecord.KindNone
+			// A resolution kind is a claim: only proof earns it; the archive and continuation facts stay beside it.
+			r.Continuation = rec.Continuation
+			if r.proves() {
+				rec.State, rec.Kind = UnmetResolved, r.Kind
+			}
+			return true
+		})
 }
 
-// SetReason records a changed reason on the same episode; an unchanged one writes nothing.
+// SetReason records a changed reason on the same unresolved episode; an unchanged one writes nothing.
 //
 // Example: changed, err := u.SetReason(dir, unmetReasonBridge).
 func (u *UnmetBound) SetReason(
@@ -276,41 +306,71 @@ func (u *UnmetBound) SetReason(
 	if u.Reason == reason {
 		return false, nil
 	}
-	return true, u.edit(dir, func(r *unmetrecord.Record) { r.Reason = reason })
+	return true, u.edit(dir,
+		// The change sets the reason of an unresolved record.
+		//
+		// Example: run by edit on the freshly loaded record.
+		func(r *unmetrecord.Record) bool {
+			if r.State == UnmetResolved {
+				return false
+			}
+			r.Reason = reason
+			return true
+		})
 }
 
-// Retire ends the watch without a claim about the bound.
+// Retire ends the watch without a claim about the bound; a settled record keeps its state and facts, since a cold
+// result already says what became of the journal.
 //
 // Example: err := u.Retire(dir, "session switched").
 func (u *UnmetBound) Retire(
 	dir string,
 	reason string,
 ) error {
-	return u.edit(dir, func(r *unmetrecord.Record) { r.State, r.Reason = UnmetRetired, reason })
+	return u.edit(dir,
+		// The change retires an unsettled record.
+		//
+		// Example: run by edit on the freshly loaded record.
+		func(r *unmetrecord.Record) bool {
+			if settled(r) {
+				return false
+			}
+			r.State, r.Reason = UnmetRetired, reason
+			return true
+		})
 }
 
-// edit applies change to the freshly loaded record of this exact episode under the shared lock, and refreshes the
-// handle from it: an operation writes only its own fields, so facts others recorded (a cold result, a location)
-// survive. A replaced or vanished episode is a StaleEpisodeError; a resolved record is never rewritten.
+// settled reports whether r holds facts no host operation may rewrite: it is resolved, or a committed cold
+// archival recorded its result (also while that result leaves the bound outstanding).
 //
-// Example: err := u.edit(dir, func(r *unmetrecord.Record) { r.Reason = reason }).
+// Example: if settled(r) { keep the cold tuple }.
+func settled(r *unmetrecord.Record) bool {
+	return r.State == UnmetResolved || strings.HasPrefix(r.Archive, unmetrecord.ColdArchivePrefix)
+}
+
+// edit applies change to the freshly loaded record of this exact episode under the shared lock and writes it when
+// change reports a write, refreshing the handle from it. The episode is exact only when the record names the
+// handle's episode nonce, predecessor generation, session and goal; anything else is a StaleEpisodeError and
+// writes nothing.
+//
+// Example: err := u.edit(dir, func(r *unmetrecord.Record) bool { r.Reason = reason; return true }).
 func (u *UnmetBound) edit(
 	dir string,
-	change func(*unmetrecord.Record),
+	change func(*unmetrecord.Record) bool,
 ) error {
 	stale := false
 	err := unmetrecord.Update(dir, u.Identity.Journal, func(cur *unmetrecord.Record) *unmetrecord.Record {
-		switch {
-		case cur == nil, cur.Episode != u.Episode:
-			// This episode is gone or was replaced by a later one: the update is stale.
+		if cur == nil || cur.Episode != u.Episode || cur.Identity.Generation != u.Identity.Generation ||
+			cur.Identity.SessionID != u.Identity.SessionID || cur.Identity.GoalID != u.Identity.GoalID {
+			// This episode is gone, was replaced by a later one, or is not this handle's: the update is stale.
 			stale = true
-			return nil
-		case cur.State == UnmetResolved:
-			// Resolved, by the host or by a committed cold archival: never reopened or rewritten.
 			return nil
 		}
 		next := *cur
-		change(&next)
+		if !change(&next) {
+			u.Record = *cur
+			return nil
+		}
 		u.Record = next
 		return &next
 	})

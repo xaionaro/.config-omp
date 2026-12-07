@@ -72,10 +72,12 @@ interface ControlMessage {
 /** The launcher's one-use authorization for one C4 resume (agent/cmd/omp-hosted/goalrestore.go). */
 interface GoalRestoreIntent {
 	token: string;
+	/** The generation the launcher started to run this resume; any other generation refuses it. */
+	successor: number;
 	sessionFile: string;
 	sessionId: string;
 	goalId: string;
-	/** The branch leaf the predecessor stopped at. */
+	/** The branch leaf the predecessor actually stopped at. */
 	stoppedLeaf: string;
 	/** The goal's accounting at the stopped leaf; the startup pause must carry exactly these values. */
 	accounting: GoalAccounting;
@@ -89,6 +91,49 @@ interface JournalEntry {
 	customType?: string;
 	mode?: string;
 	data?: unknown;
+	message?: { role?: unknown; stopReason?: unknown; content?: unknown };
+}
+
+/**
+ * Whether entry is one of the entries stock itself writes between a signal stop and the successor's startup pause,
+ * and nothing else: its session_exit and session_activation markers and the empty aborted assistant reply of the
+ * interrupted turn (observed on stock 19.4.8; agent/cmd/omp-hosted/goalrestore.go isStockPassage).
+ */
+function isStockPassage(entry: JournalEntry): boolean {
+	switch (entry.type) {
+		case "custom":
+			return entry.customType === "session_exit" || entry.customType === "session_activation";
+		case "message": {
+			const m = entry.message;
+			return (
+				m?.role === "assistant" && m.stopReason === "aborted" && Array.isArray(m.content) && m.content.length === 0
+			);
+		}
+		default:
+			return false;
+	}
+}
+
+/**
+ * Whether the branch entry pause descends from stoppedLeaf through stock's passage entries only, with throughLeaf
+ * (the leaf this generation started at) on that chain.
+ */
+function descendsThroughStock(
+	branch: JournalEntry[],
+	pause: JournalEntry,
+	stoppedLeaf: string,
+	throughLeaf: string,
+): boolean {
+	const byId = new Map(branch.map((e) => [e.id, e]));
+	let seenStartup = false;
+	for (let id = pause.parentId ?? undefined; id !== undefined; ) {
+		if (id === throughLeaf) seenStartup = true;
+		if (id === stoppedLeaf) return seenStartup;
+		const entry = byId.get(id);
+		if (!entry || !isStockPassage(entry)) return false;
+		id = entry.parentId ?? undefined;
+	}
+	return false;
 }
 
 /** The goal ID a mode-change entry records, if its data carries one; other entries' data is not inspected. */
@@ -162,10 +207,21 @@ interface GoalAccounting {
 	tokenBudget?: number;
 }
 
-/** The accounting a goal mode entry records. */
-function accountingOf(entry: JournalEntry): GoalAccounting {
-	const goal = (entry.data as { goal?: GoalAccounting } | undefined)?.goal;
+/** The accounting a goal (as a mode entry's data or a goal_updated event carries it) records. */
+function accountingOf(goal: GoalAccounting | undefined): GoalAccounting {
 	return { tokensUsed: goal?.tokensUsed, timeUsedSeconds: goal?.timeUsedSeconds, tokenBudget: goal?.tokenBudget };
+}
+
+/** The goal a mode entry's data records. */
+function goalOf(entry: JournalEntry): (GoalAccounting & { id?: unknown; status?: unknown }) | undefined {
+	return (entry.data as { goal?: GoalAccounting & { id?: unknown; status?: unknown } } | undefined)?.goal;
+}
+
+/** This generation's view of its session at its first session_start: the branch leaf and the active goal there. */
+interface StartupSnapshot {
+	leaf: string;
+	goalId: string;
+	accounting: GoalAccounting;
 }
 
 /** Whether two accountings are the same values. */
@@ -173,10 +229,11 @@ function sameAccounting(a: GoalAccounting, b: GoalAccounting): boolean {
 	return a.tokensUsed === b.tokensUsed && a.timeUsedSeconds === b.timeUsedSeconds && a.tokenBudget === b.tokenBudget;
 }
 
-/** A watched native continuation: the resume's token, when watching began, the fresh tagged messages the run's
- * context holds for its next turn, and whether that turn is open. */
+/** A watched native continuation: the resume's token and goal, when watching began, the fresh tagged messages the
+ * run's context holds for its next turn, and whether that turn is open. */
 interface TurnWatch {
 	token: string;
+	goalId: string;
 	since: number;
 	candidates: TurnFingerprint[];
 	turnOpen: boolean;
@@ -216,8 +273,14 @@ export default function ompHosted(pi: HostedAPI): void {
 	/** The armed C4 intent, consumed by its single use; resolves the command's wait for it. */
 	let armed: GoalRestoreIntent | undefined;
 	let consumed = false;
-	/** The branch leaf at this generation's first session_start, before stock's own startup reconciliation. */
-	let startupLeaf: string | undefined;
+	/** The session at this generation's first session_start, before stock's own startup reconciliation. */
+	let startup: StartupSnapshot | undefined;
+	/** Stock's native startup pause of the startup goal: the paused mode entry its first goal_updated announced. */
+	let startupPause: string | undefined;
+	/** A switch, or a goal change other than that one pause, voids the startup provenance for good. */
+	let provenanceLost = false;
+	/** This extension's own resume is running; its goal_updated is not a foreign change. */
+	let resuming = false;
 	let started = false;
 	let onArm: ((intent: GoalRestoreIntent) => void) | undefined;
 	/** Ends the wait for an intent when the launcher's connection closes. */
@@ -310,10 +373,18 @@ export default function ompHosted(pi: HostedAPI): void {
 		ctx = c;
 		if (!started) {
 			started = true;
-			startupLeaf = c.sessionManager.getBranch().at(-1)?.id;
+			const branch = c.sessionManager.getBranch();
+			const record = latestGoalRecord(c);
+			const goal = record && goalOf(record);
+			const leaf = branch.at(-1)?.id;
+			if (leaf !== undefined && record?.mode === "goal" && goal?.status === "active" && typeof goal.id === "string") {
+				startup = { leaf, goalId: goal.id, accounting: accountingOf(goal) };
+			}
 		} else {
-			// A session switch ends any watch: its turn would be another session's.
+			// A session switch ends any watch and any startup provenance: its turn or pause would be another session's.
 			watching = undefined;
+			provenanceLost = true;
+			startupPause = undefined;
 		}
 		if (!socket) connect();
 		// The journal's identity as observed now, live; a journal not yet written has none.
@@ -337,10 +408,45 @@ export default function ompHosted(pi: HostedAPI): void {
 		};
 
 	/**
-	 * Resumes the armed goal once: the intent must match this session's journal, ID and newest paused goal record,
-	 * and it is consumed whatever happens. After stock's resume the command waits for the launcher to confirm the
-	 * durable record in the exact journal; without that confirmation it shuts the generation down instead of letting
-	 * an unconfirmed activation run.
+	 * Records stock's native startup pause, the first goal_updated after startup: the startup goal, now paused with
+	 * its accounting unchanged, whose paused mode entry is the branch leaf. Any other goal change before the resume
+	 * voids that provenance; after a confirmed resume, a change away from the active resumed goal ends the watch for
+	 * its continuation. The extension's own resume is neither.
+	 */
+	const goalUpdated = (event: unknown, c: HostedContext): void => {
+		if (resuming) return;
+		const goal = (event as { goal?: (GoalAccounting & { id?: unknown; status?: unknown }) | null } | undefined)?.goal;
+		if (watching) {
+			if (goal?.id !== watching.goalId || goal.status !== "active") watching = undefined;
+			return;
+		}
+		if (consumed) return;
+		if (!startup || provenanceLost || startupPause !== undefined) {
+			provenanceLost = true;
+			startupPause = undefined;
+			return;
+		}
+		const record = latestGoalRecord(c);
+		const branch = c.sessionManager.getBranch();
+		const pause =
+			goal?.id === startup.goalId &&
+			goal.status === "paused" &&
+			sameAccounting(accountingOf(goal), startup.accounting) &&
+			record?.mode === GOAL_PAUSED_MODE &&
+			branch.at(-1)?.id === record.id &&
+			goalIdOf(record) === startup.goalId &&
+			sameAccounting(accountingOf(goalOf(record)), startup.accounting);
+		if (pause) startupPause = record.id;
+		else provenanceLost = true;
+	};
+
+	/**
+	 * Resumes the armed goal once: the intent must be for this generation and match this session's journal and ID,
+	 * the startup snapshot's active goal and accounting, and stock's native startup pause of it, still the current
+	 * native state and branch leaf, descending from the intent's stopped leaf through stock's own passage entries.
+	 * It is consumed whatever happens. After stock's resume the command waits for the launcher to confirm the durable
+	 * record in the exact journal; without that confirmation it shuts the generation down instead of letting an
+	 * unconfirmed activation run.
 	 */
 	const goalRestore = async (_args: string, c: HostedCommandContext): Promise<void> => {
 		ctx = c;
@@ -360,21 +466,21 @@ export default function ompHosted(pi: HostedAPI): void {
 			return;
 		}
 		await c.waitForIdle();
-		// Stock's native startup pause: the paused record of this goal directly on the stopped leaf, which this
-		// generation started at, now the branch leaf, with the stopped accounting unchanged.
 		const record = latestGoalRecord(c);
 		const branch = c.sessionManager.getBranch();
 		const matches =
+			intent.successor === GENERATION &&
 			intent.sessionFile === c.sessionManager.getSessionFile() &&
 			intent.sessionId === c.sessionManager.getSessionId() &&
-			startupLeaf === intent.stoppedLeaf &&
+			startup !== undefined &&
+			!provenanceLost &&
+			startup.goalId === intent.goalId &&
+			sameAccounting(startup.accounting, intent.accounting) &&
 			record !== undefined &&
-			record.mode === GOAL_PAUSED_MODE &&
-			record.parentId === intent.stoppedLeaf &&
+			record.id === startupPause &&
 			branch.at(-1)?.id === record.id &&
-			goalIdOf(record) === intent.goalId &&
-			sameAccounting(accountingOf(record), intent.accounting) &&
-			c.sessionModes !== undefined;
+			descendsThroughStock(branch, record, intent.stoppedLeaf, startup.leaf) &&
+			c.sessionModes?.getState().goal.status === "paused";
 		if (!matches || !c.sessionModes) {
 			send({ op: "resumed", token: intent.token, ok: false, reason: "intent does not match the paused goal" });
 			c.shutdown();
@@ -384,7 +490,13 @@ export default function ompHosted(pi: HostedAPI): void {
 		onConfirm = confirmation.resolve;
 		if (disconnected) confirmation.resolve(false);
 		const confirmed = confirmation.promise;
-		const result = await c.sessionModes.set({ mode: "goal", action: "resume" });
+		resuming = true;
+		let result: { ok: boolean; changed?: boolean };
+		try {
+			result = await c.sessionModes.set({ mode: "goal", action: "resume" });
+		} finally {
+			resuming = false;
+		}
 		const resume = latestGoalRecord(c);
 		// Only a change that wrote this goal's active record on the startup pause is the resume.
 		const resumed =
@@ -405,14 +517,14 @@ export default function ompHosted(pi: HostedAPI): void {
 			c.shutdown();
 			return;
 		}
-		watching = { token: intent.token, since: Date.now(), candidates: [], turnOpen: false };
+		watching = { token: intent.token, goalId: intent.goalId, since: Date.now(), candidates: [], turnOpen: false };
 	};
 
 	/**
 	 * Admits the first native continuation turn after a confirmed resume: a fresh tagged goal-continuation message
-	 * that the run's context before the turn carries and that the open turn then takes as its actual input, matched by
-	 * stock's message timestamp and text. A run start, a tag outside a turn, a historical tag or another message's
-	 * text is not that turn; what a turn or run leaves unpaired is dropped at its end.
+	 * that the run's context before the turn carries and that the first open turn then takes as its actual input,
+	 * matched by stock's message timestamp and text. A run start, a tag outside a turn, a historical tag, another
+	 * message's text or a later turn is not that turn: the watch ends with the first turn that opened.
 	 */
 	const contextSeen = (event: unknown): void => {
 		const w = watching;
@@ -428,8 +540,12 @@ export default function ompHosted(pi: HostedAPI): void {
 	};
 	const turnOrRunEnded = (): void => {
 		if (!watching) return;
+		if (watching.turnOpen) {
+			// The first native turn ended without the paired tagged input; no later turn is that continuation.
+			watching = undefined;
+			return;
+		}
 		watching.candidates = [];
-		watching.turnOpen = false;
 	};
 	const turnInput = (event: unknown): void => {
 		const w = watching;
@@ -458,6 +574,7 @@ export default function ompHosted(pi: HostedAPI): void {
 	pi.on("session_start", hello);
 	pi.on("session_switch", hello);
 	for (const event of CHANGE_EVENTS) pi.on(event, changed);
+	pi.on("goal_updated", goalUpdated);
 	pi.on("auto_compaction_start", compaction(true));
 	pi.on("session_before_compact", compaction(true));
 	pi.on("auto_compaction_end", compaction(false));

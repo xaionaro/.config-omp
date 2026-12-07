@@ -1,5 +1,7 @@
 // C4 component check of the hosted extension over its real control socket (no stock, no provider).
 // Usage: node --experimental-strip-types c4.mjs <scenario>; exits nonzero when the scenario's expectation fails.
+// Standard positive fixture: the startup snapshot is active goal g at stopped leaf p; stock's native startup pause
+// (goal_updated active→paused, counters unchanged) writes q directly on p; the one-use arm names successor 2.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -32,14 +34,41 @@ extension({
 	},
 });
 const accounting = { tokensUsed: 10, timeUsedSeconds: 2, tokenBudget: 100 };
+const goal = (status, acc = accounting, id = "g") => ({ id, status, ...acc });
 const mode = (id, parentId, status, acc = accounting) => ({
 	type: "mode_change",
 	id,
 	parentId,
 	mode: status === "paused" ? "goal_paused" : "goal",
-	data: { goal: { id: "g", status, ...acc } },
+	data: { goal: goal(status, acc) },
 });
-const branch = [mode("p", null, "active")];
+// Stock's own entries between a signal stop and the successor's startup pause (E2E-1, real stock 19.4.8).
+const exit = { type: "custom", customType: "session_exit", id: "exit", parentId: "p" };
+const abort = {
+	type: "message",
+	id: "abort",
+	parentId: "exit",
+	message: { role: "assistant", content: [], stopReason: "aborted" },
+};
+const activation = { type: "custom", customType: "session_activation", id: "act", parentId: "abort" };
+const foreign = { type: "message", id: "abort", parentId: "exit", message: { role: "user", content: "hi" } };
+
+const startupAccounting = scenario === "startup-other-accounting" ? { ...accounting, tokensUsed: 11 } : accounting;
+const branch = [mode("p", null, "active", startupAccounting)];
+let stoppedLeaf = "p";
+switch (scenario) {
+	case "e2e-chain":
+		branch.push(exit, abort, activation);
+		break;
+	case "e2e-abort-leaf":
+		branch.push(exit, abort, activation);
+		stoppedLeaf = "abort";
+		break;
+	case "e2e-foreign":
+		branch.push(exit, foreign, activation);
+		break;
+}
+let nativeStatus = "active";
 const context = {
 	sessionManager: { getSessionFile: () => "/h/p/j", getSessionId: () => "S", getBranch: () => branch },
 	hasPendingMessages: () => false,
@@ -50,10 +79,12 @@ const context = {
 	shutdown() {},
 	ui: { notify() {} },
 	sessionModes: {
-		getState: () => ({ goal: { status: "active" } }),
+		getState: () => ({ goal: { status: nativeStatus } }),
 		set: async () => {
 			mutations++;
 			branch.push(mode("r", branch.at(-1).id, "active"));
+			nativeStatus = "active";
+			emit("goal_updated", { goal: goal("active") });
 			return { ok: true, changed: true };
 		},
 	},
@@ -92,26 +123,53 @@ const tag = (timestamp, content = "continue the goal") => ({
 	timestamp,
 });
 const digest = (content) => createHash("sha256").update(content).digest("hex");
+/** Stock's first native turn carrying the tag as its actual input. */
+const nativeTurn = (now) => {
+	emit("agent_start");
+	emit("context", { messages: [tag(now)] });
+	emit("turn_start", { turnIndex: 0, timestamp: now });
+	emit("message_start", { message: tag(now) });
+};
 
+const refused = new Set([
+	"wrong-accounting",
+	"wrong-parent",
+	"startup-other-accounting",
+	"no-native-pause",
+	"wrong-successor",
+	"native-active",
+	"switch",
+	"e2e-foreign",
+]);
 try {
 	await read("hello");
-	const pauseParent = scenario === "wrong-parent" ? "elsewhere" : "p";
+	// Stock's startup pause: the paused mode entry on the stopped branch, then its native goal_updated.
+	const pauseParent = scenario === "wrong-parent" ? "elsewhere" : branch.at(-1).id;
 	const pauseAccounting = scenario === "wrong-accounting" ? { ...accounting, tokensUsed: 11 } : accounting;
 	branch.push(mode("q", pauseParent, "paused", pauseAccounting));
+	nativeStatus = "paused";
+	if (scenario !== "no-native-pause") emit("goal_updated", { goal: goal("paused", pauseAccounting) });
+	if (scenario === "native-active") nativeStatus = "active";
+	if (scenario === "switch") {
+		emit("session_switch");
+		emit("goal_updated", { goal: goal("paused", pauseAccounting) });
+	}
+	const successor = scenario === "wrong-successor" ? 3 : 2;
 	send({
 		op: "arm",
-		intent: { token: "x", sessionFile: "/h/p/j", sessionId: "S", goalId: "g", stoppedLeaf: "p", accounting },
+		intent: { token: "x", successor, sessionFile: "/h/p/j", sessionId: "S", goalId: "g", stoppedLeaf, accounting },
 	});
 	const running = run("", context);
 	const reply = await read("resumed");
 	send({ op: "confirm", token: "x", ok: true });
 	await running;
-	if (scenario === "wrong-accounting" || scenario === "wrong-parent") {
-		assert.equal(mutations, 0, "the resume mutated a goal whose stopped state does not match");
+	if (refused.has(scenario)) {
+		assert.equal(mutations, 0, "the resume mutated a goal without the exact stopped state and native pause");
 		assert.equal(reply.ok, false);
 	} else {
 		assert.equal(reply.ok, true);
 		assert.equal(mutations, 1);
+		assert.equal(reply.entryId, "r");
 		const now = Date.now() + 1000;
 		switch (scenario) {
 			case "orphan": {
@@ -138,15 +196,39 @@ try {
 				assert.deepEqual(await reportsUntilStatus(), [], "equal text at another timestamp is another message");
 				break;
 			}
-			case "admitted": {
+			case "later-turn": {
 				emit("agent_start");
-				emit("context", { messages: [tag(now)] });
+				emit("context", { messages: [] });
 				emit("turn_start", { turnIndex: 0, timestamp: now });
-				emit("message_start", { message: tag(now) });
+				emit("message_start", { message: { role: "user", content: "hi", timestamp: now } });
+				emit("turn_end");
+				emit("context", { messages: [tag(now + 2)] });
+				emit("turn_start", { turnIndex: 1, timestamp: now + 2 });
+				emit("message_start", { message: tag(now + 2) });
+				assert.deepEqual(await reportsUntilStatus(), [], "a tag in a later turn is not the first native turn");
+				break;
+			}
+			case "goal-changed": {
+				emit("goal_updated", { goal: goal("complete") });
+				nativeTurn(now);
+				assert.deepEqual(await reportsUntilStatus(), [], "a turn after the goal changed is not its continuation");
+				break;
+			}
+			case "admitted":
+			case "e2e-chain":
+			case "e2e-abort-leaf": {
+				nativeTurn(now);
 				const seen = await reportsUntilStatus();
 				assert.equal(seen.length, 1, "the paired tagged input admits once");
 				assert.equal(seen[0].timestamp, now);
 				assert.equal(seen[0].digest, digest("continue the goal"));
+				// The intent is one-use: a second arm and run cannot mutate again.
+				send({
+					op: "arm",
+					intent: { token: "y", successor: 2, sessionFile: "/h/p/j", sessionId: "S", goalId: "g", stoppedLeaf, accounting },
+				});
+				await run("", context);
+				assert.equal(mutations, 1, "a second arm resumed again");
 				break;
 			}
 			default:

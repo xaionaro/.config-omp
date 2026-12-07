@@ -98,8 +98,7 @@ func TestSWRRow1BridgeHealthAndOrderedExit(t *testing.T) {
 		writeExecutable(t, r.m.Host.Archive, "#!/bin/sh\n[ \"$1\" = place ] && echo \"$*\" >> "+marker+"\nexec "+unchangedArchive(t, t.TempDir())+
 			" \"$@\"\n")
 		other := filepath.Join(r.dir, "switched.jsonl")
-		require.NoError(t, os.WriteFile(other, nil, 0o600))
-		require.NoError(t, os.Truncate(other, maintenanceSize+1))
+		writeJournal(t, other, "T", maintenanceSize+1)
 		for _, f := range frames(r, other) {
 			r.m.Control.events <- f
 		}
@@ -129,7 +128,7 @@ func TestSWRRow1BridgeHealthAndOrderedExit(t *testing.T) {
 			return []ControlMessage{
 				{Op: OpClosed, Conn: r.s.conn - 1}, // an older stream's EOF proves nothing
 				{Op: OpHello, Generation: 1, Conn: r.s.conn, SessionFile: other, SessionID: "T", FileID: fileID(t, other)},
-				{Op: OpClosed, Conn: r.s.conn},
+				{Op: OpClosed, Conn: r.s.conn, CleanEOF: true},
 			}
 		})
 		assert.True(t, placed)
@@ -245,19 +244,21 @@ func TestSWRRow1AMissingHelloIsReportedAndTheSessionRunsOn(t *testing.T) {
 func TestSWRRow3AccountingIsReadOnTheStoppedBranch(t *testing.T) {
 	t.Parallel()
 	journal := journalWith(t,
+		`{"type":"session","version":3,"id":"S"}`,
 		`{"type":"mode_change","id":"g0","parentId":null,"mode":"goal","data":{"goal":{"id":"G","status":"active","tokensUsed":5}}}`,
 		`{"type":"mode_change","id":"a","parentId":"g0","mode":"goal","data":{"goal":{"id":"G","status":"active","tokensUsed":10,"timeUsedSeconds":2.5,"tokenBudget":100}}}`,
 		`{"type":"mode_change","id":"b","parentId":"g0","mode":"goal","data":{"goal":{"id":"G","status":"active","tokensUsed":99}}}`,
 		`{"type":"message","id":"x","parentId":"a","message":{"role":"user"}}`,
 	)
 
-	acc, found, err := AccountingAt(journal, "x", "G")
+	info, err := os.Stat(journal)
+	require.NoError(t, err)
+	leaf, acc, err := StoppedBranch(journal, identityOf(info), info.Size(), "S", "x", "G")
 
 	require.NoError(t, err)
-	require.True(t, found)
+	assert.Equal(t, EntryID("x"), leaf)
 	assert.Equal(t, GoalAccounting{TokensUsed: "10", TimeUsedSeconds: "2.5", TokenBudget: "100"}, acc,
 		"the stopped branch's newest record, not a sibling's or the latest line")
-	_, found, err = AccountingAt(journal, "x", "other")
-	require.NoError(t, err)
-	assert.False(t, found, "another goal has no accounting here")
+	_, _, err = StoppedBranch(journal, identityOf(info), info.Size(), "S", "x", "other")
+	assert.ErrorAs(t, err, &StoppedBranchError{}, "another goal has no accounting here")
 }

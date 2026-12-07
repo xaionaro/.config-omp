@@ -78,7 +78,11 @@ func (a Archiver) archiveUnusedGroup(
 		logSkip(ctx, fmt.Sprint(g.Members), why)
 		return nil
 	}
-	journals := a.checkedJournals(ctx, g, facts)
+	// A dry run commits nothing, so it reads no episode; an actual move captures them before the final guard.
+	var journals map[string]unmetrecord.ColdOutcome
+	if !a.DryRun {
+		journals = a.checkedJournals(ctx, g, facts)
+	}
 	why, err := a.groupBlocker(ctx, g, entries, facts)
 	switch {
 	case err != nil:

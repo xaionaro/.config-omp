@@ -344,52 +344,62 @@ type blockProjection struct {
 
 // project reads block, an object, with encoding/json's field rules for a struct with string fields type and name:
 // keys match case-insensitively, the last duplicate wins, null leaves a field as it was, and any other value
-// type fails the block.
+// type fails the block. The borrowed walk covers the common block; wherever the parser refuses one (an escaped key,
+// a lone-surrogate escape it cannot unescape, a wrongly typed field), the standard decoder decides it, so the
+// parser's narrower escape rules never veto or excuse what encoding/json would decode.
 //
 // Example: err := p.project(block).
 func (p *blockProjection) project(block []byte) error {
 	p.typeOK, p.nameOK = false, false
-	escapedKey := false
-	err := jsonparser.ObjectEach(block, func(key []byte, value []byte, kind jsonparser.ValueType, _ int) error {
-		if bytes.IndexByte(key, '\\') >= 0 {
-			// An escaped key is rare: this block is decoded the standard way instead.
-			escapedKey = true
-			return errEscapedKey
-		}
-		var field *bool
-		var want string
-		switch {
-		case bytes.EqualFold(key, []byte("type")):
-			field, want = &p.typeOK, contentToolCall
-		case bytes.EqualFold(key, []byte("name")):
-			field, want = &p.nameOK, evalToolName
-		default:
-			return nil
-		}
-		switch kind {
-		case jsonparser.Null:
-			return nil
-		case jsonparser.String:
-			text, err := jsonparser.Unescape(value, p.scratch[:])
-			if err != nil {
-				return err
+	err := jsonparser.ObjectEach(block,
+		// projectField reads one field into the projection; an error hands the whole block to the standard decoder.
+		//
+		// Example: the "name" field "eval" sets nameOK.
+		func(key []byte, value []byte, kind jsonparser.ValueType, _ int) error {
+			if bytes.IndexByte(key, '\\') >= 0 {
+				return EscapedKeyError{}
 			}
-			*field = string(text) == want
-			return nil
-		default:
-			return BlockShapeError{Kind: kind.String()}
-		}
-	})
-	if escapedKey {
+			var field *bool
+			var want string
+			switch {
+			case bytes.EqualFold(key, []byte("type")):
+				field, want = &p.typeOK, contentToolCall
+			case bytes.EqualFold(key, []byte("name")):
+				field, want = &p.nameOK, evalToolName
+			default:
+				return nil
+			}
+			switch kind {
+			case jsonparser.Null:
+				return nil
+			case jsonparser.String:
+				text, err := jsonparser.Unescape(value, p.scratch[:])
+				if err != nil {
+					return err
+				}
+				*field = string(text) == want
+				return nil
+			default:
+				return BlockShapeError{Kind: kind.String()}
+			}
+		})
+	if err != nil {
 		return p.projectStd(block)
 	}
-	return err
+	return nil
 }
 
-// errEscapedKey stops a borrowed object walk at an escaped key.
+// EscapedKeyError stops a borrowed object walk at an escaped key, which only the standard decoder matches exactly.
 //
-// Example: return errEscapedKey.
-var errEscapedKey = errors.New("escaped key")
+// Example: return EscapedKeyError{}.
+type EscapedKeyError struct{}
+
+// Error says what stopped the walk.
+//
+// Example: "an escaped object key".
+func (EscapedKeyError) Error() string {
+	return "an escaped object key"
+}
 
 // projectStd decodes block with encoding/json itself, for the keys the borrowed path does not read.
 //

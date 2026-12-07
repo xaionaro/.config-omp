@@ -129,6 +129,46 @@ type PlaceResult struct {
 	// Published reports that the candidate was renamed over the journal: from then on the original is only in Backup.
 	// A placed outcome also needs the directory sync; published without it is not proven durable.
 	Published bool `json:"published"`
+	// Refusal, on a not-compactable receipt only, tells a structurally irreducible journal from one whose candidate
+	// the verifier refused.
+	Refusal Refusal `json:"refusal,omitempty"`
+}
+
+// Refusal is why a not-compactable placement kept the original: a closed set, written as its wire name; the zero
+// Refusal is none and is omitted.
+//
+// Example: refusalRejected.
+type Refusal uint8
+
+const (
+	// refusalNone is no refusal: the placement placed, conflicted or failed.
+	//
+	// Example: a placed receipt.
+	refusalNone Refusal = iota
+	// refusalIrreducible is a journal with no viable candidate within the bound.
+	//
+	// Example: a journal without a summarized compaction.
+	refusalIrreducible
+	// refusalRejected is a candidate the verifier's completed verdict refused.
+	//
+	// Example: stock resumes the candidate into a different state.
+	refusalRejected
+)
+
+// refusalNames are the wire names of Refusal values, which omp-hosted reads.
+//
+// Example: refusalNames[refusalRejected] is "rejected".
+var refusalNames = map[Refusal]string{refusalNone: "", refusalIrreducible: "irreducible", refusalRejected: "rejected"}
+
+// MarshalText writes the refusal's wire name; a value outside the set is an UnknownValueError.
+//
+// Example: json.Marshal(refusalIrreducible) is `"irreducible"`.
+func (r Refusal) MarshalText() ([]byte, error) {
+	name, ok := refusalNames[r]
+	if !ok {
+		return nil, UnknownValueError{Kind: refusalEnum, Value: int(r)}
+	}
+	return []byte(name), nil
 }
 
 // StoppedVersion is the journal version a caller observed after stopping its writer: Place acts only on that
@@ -173,6 +213,11 @@ func (a Archiver) Place(
 ) (PlaceResult, error) {
 	res, err := a.place(ctx, path, expect, sessionID)
 	res.Path, res.Session, res.Checked = path, sessionID, expect.String()
+	if err != nil {
+		// An operational failure is never a placed, refused or conflicting receipt; Published, Backup and Result
+		// still say what was observed.
+		res.Outcome, res.Unchanged, res.Refusal = placeFailed, false, refusalNone
+	}
 	return res, err
 }
 
@@ -307,24 +352,33 @@ func (a Archiver) publishPlacement(
 		res.Outcome, res.Reason = placeConflict, why
 		return res, err
 	}
-	structural := rejection != ""
-	if !structural {
-		rejection, err = a.Verifier.Verify(ctx, t.Entry.Path, candidate)
+	if rejection != "" {
+		return a.refusePlacement(ctx, t, candidate, res, rejection, refusalIrreducible)
 	}
+	// The candidate is prepared, and its identity taken, before verification: the verdict, the final guards and the
+	// publication all concern that one staged file.
+	if err := os.Chtimes(candidate, time.Time{}, t.Entry.Version.ModTime()); err != nil {
+		removeJoin(&err, candidate)
+		return res, err
+	}
+	staged, err := statVersion(candidate)
+	if err != nil {
+		removeJoin(&err, candidate)
+		return res, err
+	}
+	rejection, err = a.Verifier.Verify(ctx, t.Entry.Path, candidate)
 	if err != nil {
 		// An operational failure (transport, wait, cleanup) proves nothing about the journal: no receipt.
 		removeJoin(&err, candidate)
 		return res, err
 	}
 	if rejection != "" {
-		return a.refusePlacement(ctx, t, candidate, res, rejection, structural)
+		return a.refusePlacement(ctx, t, candidate, res, rejection, refusalRejected)
 	}
-	// The candidate is prepared, and its identity taken, before the final guards: nothing changes it after them.
-	if err := os.Chtimes(candidate, time.Time{}, t.Entry.Version.ModTime()); err != nil {
-		removeJoin(&err, candidate)
-		return res, err
+	verified, err := statVersion(candidate)
+	if err == nil && recordVersion(verified) != recordVersion(staged) {
+		err = CandidateChangedError{Path: candidate}
 	}
-	staged, err := statVersion(candidate)
 	if err != nil {
 		removeJoin(&err, candidate)
 		return res, err
@@ -338,8 +392,9 @@ func (a Archiver) publishPlacement(
 		removeJoin(&err, candidate)
 		return res, err
 	}
-	res.Published = true
-	if err := syncDir(filepath.Dir(t.Entry.Path)); err != nil {
+	// The rename moved the staged inode itself to the path: that is the observed result, durable or not.
+	res.Published, res.Result, res.Size = true, recordVersion(staged).String(), staged.Size
+	if err := a.Mover.FS.SyncDir(filepath.Dir(t.Entry.Path)); err != nil {
 		return res, err
 	}
 	// The named result is the staged candidate itself, not whatever a later stat at the path finds.
@@ -351,8 +406,7 @@ func (a Archiver) publishPlacement(
 	if recordVersion(now) != recordVersion(staged) {
 		return res, PlacedIdentityError{Path: t.Entry.Path}
 	}
-	res.Size, res.Preferred = staged.Size, staged.Size < compactLimit
-	res.Result = recordVersion(staged).String()
+	res.Preferred = staged.Size < compactLimit
 	res.Outcome = placePlaced
 	logger.Infof(ctx, "placed %s (%d -> %d bytes), original at %s", t.Entry.Path, t.Entry.Version.Size, res.Size, backup)
 	return res, nil
@@ -439,10 +493,10 @@ func (a Archiver) refusePlacement(
 	candidate string,
 	res PlaceResult,
 	rejection Reason,
-	structural bool,
+	refusal Refusal,
 ) (PlaceResult, error) {
 	res.Outcome, res.Reason = placeNotCompactable, rejection
-	if !structural {
+	if refusal == refusalRejected {
 		res.Reason = Reason("the verifier refused the candidate: " + string(rejection))
 	}
 	if err := os.Remove(candidate); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -456,7 +510,7 @@ func (a Archiver) refusePlacement(
 		res.Outcome, res.Reason = placeConflict, why
 		return res, nil
 	}
-	res.Unchanged = true
+	res.Unchanged, res.Refusal = true, refusal
 	return res, nil
 }
 
@@ -499,4 +553,19 @@ type PlacedIdentityError struct {
 // Example: `"/h/p/x.jsonl" is not the candidate placed there`.
 func (e PlacedIdentityError) Error() string {
 	return strconv.Quote(e.Path) + " is not the candidate placed there"
+}
+
+// CandidateChangedError is a staged placement candidate whose identity changed while it was verified: the verdict
+// concerned another file, so nothing is published.
+//
+// Example: CandidateChangedError{Path: "/h/p/.x.jsonl.session-archive-1.tmp"}.
+type CandidateChangedError struct {
+	Path string
+}
+
+// Error names the candidate.
+//
+// Example: `the candidate "/h/p/.x.tmp" changed during verification`.
+func (e CandidateChangedError) Error() string {
+	return "the candidate " + strconv.Quote(e.Path) + " changed during verification"
 }

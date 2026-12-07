@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -219,6 +220,9 @@ type ControlMessage struct {
 	// FileID is the journal's "dev:ino" as the extension observed it when reporting a Hello; absent before the file
 	// exists.
 	FileID string `json:"fileId,omitempty"`
+	// CleanEOF marks an OpClosed whose stream reached its own end in order; a read error, an overlong frame or a
+	// replaced connection leaves it false. Never sent.
+	CleanEOF bool `json:"-"`
 	// Conn is the host-side epoch of the connection a received message came on; never sent.
 	Conn StreamEpoch `json:"-"`
 }
@@ -314,12 +318,17 @@ func (c *Control) read(
 			return
 		}
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, net.ErrClosed) {
-		logger.Warnf(ctx, "omp-hosted: control channel: %v", err)
+	// Only the peer's own end of the stream is a clean EOF: an overlong frame, another read error or the host
+	// closing a replaced connection is not. A peer that exits with host requests still unread ends in a reset; on a
+	// unix stream its frames were all read before the reset, so that too is its own end.
+	scanErr := scanner.Err()
+	clean := scanErr == nil || errors.Is(scanErr, syscall.ECONNRESET)
+	if !clean && !errors.Is(scanErr, net.ErrClosed) {
+		logger.Warnf(ctx, "omp-hosted: control channel: %v", scanErr)
 	}
 	c.forget(epoch)
 	select {
-	case c.events <- ControlMessage{Op: OpClosed, Conn: epoch}:
+	case c.events <- ControlMessage{Op: OpClosed, Conn: epoch, CleanEOF: clean}:
 	case <-ctx.Done():
 	}
 }
@@ -329,6 +338,16 @@ func (c *Control) read(
 // Example: case m := <-c.Events().
 func (c *Control) Events() <-chan ControlMessage {
 	return c.events
+}
+
+// Accepted returns the epoch of the newest connection the listener accepted, whether or not its frames were read
+// yet: a stream older than it has been replaced and its end is no end of the current one.
+//
+// Example: if c.Accepted() != s.conn { keep draining for the successor stream }.
+func (c *Control) Accepted() StreamEpoch {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.epoch
 }
 
 // Send writes m on connection epoch, which must still be the current one, within controlWriteTimeout or ctx's

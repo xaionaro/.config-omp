@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,6 +92,66 @@ func (o PlaceOutcome) String() string {
 	return placeOutcomeNames[o]
 }
 
+// Refusal is why a completed placement kept the original: a closed set, written as its wire name; the zero Refusal
+// is none (every outcome but not_compactable).
+//
+// Example: RefusalRejected.
+type Refusal uint8
+
+const (
+	// RefusalNone is no refusal.
+	//
+	// Example: a placed outcome.
+	RefusalNone Refusal = iota
+	// RefusalIrreducible is a structural refusal: no candidate smaller than the original exists.
+	//
+	// Example: {"outcome":"not_compactable","refusal":"irreducible"}.
+	RefusalIrreducible
+	// RefusalRejected is a completed verifier refusal: a candidate existed but did not resume as the same state.
+	//
+	// Example: {"outcome":"not_compactable","refusal":"rejected"}.
+	RefusalRejected
+)
+
+// refusalNames are the refusals' wire names, as session-archive names them.
+//
+// Example: refusalNames[RefusalRejected] is "rejected".
+var refusalNames = map[Refusal]string{RefusalNone: "", RefusalIrreducible: "irreducible", RefusalRejected: "rejected"}
+
+// String returns r's wire name.
+//
+// Example: RefusalIrreducible.String() is "irreducible".
+func (r Refusal) String() string {
+	return refusalNames[r]
+}
+
+// UnmarshalText reads a refusal's wire name; any other is a RefusalTextError.
+//
+// Example: json.Unmarshal([]byte(`"rejected"`), &r) sets RefusalRejected.
+func (r *Refusal) UnmarshalText(text []byte) error {
+	for refusal, name := range refusalNames {
+		if name == string(text) {
+			*r = refusal
+			return nil
+		}
+	}
+	return RefusalTextError{Text: string(text)}
+}
+
+// RefusalTextError is a receipt refusal outside the closed set.
+//
+// Example: RefusalTextError{Text: "bogus"}.
+type RefusalTextError struct {
+	Text string
+}
+
+// Error quotes the text.
+//
+// Example: `unknown placement refusal "bogus"`.
+func (e RefusalTextError) Error() string {
+	return "unknown placement refusal " + strconv.Quote(e.Text)
+}
+
 // PlaceReport is the JSON line `session-archive place` prints.
 //
 // Example: {"outcome":"placed","path":"/h/p/x.jsonl","backup":"/b/hosted-sessions/p/x.jsonl","size":4194304}.
@@ -113,13 +174,17 @@ type PlaceReport struct {
 	Checked string `json:"checked"`
 	// Outcome is the outcome the report body claims; it must agree with the exit status.
 	Outcome string `json:"outcome"`
-	// Known says a report was read at all: without one nothing is known about the journal.
+	// Refusal says why a completed refusal kept the original; set only on not_compactable.
+	Refusal Refusal `json:"refusal"`
+	// Known says the body claims the outcome the exit status reports: without that it is no receipt, though what it
+	// observed (a backup, a publication) is still shown.
 	Known bool `json:"-"`
 }
 
 // ParsePlaceResult reads a placement's outcome from its exit status and stdout: the status decides the outcome,
 // and the report is required for every outcome but a failure, whose report, when present, says whether the
-// original was already replaced.
+// original was already replaced. A body claiming another outcome than the status makes the result a failure,
+// with what the body observed kept.
 //
 // Example: outcome, report, err := ParsePlaceResult(out, code).
 func ParsePlaceResult(
@@ -146,6 +211,9 @@ func ParsePlaceResult(
 	}
 	// A body that claims another outcome than the exit status is no receipt; what it observed is still shown.
 	report.Known = report.Outcome == outcome.String()
+	if !report.Known {
+		return PlaceFailed, report, nil
+	}
 	return outcome, report, nil
 }
 
@@ -212,8 +280,11 @@ type session struct {
 	foreign bool
 	// conflicted marks a replaced journal whose writer is not proven; it is reported once.
 	conflicted bool
-	// decidedSize is the journal size when the current cut was decided on; the cut's new entries lie after it.
+	// decidedSize bounds where the entries after the current cut's first sample lie: the journal size when that
+	// sample was asked for, or when it was decided on if that is smaller.
 	decidedSize int64
+	// askedSize is the journal size when the pending status request was sent; its answer's leaf was read later.
+	askedSize int64
 	// seqDeadline is when the pending status request s.seq is given up.
 	seqDeadline time.Time
 	// stock is the pinned executable the current generation was started from; the mode-control query of an
@@ -347,7 +418,8 @@ func (m Maintainer) onMessage(
 		}
 		return nil
 	}
-	if msg.Generation != s.gen.Number || (msg.Conn != s.conn && msg.Op != OpHello) {
+	// Epochs only grow: a frame of a stream older than the adopted one is stale, a Hello included.
+	if msg.Generation != s.gen.Number || msg.Conn < s.conn || (msg.Conn != s.conn && msg.Op != OpHello) {
 		return nil
 	}
 	switch msg.Op {
@@ -391,16 +463,18 @@ func (m Maintainer) attach(
 	watcher *fsnotify.Watcher,
 	hello ControlMessage,
 ) {
-	if hello.SessionFile == s.journal {
-		// The same journal on a new connection (a successor, or a reconnect) is a new stream: adopt it and drop
+	sameJournal := hello.SessionFile == s.journal
+	if sameJournal && hello.SessionID == s.id {
+		// The same attachment on a new connection (a successor, or a reconnect) is a new stream: adopt it and drop
 		// what was asked on the old one.
 		if hello.Conn != s.conn {
 			s.conn, s.seq, s.dirty = hello.Conn, 0, false
 		}
-		s.id = hello.SessionID
 		return
 	}
-	if s.journal != "" {
+	// Another journal, or another session at the same path, is a new attachment: nothing asked, sampled or
+	// recorded for the old one carries over.
+	if s.journal != "" && !sameJournal {
 		// A directory that is gone, or a watch that is no longer there, is the normal end of the old watch.
 		if err := watcher.Remove(filepath.Dir(s.journal)); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) &&
 			!errors.Is(err, os.ErrNotExist) {
@@ -408,7 +482,8 @@ func (m Maintainer) attach(
 		}
 	}
 	if s.record != nil {
-		if err := s.record.Retire(m.UnmetDir, "session switched to "+hello.SessionFile); err != nil {
+		if err := s.record.Retire(m.UnmetDir, "session switched to "+string(hello.SessionID)+" at "+
+			hello.SessionFile); err != nil {
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 		}
 	}
@@ -421,6 +496,9 @@ func (m Maintainer) attach(
 	s.foreign = !m.inHostedStore(s.journal)
 	if s.foreign {
 		m.Term.Notice("omp-hosted: this session is outside the hosted store; its journal is not bounded while it is open")
+	}
+	if sameJournal {
+		return
 	}
 	if err := watcher.Add(filepath.Dir(s.journal)); err != nil {
 		logger.Warnf(ctx, "omp-hosted: watching %q: %v", s.journal, err)
@@ -438,18 +516,15 @@ func (m Maintainer) evaluate(
 	if s.journal == "" || s.unmet || s.foreign {
 		return
 	}
-	info, err := os.Stat(s.journal)
-	if err != nil {
+	info, err := os.Lstat(s.journal)
+	if err != nil || !info.Mode().IsRegular() {
 		return
 	}
 	v := unmetrecord.VersionOf(info)
-	switch {
-	case s.version.Ino == 0, v.Dev == s.version.Dev && v.Ino == s.version.Ino:
+	// Another file at the path (or a first materialization) is not the writer's yet: decide binds it only with a
+	// fresh sample and positive writer evidence, so the old identity stands until then and no cut can hold.
+	if v.Dev == s.version.Dev && v.Ino == s.version.Ino {
 		s.version = v
-	case m.rebind(ctx, s, v):
-		s.version = v
-	default:
-		// Another file at the path with no positive writer evidence: the old identity stands and no cut can hold.
 	}
 	s.size = v.Size
 	s.trigger = TriggerFor(s.size)
@@ -477,6 +552,7 @@ func (m Maintainer) requestStatus(
 	}
 	s.seq = s.newSeq()
 	s.seqDeadline = time.Now().Add(controlAnswerTimeout)
+	s.askedSize = s.size
 	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpStatus, Seq: s.seq}); err != nil {
 		s.seq = 0
 		logger.Warnf(ctx, "omp-hosted: status request: %v", err)
@@ -484,8 +560,8 @@ func (m Maintainer) requestStatus(
 	}
 }
 
-// statusExpired gives up a status request that got no answer by its deadline: the bridge is reported unavailable
-// and the next real change asks again.
+// statusExpired gives up a status request that got no answer by its deadline: the bridge is reported unavailable.
+// A real change heard while it was pending is kept once and sampled anew; the timer alone never resends.
 //
 // Example: case <-statusTimer: m.statusExpired(ctx, s).
 func (m Maintainer) statusExpired(
@@ -495,8 +571,12 @@ func (m Maintainer) statusExpired(
 	if s.seq == 0 {
 		return
 	}
+	dirty := s.dirty
 	s.seq, s.dirty = 0, false
 	m.bridgeUnavailable(ctx, s, "the bridge did not answer a status request")
+	if dirty && s.oversize {
+		m.requestStatus(ctx, s)
+	}
 }
 
 // bridgeUnavailable reports a lost or unresponsive bridge: an oversize journal is recorded as an unmet bound with the
@@ -514,7 +594,8 @@ func (m Maintainer) bridgeUnavailable(
 	}
 }
 
-// decide acts on a fresh sample: wait, defer a busy session with its unmet-bound record, or cut. An unknown goal
+// decide acts on a fresh sample: wait, defer a busy session with its unmet-bound record, or cut. A sample that does
+// not name the current attachment, or a journal file whose writer is not proven, authorizes nothing. An unknown goal
 // mode never cuts; above the bound it is recorded as unmet with that reason.
 //
 // Example: err := m.decide(ctx, s, watcher, status).
@@ -524,7 +605,13 @@ func (m Maintainer) decide(
 	watcher *fsnotify.Watcher,
 	status ControlMessage,
 ) error {
+	if !namesAttachment(status, s) || !m.bindWriter(ctx, s, status.LeafID) {
+		return nil
+	}
 	s.decidedSize = s.size
+	if s.askedSize != 0 && s.askedSize < s.size {
+		s.decidedSize = s.askedSize
+	}
 	decision := DecideSeal(readinessOf(status), s.trigger)
 	if decision == SealQuiet || decision == SealForcedGoal {
 		if reason := m.goalRouteBlocked(ctx, s.stock); reason != "" {
@@ -625,7 +712,7 @@ func (m Maintainer) await(
 			switch {
 			case msg.Op == OpClosed && msg.Conn == s.conn:
 				return ControlMessage{}, NotConnectedError{Op: OpClosed}
-			case msg.Generation != s.gen.Number:
+			case msg.Generation != s.gen.Number, msg.Conn < s.conn:
 			case msg.Op == OpHello:
 				if match(msg) {
 					return msg, nil
@@ -647,16 +734,17 @@ func (m Maintainer) await(
 	}
 }
 
-// journalHolds re-reads the journal at the moment of a cut: it must still be the file the decision saw, above the
-// bound for a settled cut and at or above ceilingSize for a busy one.
+// journalHolds re-reads the journal at the moment of a cut: it must still be the canonical regular file in this
+// project's store that the decision saw, above the bound for a settled cut and at or above ceilingSize for a busy
+// one. An alias of the same inode is not that file.
 //
-// Example: if !journalHolds(s, SealNormal) { reopen ingress }.
-func journalHolds(
+// Example: if !m.journalHolds(s, SealNormal) { reopen ingress }.
+func (m Maintainer) journalHolds(
 	s *session,
 	cut SealDecision,
 ) bool {
-	info, err := os.Stat(s.journal)
-	if err != nil {
+	info, err := os.Lstat(s.journal)
+	if err != nil || !info.Mode().IsRegular() || !m.inHostedStore(s.journal) {
 		return false
 	}
 	now := identityOf(info)
@@ -673,8 +761,9 @@ func journalHolds(
 
 // cut is the one maintenance cut: a settled session above the bound (SealNormal, SealQuiet) or a busy one at the
 // ceiling (SealForced, SealForcedGoal). Under seal it confirms the fresh known target, selects stock and warns;
-// then a final sample must still support the same cut (a settled cut still settled) and the journal, read last
-// with nothing blocking before the signal, must still satisfy the cut's own size. A lost predicate reopens the
+// then a final sample must still support the same cut (a settled cut still settled, a busy one still on the sealed
+// branch), the journal, read last with nothing blocking before the signal, must still satisfy the cut's own size,
+// and the selected stock must still be its pinned file. A lost predicate reopens the
 // same generation and reclassifies; nothing is ever promoted to a busy cut. Stock is asked for nothing: the
 // generation is retired by signal (SIGTERM, then its leaf only) and the handoff finishes within the same budget.
 // A generation already gone before the signal takes the ordinary-exit route in Run: no successor.
@@ -706,7 +795,16 @@ func (m Maintainer) cut(
 		m.Term.Notice(forcedGoalWarning)
 	}
 	final, err := m.sample(ctx, s)
-	if err != nil || !sameCut(cut, before, final, s) || !sameCut(cut, sealed, final, s) || !journalHolds(s, cut) {
+	holds := err == nil && sameCut(cut, before, final, s) && sameCut(cut, sealed, final, s) &&
+		m.leafAdvanced(s, sealed, final) && m.journalHolds(s, cut)
+	if holds {
+		// The build the successor would run is checked last, right before the signal.
+		if err := sel.Check(); err != nil {
+			logger.Warnf(ctx, "omp-hosted: the selected stock changed before the cut: %v", err)
+			holds = false
+		}
+	}
+	if !holds {
 		m.closeBinding(ctx, sel)
 		m.Term.Open(s.gen.PTY)
 		m.Term.Notice(forcedCutDroppedNotice)
@@ -751,39 +849,34 @@ func (m Maintainer) finishHandoff(
 		return HandoffError{Journal: s.journal, Step: "checking the stopped journal", Err: err}
 	}
 	id.Version = stopped
-	if s.record != nil {
-		s.record.Identity.Version = stopped
-	}
 	outcome, report, err := m.place(ctx, s.journal, stopped, s.id, sel)
 	if unsettled := (FamilyNotSettledError{}); errors.As(err, &unsettled) {
+		// Without custody nothing is proven; what the archiver did report (a backup, a publication) is kept.
 		m.closeBinding(ctx, sel)
-		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: PlaceFailed, Continuation: ContinuationNone})
+		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: PlaceFailed, Continuation: ContinuationNone,
+			Location: report.Backup})
+		m.Term.Notice(manualRecoveryNotice(s.journal, report))
 		return HandoffError{Journal: s.journal, Step: "settling the placement attempt", Err: err}
 	}
-	notice := ""
 	anchor, proven := placementReceipt(outcome, report, s.journal, s.id, stopped)
-	if !proven && outcome != PlaceConflict {
-		// Nothing positively says where the journal stands: no automatic start on it.
+	if !proven {
+		// Nothing positively says where the journal stands: no automatic start on it, and no placed claim.
 		m.closeBinding(ctx, sel)
-		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone, Location: report.Backup})
+		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: PlaceFailed, Continuation: ContinuationNone,
+			Location: report.Backup})
 		m.Term.Notice(manualRecoveryNotice(s.journal, report))
+		if outcome == PlaceConflict {
+			return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceConflictError{Reason: report.Reason}}
+		}
 		return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceUnprovenError{
 			Journal: s.journal, Backup: report.Backup, Cause: placeFailureText(report, err)}}
 	}
-	switch outcome {
-	case PlacePlaced:
-	case PlaceConflict:
-		m.closeBinding(ctx, sel)
-		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone, Location: report.Backup})
-		return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceConflictError{Reason: report.Reason}}
-	case PlaceNotCompactable:
+	// A proven receipt is a durable placement or a positively guarded original.
+	notice := ""
+	if outcome == PlaceNotCompactable {
 		s.unmet = true
-		notice = "omp-hosted: the journal is not compactable (" + placeFailureText(report, err) + "); the original " +
-			"is kept, backed up at " + report.Backup + ", and the bound stays unmet"
-	case PlaceFailed:
-		s.unmet = true
-		notice = "omp-hosted: placing the journal failed (" + placeFailureText(report, err) + "); the original is " +
-			"unchanged and the bound stays unmet"
+		notice = "omp-hosted: " + refusalText(report.Refusal) + " (" + placeFailureText(report, err) + "); the " +
+			"original is kept, backed up at " + report.Backup + ", and the bound stays unmet"
 	}
 	switch cut {
 	case SealForced:
@@ -801,6 +894,19 @@ func (m Maintainer) finishHandoff(
 	return err
 }
 
+// refusalText describes a guarded refusal by its kind: a journal with no smaller form, or a candidate the verifier
+// rejected.
+//
+// Example: refusalText(RefusalRejected) is "the verifier rejected the compacted journal".
+func refusalText(r Refusal) string {
+	switch r {
+	case RefusalRejected:
+		return "the verifier rejected the compacted journal"
+	default:
+		return "the journal is not compactable"
+	}
+}
+
 // closeBinding closes a cut's binding that no successor took.
 //
 // Example: m.closeBinding(ctx, sel).
@@ -813,9 +919,19 @@ func (m Maintainer) closeBinding(
 	}
 }
 
+// namesAttachment reports whether sample names the current attachment: its journal, session and stream.
+//
+// Example: if !namesAttachment(status, s) { the sample is stale }.
+func namesAttachment(
+	sample ControlMessage,
+	s *session,
+) bool {
+	return sample.SessionFile == s.journal && sample.SessionID == s.id && sample.Conn == s.conn
+}
+
 // sameCut reports whether the sample taken after the seal still supports cut as decided from before: the same
-// journal and session, and for a goal cut the same active goal (quiet again for a quiet cut); a non-goal cut needs
-// a goal that is not active or unknown.
+// attachment, and for a goal cut the same active goal (quiet again for a quiet cut); a non-goal cut needs a goal
+// that is not active or unknown.
 //
 // Example: if !sameCut(cut, before, sealed, s) { reopen ingress }.
 func sameCut(
@@ -824,7 +940,7 @@ func sameCut(
 	sealed ControlMessage,
 	s *session,
 ) bool {
-	if sealed.SessionFile != s.journal || sealed.SessionID != s.id || sealed.Conn != s.conn || sealed.Goal != before.Goal {
+	if !namesAttachment(before, s) || !namesAttachment(sealed, s) || sealed.Goal != before.Goal {
 		return false
 	}
 	// A settled session writes nothing: its branch leaf must not have moved. A busy one moves it all the time.
@@ -950,22 +1066,24 @@ func (m Maintainer) place(
 	if captureErr := errors.Join(stdout.finish(), stderr.finish()); captureErr != nil {
 		logger.Warnf(ctx, "omp-hosted: placement capture: %v", captureErr)
 	}
-	if settleErr != nil {
-		return PlaceFailed, PlaceReport{}, settleErr
-	}
+	code := 0
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
-		return ParsePlaceResult(stdout.Report(), 0)
 	case errors.As(err, &exitErr):
-		outcome, report, parseErr := ParsePlaceResult(stdout.Report(), exitErr.ExitCode())
-		if outcome == PlaceFailed && parseErr == nil {
-			parseErr = PlaceCommandError{Err: err, Stderr: stderr.Text()}
-		}
-		return outcome, report, parseErr
+		code = exitErr.ExitCode()
 	default:
-		return PlaceFailed, PlaceReport{}, err
+		return PlaceFailed, PlaceReport{}, errors.Join(err, settleErr)
 	}
+	outcome, report, parseErr := ParsePlaceResult(stdout.Report(), code)
+	if settleErr != nil {
+		// An unsettled family proves nothing, but what the report observed (a backup, a publication) is kept.
+		return PlaceFailed, report, settleErr
+	}
+	if code != 0 && outcome == PlaceFailed && parseErr == nil {
+		parseErr = PlaceCommandError{Err: err, Stderr: stderr.Text()}
+	}
+	return outcome, report, parseErr
 }
 
 // restore starts the cut's successor on the journal with the predecessor's runtime options, waits until its
@@ -1019,6 +1137,10 @@ func (m Maintainer) restore(
 		return fail("waiting for the restored session", err)
 	case hello.SessionFile != journal || hello.SessionID != id:
 		return fail("restoring the session", ForkError{Journal: hello.SessionFile})
+	}
+	// The successor must report the receipted file itself: its own appends change the size, never the inode.
+	if live := m.liveIdentity(s, hello); live.Dev != anchor.Dev || live.Ino != anchor.Ino {
+		return fail("restoring the session", JournalReplacedError{Journal: journal})
 	}
 	s.record = nil
 	m.attach(ctx, s, watcher, hello)
@@ -1142,21 +1264,51 @@ func settleLeaf(
 	return nil
 }
 
-// stoppedTarget reads the stopped journal once, after the family settled: it must still be the file the generation
-// was last seen writing (same device and inode); a different file at the path is a StoppedTargetError. The version
-// it returns is the one placement acts on and the record reports.
+// stoppedTarget reads the stopped journal once, after the family settled, through one descriptor: it must still be
+// the regular file the generation was last seen writing (same device and inode) and carry this session's header;
+// anything else at the path is a StoppedTargetError, found before any I/O that could block. The version it
+// returns, read from that descriptor, is the one placement acts on and the record reports.
 //
 // Example: stopped, err := stoppedTarget(s).
-func stoppedTarget(s *session) (unmetrecord.Version, error) {
-	info, err := os.Stat(s.journal)
+func stoppedTarget(s *session) (_ unmetrecord.Version, _err error) {
+	info, err := os.Lstat(s.journal)
+	if err != nil {
+		return unmetrecord.Version{}, err
+	}
+	if !info.Mode().IsRegular() || !sameFile(unmetrecord.VersionOf(info), s.version) {
+		return unmetrecord.Version{}, StoppedTargetError{Journal: s.journal}
+	}
+	f, err := os.OpenFile(s.journal, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return unmetrecord.Version{}, err
+	}
+	defer func() { _err = errors.Join(_err, f.Close()) }()
+	info, err = f.Stat()
 	if err != nil {
 		return unmetrecord.Version{}, err
 	}
 	v := unmetrecord.VersionOf(info)
-	if v.Dev != s.version.Dev || v.Ino != s.version.Ino {
+	if !info.Mode().IsRegular() || !sameFile(v, s.version) {
+		return unmetrecord.Version{}, StoppedTargetError{Journal: s.journal}
+	}
+	id, err := sessionHeader(f)
+	if err != nil {
+		return unmetrecord.Version{}, err
+	}
+	if SessionID(id) != s.id {
 		return unmetrecord.Version{}, StoppedTargetError{Journal: s.journal}
 	}
 	return v, nil
+}
+
+// sameFile reports whether a and b are versions of one file: the same device and inode.
+//
+// Example: if sameFile(v, s.version) { the writer's journal }.
+func sameFile(
+	a unmetrecord.Version,
+	b unmetrecord.Version,
+) bool {
+	return a.Ino != 0 && a.Dev == b.Dev && a.Ino == b.Ino
 }
 
 // StoppedTargetError is a stopped journal path that now holds another file than the one its generation wrote.
@@ -1333,7 +1485,8 @@ func (m Maintainer) terminated(
 	return errors.Join(ctx.Err(), s.gen.Retire(retireCtx), s.gen.Close())
 }
 
-// manualRecoveryNotice tells the user how to recover a journal whose placement ended without proof of its state.
+// manualRecoveryNotice tells the user how to recover a journal whose placement ended without proof of its state,
+// naming the backup and any publication the archiver did report.
 //
 // Example: m.Term.Notice(manualRecoveryNotice(s.journal, report)).
 func manualRecoveryNotice(
@@ -1344,9 +1497,13 @@ func manualRecoveryNotice(
 	if backup == "" {
 		backup = "(no backup was reported)"
 	}
+	published := ""
+	if report.Published {
+		published = "the archiver reported the original replaced at the path; "
+	}
 	return "omp-hosted: archiving " + journal + " ended without proof of its state, so the session is not restarted; " +
-		"the original is backed up at " + backup + ". Check the journal, restore it from the backup if needed, and " +
-		"reopen it with `command omp --resume " + journal + "`"
+		published + "the original is backed up at " + backup + ". Check the journal, restore it from the backup if " +
+		"needed, and reopen it with `command omp --resume " + journal + "`"
 }
 
 // PlaceUnprovenError is a placement that failed after it may have replaced the journal, or without any report.
@@ -1368,8 +1525,9 @@ func (e PlaceUnprovenError) Error() string {
 
 // drainAfterExit reads what the exited generation's stream still holds, in order, up to its end, within
 // settleGrace: a queued Hello (a first report or a final switch) names the journal the generation last wrote, for
-// placement only; nothing restarts from it. It reports whether the current stream ended in order (its own EOF);
-// without that nothing is placed.
+// placement only; nothing restarts from it. A newer accepted stream replaces the current one, so the old stream's
+// end is then no end; a Hello of that newer stream adopts it. It reports whether the current accepted stream
+// reached its own clean EOF; without that (an abnormal end, or none by the deadline) nothing is placed.
 //
 // Example: if m.drainAfterExit(ctx, s, watcher) { m.placeAfterExit(ctx, s, err) }.
 func (m Maintainer) drainAfterExit(
@@ -1388,9 +1546,9 @@ func (m Maintainer) drainAfterExit(
 		select {
 		case msg := <-m.Control.Events():
 			switch {
-			case msg.Op == OpClosed && s.conn != 0 && msg.Conn == s.conn:
-				return true
-			case msg.Op == OpHello && msg.Generation == s.gen.Number && (s.conn == 0 || msg.Conn == s.conn):
+			case msg.Op == OpClosed && s.conn != 0 && msg.Conn == s.conn && m.Control.Accepted() == s.conn:
+				return msg.CleanEOF
+			case msg.Op == OpHello && msg.Generation == s.gen.Number && msg.Conn >= s.conn:
 				m.attach(ctx, s, watcher, msg)
 			}
 		case <-ctx.Done():
@@ -1399,8 +1557,9 @@ func (m Maintainer) drainAfterExit(
 	}
 }
 
-// inHostedStore reports whether journal lies directly in this project's hosted session store, both read with
-// symlinks resolved; an unreadable path is outside.
+// inHostedStore reports whether journal lies directly in this project's hosted session store: its directory, read
+// with symlinks resolved, is the store, and the name itself is a regular file there, not an alias of another file
+// (a name not yet materialized stays pending; acting on it needs the file). An unreadable path is outside.
 //
 // Example: if !m.inHostedStore(hello.SessionFile) { leave it to stock }.
 func (m Maintainer) inHostedStore(journal string) bool {
@@ -1409,7 +1568,18 @@ func (m Maintainer) inHostedStore(journal string) bool {
 		return false
 	}
 	store, err := filepath.EvalSymlinks(m.Host.SessionDir)
-	return err == nil && dir == store
+	if err != nil || dir != store {
+		return false
+	}
+	info, err := os.Lstat(journal)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return true
+	case err != nil:
+		return false
+	default:
+		return info.Mode().IsRegular()
+	}
 }
 
 // sealOrLog seals terminal input where nothing more is authorized by the seal (an exit or the end of hosting); a
@@ -1422,9 +1592,11 @@ func (m Maintainer) sealOrLog(ctx context.Context) {
 	}
 }
 
-// placementReceipt checks the archiver's report for the journal and session it was asked about: a placed outcome
-// needs publication and the placed file's identity, which the successor is anchored to; any other outcome needs the
-// positive receipt that the stopped version is unchanged, which then is the anchor. proven is false otherwise.
+// placementReceipt checks the archiver's report for the journal, session and stopped version it was asked about:
+// a placed outcome needs publication, no unchanged claim and the placed file's full identity, which the successor
+// is anchored to; a not_compactable outcome needs the positive guarded receipt of a completed refusal (unchanged,
+// unpublished, an independent backup, no contradicting result), whose anchor is the stopped version. Every other
+// outcome, a failure included, proves nothing.
 //
 // Example: anchor, proven := placementReceipt(outcome, report, s.journal, s.id, stopped).
 func placementReceipt(
@@ -1440,14 +1612,20 @@ func placementReceipt(
 	if checked, err := unmetrecord.ParseVersion(report.Checked); err != nil || checked != stopped {
 		return unmetrecord.Version{}, false
 	}
-	if outcome == PlacePlaced {
+	switch outcome {
+	case PlacePlaced:
 		// The receipted result must be the file at the path now, exactly.
 		result, err := unmetrecord.ParseVersion(report.Result)
-		if err != nil || !report.Published {
+		if err != nil || !report.Published || report.Unchanged {
 			return unmetrecord.Version{}, false
 		}
 		info, err := os.Stat(journal)
 		return result, err == nil && unmetrecord.VersionOf(info) == result
+	case PlaceNotCompactable:
+		guarded := report.Unchanged && !report.Published && report.Backup != "" && report.Refusal != RefusalNone &&
+			(report.Result == "" || report.Result == report.Checked)
+		return stopped, guarded
+	default:
+		return unmetrecord.Version{}, false
 	}
-	return stopped, report.Unchanged && !report.Published
 }

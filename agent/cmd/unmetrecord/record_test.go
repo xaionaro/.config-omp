@@ -24,7 +24,7 @@ func outstanding(
 	r := Record{
 		Identity: Identity{Generation: 1, Journal: journal, SessionID: "S", Version: v},
 		State:    Outstanding, Since: time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC), Reason: "busy",
-		Continuation: "failed", Episode: "e1",
+		Continuation: ContinuationFailed, Episode: "e1",
 	}
 	if err := Update(dir, journal, func(*Record) *Record { return &r }); err != nil {
 		t.Fatal(err)

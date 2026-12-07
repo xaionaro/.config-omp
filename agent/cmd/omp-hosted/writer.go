@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -59,31 +61,90 @@ func parseFileID(text string) (fileIdentity, bool) {
 	return fileIdentity{Dev: d, Ino: i}, true
 }
 
-// rebind decides whether v, another file now at the journal path, is the writer's journal: only with positive
-// evidence, checked once per mismatch, that the generation's own stock process holds it open for writing and that
-// it carries this session's header. Otherwise the conflict is reported and the old identity stands.
+// bindWriter decides, on a fresh sample naming branch leaf leaf, whether the regular file now at the journal path is
+// the writer's journal: the identity already bound, or, checked once per mismatch or first materialization, a file
+// the generation's own stock process holds open for writing that carries this session's header and the sampled
+// leaf. A proved file becomes the bound identity; otherwise a replaced writer is reported once, the old identity
+// stands and nothing is decided.
 //
-// Example: if m.rebind(ctx, s, v) { s.version = v }.
-func (m Maintainer) rebind(
+// Example: if !m.bindWriter(ctx, s, status.LeafID) { no decision }.
+func (m Maintainer) bindWriter(
 	ctx context.Context,
 	s *session,
-	v unmetrecord.Version,
+	leaf EntryID,
 ) bool {
-	held, err := writerHolds(s.gen.Pid(), fileIdentity{Dev: v.Dev, Ino: v.Ino})
-	if err == nil && held {
-		id, err := headerSession(s.journal)
-		if err == nil && SessionID(id) == s.id {
-			return true
-		}
+	info, err := os.Lstat(s.journal)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
 	}
+	v := unmetrecord.VersionOf(info)
+	if sameFile(v, s.version) {
+		return true
+	}
+	proved, err := m.provesWriter(s, v, leaf)
 	if err != nil {
 		logger.Warnf(ctx, "omp-hosted: checking the journal's writer: %v", err)
 	}
-	if !s.conflicted {
+	if proved {
+		s.version, s.conflicted = v, false
+		return true
+	}
+	if s.version.Ino != 0 && !s.conflicted {
 		s.conflicted = true
 		m.Term.Notice("omp-hosted: the journal file was replaced and its writer is not proven; no cut until it is")
 	}
 	return false
+}
+
+// provesWriter reports positive evidence that v, the file at the journal path, is the generation's journal: its own
+// stock process holds v open for writing, and v carries this session's header and the sampled branch leaf. Path
+// strings, file events and read-only or foreign descriptors prove nothing.
+//
+// Example: proved, err := m.provesWriter(s, v, status.LeafID).
+func (m Maintainer) provesWriter(
+	s *session,
+	v unmetrecord.Version,
+	leaf EntryID,
+) (bool, error) {
+	if leaf == "" {
+		return false, nil
+	}
+	held, err := writerHolds(s.gen.Pid(), fileIdentity{Dev: v.Dev, Ino: v.Ino})
+	if err != nil || !held {
+		return false, err
+	}
+	return fileCarries(s.journal, v, s.id, leaf)
+}
+
+// fileCarries reports whether journal is still the file v and carries session id's header and an entry leaf.
+//
+// Example: ok, err := fileCarries("/h/p/x.jsonl", v, "S", "a1b2").
+func fileCarries(
+	journal string,
+	v unmetrecord.Version,
+	id SessionID,
+	leaf EntryID,
+) (_ bool, _err error) {
+	f, err := os.OpenFile(journal, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _err = errors.Join(_err, f.Close()) }()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !sameFile(unmetrecord.VersionOf(info), v) {
+		return false, nil
+	}
+	header, err := sessionHeader(f)
+	if err != nil || SessionID(header) != id {
+		return false, err
+	}
+	return scanAfter(journal, 0,
+		// visit stops at the sampled leaf's entry.
+		func(e journalEntry) bool { return e.ID == leaf },
+	)
 }
 
 // writerHolds reports whether process pid has a descriptor open for writing on the file want, read from
@@ -101,7 +162,13 @@ func writerHolds(
 	}
 	for _, e := range entries {
 		info, err := os.Stat(filepath.Join(dir, e.Name()))
-		if err != nil || identityOf(info) != want {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// The descriptor closed since the listing: the expected race, and no writer.
+			continue
+		case err != nil:
+			return false, err
+		case identityOf(info) != want:
 			continue
 		}
 		writable, err := fdWritable(pid, e.Name())
@@ -121,12 +188,16 @@ func writerHolds(
 func fdWritable(
 	pid int,
 	fd string,
-) (bool, error) {
+) (_ bool, _err error) {
 	f, err := os.Open(filepath.Join("/proc", strconv.Itoa(pid), "fdinfo", fd))
+	if errors.Is(err, fs.ErrNotExist) {
+		// The descriptor closed since it was matched: no writer.
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	defer f.Close()
+	defer func() { _err = errors.Join(_err, f.Close()) }()
 	scan := bufio.NewScanner(f)
 	for scan.Scan() {
 		if text, ok := strings.CutPrefix(scan.Text(), "flags:"); ok {
@@ -155,16 +226,11 @@ func (e FdInfoError) Error() string {
 	return "fdinfo of descriptor " + e.Fd + " has no flags"
 }
 
-// headerSession reads the session ID from journal's first line, its session header.
+// sessionHeader reads the session ID from a journal's first line, its session header; another first entry has none.
 //
-// Example: id, err := headerSession("/h/p/x.jsonl").
-func headerSession(journal string) (string, error) {
-	f, err := os.Open(journal)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	line, err := bufio.NewReaderSize(f, 64<<10).ReadSlice('\n')
+// Example: id, err := sessionHeader(f).
+func sessionHeader(r io.Reader) (string, error) {
+	line, err := bufio.NewReaderSize(r, 64<<10).ReadSlice('\n')
 	if err != nil {
 		return "", err
 	}

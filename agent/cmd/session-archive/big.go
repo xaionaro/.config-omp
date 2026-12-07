@@ -303,7 +303,11 @@ func (a Archiver) moveBig(
 		return err
 	}
 	header, transcript := t.Class.Transcript()
-	episode := a.captureEpisode(ctx, t.Entry.Path)
+	// Only a transcript has an episode; any other eligible file moves without a record lookup.
+	episode := ""
+	if transcript {
+		episode = a.captureEpisode(ctx, t.Entry.Path)
+	}
 	why, err = a.targetBlocker(ctx, t, transcript)
 	if err != nil || why != "" {
 		logSkip(ctx, t.Entry.Path, why)
@@ -519,7 +523,8 @@ func (a Archiver) publishCandidate(
 }
 
 // onlyTransport reports whether err is a verifying resume's transport failure alone: a ResumeError, possibly in a
-// join of that single error, with nothing else (no cleanup or custody failure) beside it.
+// join of that single error, with nothing else (no cleanup or custody failure) beside it, and no answer from stock in
+// it: a refusal beside a failed exit is a response, not a lost transport.
 //
 // Example: if onlyTransport(err) { move only }.
 func onlyTransport(err error) bool {
@@ -527,6 +532,6 @@ func onlyTransport(err error) bool {
 		errs := joined.Unwrap()
 		return len(errs) == 1 && onlyTransport(errs[0])
 	}
-	_, ok := err.(ResumeError)
-	return ok
+	resume, ok := err.(ResumeError)
+	return ok && !errors.As(resume.Err, &RequestFailedError{})
 }

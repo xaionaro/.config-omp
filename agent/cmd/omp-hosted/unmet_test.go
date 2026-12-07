@@ -190,7 +190,7 @@ func TestHostRecordClaimsOnlyWhatWasProven(t *testing.T) {
 	assert.Equal(t, UnmetOutstanding, got.State, "a placed journal whose successor failed proves nothing")
 	assert.Empty(t, got.Kind)
 	assert.Equal(t, "placed", got.Archive, "the archive fact stays beside it")
-	assert.Equal(t, ContinuationFailed.String(), got.Continuation)
+	assert.Equal(t, ContinuationFailed, got.Continuation)
 
 	other := *u
 	other.Episode = unmetrecord.NewEpisode()
@@ -245,7 +245,10 @@ func TestContinuationWitnessNeedsTheTaggedTurnOnTheResumedBranch(t *testing.T) {
 		"another text, same instant":  {[]string{resume, tagged("c", "r", "stop", at)}, false},
 		"two matching entries":        {[]string{resume, tagged("c", "r", "go on", at), tagged("d", "c", "go on", at)}, false},
 	} {
-		ok, err := ContinuationWitnessed(journalWith(t, tc.lines...), 0, "r", turn)
+		journal := journalWith(t, tc.lines...)
+		info, err := os.Stat(journal)
+		require.NoError(t, err)
+		ok, err := ContinuationWitnessed(journal, identityOf(info), 0, "r", turn)
 		require.NoError(t, err, name)
 		assert.Equal(t, tc.witness, ok, name)
 	}

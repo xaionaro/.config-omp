@@ -397,10 +397,6 @@ func runPlace(
 	a.Stock = build
 	a.Verifier = OmpResumeVerifier{Binary: build.Path, Build: build, Scratch: store.Scratch()}
 	res, placeErr := a.Place(ctx, *f.Path, expect, SessionID(*f.Session))
-	if placeErr != nil && res.Outcome == placePlaced {
-		// An operational failure is never reported as placed; Published still says what was observed.
-		res.Outcome = placeFailed
-	}
 	line, err := json.Marshal(res)
 	if err != nil {
 		return errors.Join(placeErr, err)

@@ -16,6 +16,8 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"omp.local/unmetrecord"
 )
 
 // cutRig is a maintainer wired to a real control socket, a scripted fake extension and a shell generation that
@@ -41,6 +43,13 @@ type fakeState struct {
 	swapOnTerm bool
 	// busyFrom, when set, makes the busyFrom-th status answer and later ones report a running turn.
 	busyFrom int
+	// c4Script, when set, answers arm and confirm frames instead of the scripted c4 modes.
+	c4Script func(m ControlMessage, send func(ControlMessage), conn net.Conn)
+	// answer, when set, adjusts the n-th status answer (from 1) before it is sent; it runs on the fake's goroutine,
+	// so a fixture can change the journal or the stock exactly at that barrier.
+	answer func(n int, m *ControlMessage)
+	// termScript runs in the generation's TERM trap before it records the signal.
+	termScript string
 }
 
 // newCutRig starts generation 1 and a fake extension answering per state.
@@ -48,7 +57,7 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 	t.Helper()
 	dir := t.TempDir()
 	r := &cutRig{dir: dir, journal: filepath.Join(dir, "x.jsonl")}
-	require.NoError(t, os.WriteFile(r.journal, nil, 0o600))
+	require.NoError(t, os.WriteFile(r.journal, []byte(headerLine("S")), 0o600))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	control, err := ListenControl(ctx, filepath.Join(dir, "c.sock"))
@@ -82,12 +91,19 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 		// The path gets another file as the session stops: what a substituted transcript looks like.
 		onTerm = `cp ` + r.journal + ` ` + r.journal + `.new; mv ` + r.journal + `.new ` + r.journal + `; `
 	}
+	onTerm += state.termScript
+	// The generation holds the file named in $dir/hold open for appending once asked: a real writer descriptor.
 	g := startShell(t, `trap '`+onTerm+`touch `+dir+`/termed; exit 0' TERM; touch `+dir+`/trapped; `+
-		`while [ ! -f `+dir+`/close ]; do sleep 0.05; done`)
+		`while [ ! -f `+dir+`/close ]; do if [ -f `+dir+`/hold ] && [ -z "$h" ]; then exec 3>>"$(cat `+dir+`/hold)"; `+
+		`h=1; touch `+dir+`/held; fi; sleep 0.05; done`)
 	// A signal before the trap is set would end the shell without the record the tests read.
 	require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(dir, "trapped")); return err == nil },
 		5*time.Second, 10*time.Millisecond)
 	r.s = &session{gen: g, journal: r.journal, id: "S", oversize: true, stock: bindStock(t, stock)}
+	info, err := os.Lstat(r.journal)
+	require.NoError(t, err)
+	// The extension's first report observed this file live.
+	r.s.version = unmetrecord.VersionOf(info)
 	r.m.Term.Open(g.PTY)
 	conn, err := net.Dial("unix", control.Path)
 	require.NoError(t, err)
@@ -123,6 +139,10 @@ func (r *cutRig) fake(
 		if json.Unmarshal(scanner.Bytes(), &m) != nil {
 			continue
 		}
+		if state.c4Script != nil && (m.Op == OpArm || m.Op == OpConfirm) {
+			state.c4Script(m, send, conn)
+			continue
+		}
 		switch m.Op {
 		case OpStatus:
 			answers++
@@ -131,14 +151,20 @@ func (r *cutRig) fake(
 			if state.goalID != "" {
 				goal = "active"
 			}
-			send(ControlMessage{Op: OpStatus, Seq: m.Seq, Generation: 1, SessionFile: r.journal, SessionID: "S",
-				Goal: goal, GoalID: GoalID(state.goalID), Idle: !busy, Jobs: &jobs, LeafID: "p"})
+			answer := ControlMessage{Op: OpStatus, Seq: m.Seq, Generation: 1, SessionFile: r.journal, SessionID: "S",
+				Goal: goal, GoalID: GoalID(state.goalID), Idle: !busy, Jobs: &jobs, LeafID: "p"}
+			if state.answer != nil {
+				state.answer(answers, &answer)
+			}
+			send(answer)
 		case OpArm:
 			status := "active"
 			if state.c4 == "gated" {
 				status = goalBudgetLimited
 			}
-			r.appendJournal(`{"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"` +
+			// Stock's native startup pause on the stopped leaf, then the resume on it.
+			r.appendJournal(`{"type":"mode_change","id":"q","parentId":"p","mode":"goal_paused","data":{"goal":{"id":"G","status":"paused","tokensUsed":10}}}`)
+			r.appendJournal(`{"type":"mode_change","id":"r","parentId":"q","mode":"goal","data":{"goal":{"id":"G","status":"` +
 				status + `"}}}`)
 			send(ControlMessage{Op: OpResumed, Generation: 1, Token: m.Intent.Token, OK: true, Goal: "active", EntryID: "r"})
 		case OpConfirm:
@@ -373,15 +399,17 @@ func TestSettledCutRetiresBySignalOnlyWhileStillSettled(t *testing.T) {
 	})
 }
 
-// unchangedArchive writes an archiver that fails before touching the journal, reporting it unchanged.
+// unchangedArchive writes an archiver that completes a structural refusal: the original kept unchanged and backed
+// up, the genuine guarded receipt that permits the one successor.
 func unchangedArchive(
 	t *testing.T,
 	dir string,
 ) string {
 	t.Helper()
 	path := filepath.Join(dir, "archive-unchanged")
-	writeExecutable(t, path, "#!/bin/sh\n"+archiveArgs+"echo \"{\\\"outcome\\\":\\\"failed\\\",\\\"published\\\":false,"+
-		"\\\"unchanged\\\":true,\\\"path\\\":\\\"$p\\\",\\\"session\\\":\\\"$s\\\",\\\"checked\\\":\\\"$e\\\"}\"\nexit 1\n")
+	writeExecutable(t, path, "#!/bin/sh\n"+archiveArgs+"echo \"{\\\"outcome\\\":\\\"not_compactable\\\",\\\"refusal\\\":"+
+		"\\\"irreducible\\\",\\\"published\\\":false,\\\"unchanged\\\":true,\\\"backup\\\":\\\"$p.bak\\\",\\\"path\\\":"+
+		"\\\"$p\\\",\\\"session\\\":\\\"$s\\\",\\\"checked\\\":\\\"$e\\\"}\"\nexit 3\n")
 	return path
 }
 

@@ -498,7 +498,8 @@ func (s Store) ambiguousGroup(g Group) bool {
 		if r.Dir == s.Hosted {
 			other = s.Sessions
 		}
-		if other == r.Dir || !pathWithin(other, r.Dir) || !pathWithin(g.Key.Project, r.Dir) {
+		// Only the root g was listed from decides: a stock root lying inside an excluded hosted root keeps its duty.
+		if other == r.Dir || !pathWithin(other, r.Dir) || filepath.Dir(g.Key.Project) != r.Dir {
 			continue
 		}
 		for _, m := range g.Members {

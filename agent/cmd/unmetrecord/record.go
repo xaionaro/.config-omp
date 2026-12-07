@@ -100,6 +100,32 @@ const (
 	KindGoalLeft
 )
 
+// Continuation is what became of the goal after a goal cut: a closed set, written as its JSON name; the zero
+// Continuation is none and is omitted.
+//
+// Example: ContinuationGated.
+type Continuation uint8
+
+const (
+	// ContinuationNone is no goal continuation attempted.
+	//
+	// Example: a restart resolution.
+	ContinuationNone Continuation = iota
+	// ContinuationAdmitted is the same goal's first native continuation turn started on the resumed branch. It
+	// claims no provider success.
+	//
+	// Example: "admitted".
+	ContinuationAdmitted
+	// ContinuationGated is the same goal resumed into stock's budget gate, with no run claimed.
+	//
+	// Example: "gated".
+	ContinuationGated
+	// ContinuationFailed is an activation that failed or stayed ambiguous; it is never retried.
+	//
+	// Example: "failed".
+	ContinuationFailed
+)
+
 // Version is a file version: device, inode, size and modification time.
 //
 // Example: Version{Dev: 2049, Ino: 12, Size: 157286400, ModNs: 1765000000000000000}.
@@ -147,8 +173,9 @@ type Record struct {
 	// Archive is the last archive outcome, as its owner names it.
 	Archive string `json:"archive"`
 	// Location is where the archive outcome left the original, when known.
-	Location     string `json:"location,omitempty"`
-	Continuation string `json:"continuation,omitempty"`
+	Location string `json:"location,omitempty"`
+	// Continuation is what became of the goal after a goal cut; ContinuationNone is omitted.
+	Continuation Continuation `json:"continuation,omitempty"`
 	// Episode tells this record's episode from an earlier or later one for the same journal and version; a random
 	// nonce set when the episode began.
 	Episode string `json:"episode"`
@@ -443,6 +470,44 @@ var stateNames = map[State]string{Outstanding: "outstanding", Resolved: "resolve
 var kindNames = map[Kind]string{
 	KindNone: "", KindQuiet: "resolved:quiet", KindCeiling: "resolved:ceiling", KindRestart: "resolved:restart",
 	KindGoalLeft: "resolved:goal-left",
+}
+
+// continuationNames are the continuations' JSON names.
+//
+// Example: continuationNames[ContinuationGated] is "gated".
+var continuationNames = map[Continuation]string{
+	ContinuationNone: "", ContinuationAdmitted: "admitted", ContinuationGated: "gated", ContinuationFailed: "failed",
+}
+
+// String returns c's JSON name; ContinuationNone is "".
+//
+// Example: ContinuationAdmitted.String() is "admitted".
+func (c Continuation) String() string {
+	return continuationNames[c]
+}
+
+// MarshalText writes c's JSON name; a continuation outside the set is an UnknownValueError.
+//
+// Example: json.Marshal(ContinuationFailed) is `"failed"`.
+func (c Continuation) MarshalText() ([]byte, error) {
+	name, ok := continuationNames[c]
+	if !ok {
+		return nil, UnknownValueError{Kind: "continuation", Value: strconv.Itoa(int(c))}
+	}
+	return []byte(name), nil
+}
+
+// UnmarshalText reads a continuation's JSON name; any other is an UnknownValueError.
+//
+// Example: json.Unmarshal([]byte(`"gated"`), &c) sets ContinuationGated.
+func (c *Continuation) UnmarshalText(text []byte) error {
+	for continuation, name := range continuationNames {
+		if name == string(text) {
+			*c = continuation
+			return nil
+		}
+	}
+	return UnknownValueError{Kind: "continuation", Value: string(text)}
 }
 
 // String returns s's JSON name.

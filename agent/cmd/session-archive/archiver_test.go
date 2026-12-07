@@ -108,6 +108,7 @@ type exdevFS struct{}
 
 func (exdevFS) RenameNoReplace(string, string) error { return syscall.EXDEV }
 func (exdevFS) Link(string, string) error            { return syscall.EXDEV }
+func (exdevFS) SyncDir(dir string) error             { return syncDir(dir) }
 
 // syncBuffer is a goroutine-safe log sink.
 type syncBuffer struct {
@@ -475,6 +476,9 @@ func TestMirrorMerge(t *testing.T) {
 }
 
 // openOnLinkFS opens Target (making it live) when a blob is linked, i.e. during blob preservation.
+// SyncDir syncs dir for real.
+func (openOnLinkFS) SyncDir(dir string) error { return syncDir(dir) }
+
 type openOnLinkFS struct {
 	Target string
 	Opened *[]*os.File
@@ -1121,6 +1125,9 @@ func TestBigMovesOtherFiles(t *testing.T) {
 }
 
 // heldOnLinkFS marks Held[ID] when a blob is linked, i.e. during blob preservation.
+// SyncDir syncs dir for real.
+func (heldOnLinkFS) SyncDir(dir string) error { return syncDir(dir) }
+
 type heldOnLinkFS struct {
 	Held map[SessionID]bool
 	ID   SessionID
@@ -1394,6 +1401,9 @@ func TestUnusedKeepsLiveAncestry(t *testing.T) {
 
 // spawnOnLinkFS creates a new transcript naming Parent and marks it held when a blob is linked, i.e. during
 // preparation, as a session started from a parent's path would.
+// SyncDir syncs dir for real.
+func (spawnOnLinkFS) SyncDir(dir string) error { return syncDir(dir) }
+
 type spawnOnLinkFS struct {
 	Child  string
 	Parent string
@@ -2115,7 +2125,7 @@ func unmetEpisode(
 	require.NoError(t, err)
 	r := unmetrecord.Record{
 		Identity: unmetrecord.Identity{Generation: 1, Journal: path, SessionID: string(h.ID), Version: v},
-		State:    unmetrecord.Outstanding, Since: testNow.UTC(), Reason: "busy", Continuation: "failed",
+		State:    unmetrecord.Outstanding, Since: testNow.UTC(), Reason: "busy", Continuation: unmetrecord.ContinuationFailed,
 		Episode: unmetrecord.NewEpisode(),
 	}
 	require.NoError(t, unmetrecord.Update(dir, path, func(*unmetrecord.Record) *unmetrecord.Record { return &r }))
@@ -2174,7 +2184,7 @@ func TestColdArchivalReconcilesOnlyItsExactEpisode(t *testing.T) {
 			assert.Contains(t, []string{coldMoved, coldReplaced}, got.Archive)
 			assert.NotEmpty(t, got.Location, "the original's location is recorded")
 			assert.True(t, before.Since.Equal(got.Since), "sinceUTC survives")
-			assert.Equal(t, "failed", got.Continuation, "an independent continuation result survives")
+			assert.Equal(t, unmetrecord.ContinuationFailed, got.Continuation, "an independent continuation result survives")
 		})
 	}
 }

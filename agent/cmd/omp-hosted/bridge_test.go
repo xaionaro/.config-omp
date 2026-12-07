@@ -136,7 +136,7 @@ func TestAnOrderedExitPlacesTheLastReportedJournal(t *testing.T) {
 	require.NoError(t, os.WriteFile(other, nil, 0o600))
 	r.m.Control.events <- ControlMessage{Op: OpHello, Generation: 1, Conn: r.s.conn, SessionFile: other, SessionID: "T",
 		FileID: fileID(t, other)}
-	r.m.Control.events <- ControlMessage{Op: OpClosed, Conn: r.s.conn}
+	r.m.Control.events <- ControlMessage{Op: OpClosed, Conn: r.s.conn, CleanEOF: true}
 	require.NoError(t, os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600))
 	<-r.s.gen.Exited()
 

@@ -91,6 +91,10 @@ type FileSystem interface {
 		src string,
 		dst string,
 	) error
+	// SyncDir makes the renames and links in directory dir durable.
+	//
+	// Example: err := fsys.SyncDir("/h/p").
+	SyncDir(dir string) error
 }
 
 // osFileSystem is the real FileSystem: renameat2(RENAME_NOREPLACE) and link(2).
@@ -116,6 +120,13 @@ func (osFileSystem) Link(
 	dst string,
 ) error {
 	return os.Link(src, dst)
+}
+
+// SyncDir implements FileSystem with fsync(2) of the directory.
+//
+// Example: err := osFileSystem{}.SyncDir("/h/p").
+func (osFileSystem) SyncDir(dir string) error {
+	return syncDir(dir)
 }
 
 // renameNoReplace renames src to dst atomically, failing with EEXIST instead of replacing an existing dst.
