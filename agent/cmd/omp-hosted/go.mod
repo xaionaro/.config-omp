@@ -38,6 +38,10 @@ require omp.local/unmetrecord v0.0.0
 
 replace omp.local/unmetrecord => ../unmetrecord
 
-require omp.local/stockbuild v0.0.0
+require (
+	github.com/coreos/go-systemd/v22 v22.7.0
+	github.com/godbus/dbus/v5 v5.1.0
+	omp.local/stockbuild v0.0.0
+)
 
 replace omp.local/stockbuild => ../stockbuild

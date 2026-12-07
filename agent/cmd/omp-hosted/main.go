@@ -117,7 +117,12 @@ func runOmp(
 		}
 		return 1, syscall.Exec(stock, append([]string{stockName}, args...), os.Environ())
 	}
-	h := Host{Stock: stock, ResolveStock: resolveStock, Archive: plan.Archive, Runtime: plan.Enrollment.Runtime, Args: args, SessionDir: plan.SessionDir}
+	scope, err := AcquireScope(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "omp-hosted: hosting is unavailable, running omp unhosted; its journal is not bounded: %v\n", err)
+		return 1, syscall.Exec(stock, append([]string{stockName}, args...), os.Environ())
+	}
+	h := Host{Stock: stock, ResolveStock: resolveStock, Scope: scope, Archive: plan.Archive, Runtime: plan.Enrollment.Runtime, Args: args, SessionDir: plan.SessionDir}
 	return h.Run(ctx)
 }
 

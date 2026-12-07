@@ -33,6 +33,8 @@ type Host struct {
 	Stock string
 	// ResolveStock, when set, re-resolves the stock entry with the launcher's checks at each selection.
 	ResolveStock func() (string, error)
+	// Scope is the private delegated cgroup every generation and placement attempt runs in its own leaf of.
+	Scope *Scope
 	// Archive is the session-archive binary that places journals.
 	Archive string
 	// Runtime are the user's runtime options a successor repeats, normalized by Enroll.
