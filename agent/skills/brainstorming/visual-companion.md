@@ -14,51 +14,28 @@ The server watches a directory for HTML files and serves the newest one to the b
 
 ## Starting a Session
 
-```bash
-# Start server with persistence (mockups saved to project)
-scripts/start-server.sh --project-dir /path/to/project
+Where detached processes survive, run `scripts/start-server.sh --project-dir /path/to/project --background` and take the startup JSON from its response. Where detached processes are reaped—including nonempty `OMP_CI`, MSYS/Cygwin/MinGW, or nonempty `MSYSTEM`—run `scripts/start-server.sh --project-dir /path/to/project --foreground` as an omp named service with ready log `server-started`. Take the startup JSON from that event. Use the matching route in [Cleaning Up](#cleaning-up).
 
-# Returns: {"type":"server-started","port":52341,"url":"http://localhost:52341",
-#           "screen_dir":"/path/to/project/.omp/brainstorm/12345-1706000000/content",
-#           "state_dir":"/path/to/project/.omp/brainstorm/12345-1706000000/state"}
+Startup JSON:
+
+```json
+{"type":"server-started","port":52341,"url":"http://localhost:52341",
+ "screen_dir":"/path/to/project/.omp/brainstorm/12345-1706000000/content",
+ "state_dir":"/path/to/project/.omp/brainstorm/12345-1706000000/state"}
 ```
 
-Save `screen_dir` and `state_dir` from the response. Tell user to open the URL.
+Save `screen_dir` and `state_dir` from the startup JSON. Tell user to open the URL.
 
-**Finding connection info:** Take the startup JSON from the default-mode response or, in foreground mode, from the `server-started` event on its output. To recover connection details later, read `$STATE_DIR/server-info`. When using `--project-dir`, check `<project>/.omp/brainstorm/` for the session directory.
+**Finding connection info:** To recover connection details later, read `$STATE_DIR/server-info`. When using `--project-dir`, check `<project>/.omp/brainstorm/` for the session directory.
 
-**Note:** Pass the project root as `--project-dir` so mockups persist in `.omp/brainstorm/` and survive server restarts. Without it, files go to `/tmp` and get cleaned up. Remind the user to add `.omp/brainstorm/` to `.gitignore` if it's not already there.
+**Note:** Pass the project root as `--project-dir` so mockups persist in `.omp/brainstorm/` and survive server restarts. For non-project sessions, see [Cleaning Up](#cleaning-up). Remind the user to add `.omp/brainstorm/` to `.gitignore` if it's not already there.
 
-**Launching the server with omp:**
-
-Run `scripts/start-server.sh` with the shell execution tool:
-
-```bash
-# Default mode returns startup JSON.
-scripts/start-server.sh --project-dir /path/to/project
-```
-
-If foreground mode is needed, run it as an omp named service whose ready log matches `server-started`; take the startup JSON from that event, because `server-info` is written after the log. Stop it as [Cleaning Up](#cleaning-up) describes:
-
-```bash
-scripts/start-server.sh --project-dir /path/to/project --foreground
-```
-
-If the URL is unreachable from your browser (common in remote/containerized setups), bind a non-loopback host:
-
-```bash
-scripts/start-server.sh \
-  --project-dir /path/to/project \
-  --host 0.0.0.0 \
-  --url-host localhost
-```
-
-Use `--url-host` to control what hostname is printed in the returned URL JSON.
+If the URL is unreachable from your browser (common in remote/containerized setups), add `--host 0.0.0.0 --url-host localhost` to the chosen launch command to bind a non-loopback host. Use `--url-host` to control what hostname is printed in the returned URL JSON.
 
 ## The Loop
 
 1. **Check server is alive**, then **write HTML** to a new file in `screen_dir`:
-   - Before each write, confirm the server is live. For a foreground named service, check the service's status; for a script-owned server, check the startup URL. If the owner confirms the server stopped, restart through the same launch route and use its new startup JSON. Use `server-info` only to recover connection details; its absence does not prove shutdown. The server auto-exits after 30 minutes of inactivity.
+   - Before each write, check the current instance. Its `server-stopped` event or `$STATE_DIR/server-stopped` marker means it is shutting down even if its process is still running. Check the named service's status for foreground or the actual listener for script-owned background (use the startup `host` and `port` from the server host; use loopback for a wildcard bind). Failure to reach the advertised browser URL does not establish shutdown. On a stop signal or confirmed exit, clean up and restart through the same launch route; use its new startup JSON. Use `$STATE_DIR/server-info` only to recover connection details; its absence does not prove shutdown. The server begins shutdown after 30 minutes idle.
    - Use semantic filenames: `platform.html`, `visual-style.html`, `layout.html`
    - **Never reuse filenames** — each screen gets a fresh file. For iterations use `layout-v2.html`, `layout-v3.html`.
    - Write or update screen HTML with normal omp file edits; do not use shell heredocs or `cat` commands
@@ -234,7 +211,7 @@ If `$STATE_DIR/events` doesn't exist, the user didn't interact with the browser 
 
 Foreground named service: stop it with `o2ctl services stop <name>`. Do not run `stop-server.sh` against its PID file. Script-owned background server: run `scripts/stop-server.sh "$SESSION_DIR"`.
 
-Keep project-backed mockups. After the named service stops, remove its session directory only if this run created it in the configured temporary root.
+Keep project-backed mockups. The temporary root is `$OMP_TMPDIR`, default `$HOME/tmp`. After the named service stops, remove its session directory only if this run created it in that temporary root. The session directory is the parent of the startup JSON's `state_dir`.
 
 ## Reference
 

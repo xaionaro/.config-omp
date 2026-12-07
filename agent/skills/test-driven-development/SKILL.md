@@ -331,7 +331,7 @@ Can't check all boxes? You skipped TDD. Start over.
 
 ## Debugging Integration
 
-For ECI main-path work, choose proof under [Overview](#overview). Otherwise, write a failing reproduction test and follow the TDD cycle.
+For ECI main-path proof, follow [Overview](#overview). For provisional ECI Fast work, follow the [Fast procedure](../explore-critique-implement/references/fast-path.md#fast-solving-and-delegation). Outside ECI, write a failing reproduction test and follow the TDD cycle.
 
 ## Testing Anti-Patterns
 
