@@ -150,7 +150,7 @@ func (m Maintainer) continueGoal(
 	if status == goalBudgetLimited || m.interactiveContinuationOff(ctx, s.stock) {
 		return ContinuationGated
 	}
-	if !m.awaitAdmission(ctx, s, watcher, offset, resumed.EntryID, intent.Token) {
+	if !m.awaitAdmission(ctx, s, watcher, offset, resumed.EntryID, intent.Token, anchor) {
 		return ContinuationFailed
 	}
 	return ContinuationAdmitted
@@ -185,7 +185,7 @@ func (m Maintainer) awaitJournal(
 // awaitAdmission waits for both halves of the first native continuation turn: the tagged goal-continuation
 // message on the resumed branch in the journal, and the extension's continuationStarted report for token.
 //
-// Example: ok := m.awaitAdmission(ctx, s, watcher, offset, resumeID, token).
+// Example: ok := m.awaitAdmission(ctx, s, watcher, offset, resumeID, token, anchor).
 func (m Maintainer) awaitAdmission(
 	ctx context.Context,
 	s *session,
@@ -193,12 +193,18 @@ func (m Maintainer) awaitAdmission(
 	offset int64,
 	resumeID string,
 	token string,
+	anchor fileIdentity,
 ) bool {
-	// The run report names its message; the journal must hold exactly that tagged message on the resumed branch.
-	message := ""
+	// The turn report names its message by fingerprint; the journal must hold exactly one such tagged message on the
+	// resumed branch. Report and journal may come in either order; neither alone admits.
+	var turn TurnFingerprint
 	for {
-		if message != "" {
-			ok, err := ContinuationWitnessed(s.journal, offset, resumeID, message)
+		// The resumed journal must still be the placed file: a replaced one proves nothing.
+		if info, err := os.Stat(s.journal); err != nil || identityOf(info) != anchor {
+			return false
+		}
+		if turn.Digest != "" {
+			ok, err := ContinuationWitnessed(s.journal, offset, resumeID, turn)
 			if err != nil {
 				return false
 			}
@@ -210,9 +216,17 @@ func (m Maintainer) awaitAdmission(
 		case <-watcherEvents(watcher):
 		case <-watcherErrors(watcher):
 		case msg := <-m.Control.Events():
-			if msg.Generation == s.gen.Number && msg.Conn == s.conn && msg.Op == OpContinuationStarted &&
-				msg.Token == token && msg.EntryID != "" {
-				message = msg.EntryID
+			switch {
+			case msg.Op == OpClosed && msg.Conn == s.conn:
+				return false
+			case msg.Generation != s.gen.Number:
+			case msg.Op == OpHello:
+				// A switch ends the watch; Run attaches it.
+				s.switched = &msg
+				return false
+			case msg.Conn == s.conn && msg.Op == OpContinuationStarted && msg.Token == token && msg.Digest != "" &&
+				msg.Timestamp != 0:
+				turn = TurnFingerprint{Timestamp: msg.Timestamp, Digest: msg.Digest}
 			}
 		case <-s.gen.Exited():
 			return false

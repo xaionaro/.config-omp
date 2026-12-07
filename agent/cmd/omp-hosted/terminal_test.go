@@ -110,8 +110,14 @@ func TestSealCutsABlockedWriteToARealSessionPty(t *testing.T) {
 	t.Parallel()
 	g := startShell(t, `exec sleep 30`) // never reads its input
 	defer func() { _ = g.Retire(context.Background()) }()
-	term := &Terminal{in: os.Stdin}
-	term.target.Store(g.PTY)
+	// The shipped path: Open sizes the master through its raw descriptor and routes keystrokes to it.
+	outer, tty, err := pty.Open()
+	require.NoError(t, err)
+	defer outer.Close()
+	defer tty.Close()
+	require.NoError(t, pty.Setsize(tty, &pty.Winsize{Rows: 30, Cols: 100}))
+	term := &Terminal{in: tty}
+	term.Open(g.PTY)
 	done := make(chan struct{})
 	go func() {
 		term.deliver(bytes.Repeat([]byte("p"), 1<<20)) // fills the pty and blocks

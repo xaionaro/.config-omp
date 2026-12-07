@@ -7,6 +7,7 @@
  * and shows notices. It never submits input. Outside a launcher-started generation (no OMP_HOSTED_CONTROL) it does
  * nothing.
  */
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import * as net from "node:net";
 
@@ -45,6 +46,9 @@ interface ControlMessage {
 	sessionId?: string;
 	/** The journal's "dev:ino" when a hello reports it. */
 	fileId?: string;
+	/** A continuationStarted turn's message fingerprint. */
+	timestamp?: number;
+	digest?: string;
 	pending?: boolean;
 	compacting?: boolean;
 	idle?: boolean;
@@ -169,6 +173,30 @@ function sameAccounting(a: GoalAccounting, b: GoalAccounting): boolean {
 	return a.tokensUsed === b.tokensUsed && a.timeUsedSeconds === b.timeUsedSeconds && a.tokenBudget === b.tokenBudget;
 }
 
+/** A watched native continuation: the resume's token, when watching began, the fresh tagged messages the run's
+ * context holds for its next turn, and whether that turn is open. */
+interface TurnWatch {
+	token: string;
+	since: number;
+	candidates: TurnFingerprint[];
+	turnOpen: boolean;
+}
+
+/** A tagged goal-continuation message's identity: stock's message timestamp (ms) and the SHA-256 hex of its text. */
+interface TurnFingerprint {
+	timestamp: number;
+	digest: string;
+}
+
+/** The fingerprint of message when it is stock's tagged goal-continuation message with text content. */
+function fingerprintOf(message: unknown): TurnFingerprint | undefined {
+	if (!message || typeof message !== "object") return undefined;
+	const m = message as { role?: unknown; customType?: unknown; content?: unknown; timestamp?: unknown };
+	if (m.role !== "custom" || m.customType !== GOAL_CONTINUATION_TYPE) return undefined;
+	if (typeof m.content !== "string" || typeof m.timestamp !== "number") return undefined;
+	return { timestamp: m.timestamp, digest: createHash("sha256").update(m.content).digest("hex") };
+}
+
 /** Work that would be cut by a stop now: running async jobs and results still owed to the session; -1 unknown. */
 function liveJobs(c: HostedContext): number {
 	const snapshot = c.getAsyncJobSnapshot();
@@ -197,9 +225,8 @@ export default function ompHosted(pi: HostedAPI): void {
 	let onConfirm: ((ok: boolean) => void) | undefined;
 	/** The launcher's connection closed: no intent or confirmation can arrive any more. */
 	let disconnected = false;
-	/** The confirmed resume whose first native continuation turn is being watched for, by token. */
-	/** The armed C4 watch: running is a run in progress now; queued is the tagged message seen outside a run. */
-	let watching: { token: string; running: boolean; queued: boolean } | undefined;
+	/** The confirmed resume whose first native continuation turn is being watched for. */
+	let watching: TurnWatch | undefined;
 
 	/** Writes m, tagged with this generation, to the launcher. */
 	const send = (m: ControlMessage): void => {
@@ -284,6 +311,9 @@ export default function ompHosted(pi: HostedAPI): void {
 		if (!started) {
 			started = true;
 			startupLeaf = c.sessionManager.getBranch().at(-1)?.id;
+		} else {
+			// A session switch ends any watch: its turn would be another session's.
+			watching = undefined;
 		}
 		if (!socket) connect();
 		// The journal's identity as observed now, live; a journal not yet written has none.
@@ -375,48 +405,41 @@ export default function ompHosted(pi: HostedAPI): void {
 			c.shutdown();
 			return;
 		}
-		watching = { token: intent.token, running: false, queued: false };
+		watching = { token: intent.token, since: Date.now(), candidates: [], turnOpen: false };
 	};
 
 	/**
-	 * Reports the first native continuation turn after a confirmed resume: stock's goal-continuation message and a
-	 * run start, in either order. A generic start alone is not that turn.
+	 * Admits the first native continuation turn after a confirmed resume: a fresh tagged goal-continuation message
+	 * that the run's context before the turn carries and that the open turn then takes as its actual input, matched by
+	 * stock's message timestamp and text. A run start, a tag outside a turn, a historical tag or another message's
+	 * text is not that turn; what a turn or run leaves unpaired is dropped at its end.
 	 */
-	/**
-	 * Admits the first native continuation turn: the tagged message within a run, or queued just before the run that
-	 * starts next. A run without it, or one that ended before it, is not that turn.
-	 */
-	const admit = (w: { token: string }): void => {
+	const contextSeen = (event: unknown): void => {
+		const w = watching;
+		if (!w) return;
+		const messages = (event as { messages?: unknown[] } | undefined)?.messages ?? [];
+		w.candidates = messages.flatMap((m) => {
+			const fp = fingerprintOf(m);
+			return fp && fp.timestamp >= w.since ? [fp] : [];
+		});
+	};
+	const turnStarted = (): void => {
+		if (watching) watching.turnOpen = true;
+	};
+	const turnOrRunEnded = (): void => {
+		if (!watching) return;
+		watching.candidates = [];
+		watching.turnOpen = false;
+	};
+	const turnInput = (event: unknown): void => {
+		const w = watching;
+		if (!w?.turnOpen) return;
+		const fp = fingerprintOf((event as { message?: unknown } | undefined)?.message);
+		if (!fp) return;
+		const paired = w.candidates.filter((c) => c.timestamp === fp.timestamp && c.digest === fp.digest);
+		if (paired.length !== 1) return;
 		watching = undefined;
-		// The message this run carries: the newest tagged goal-continuation entry on the current branch.
-		const tagged = ctx?.sessionManager
-			.getBranch()
-			.findLast((e) => e.type === "custom_message" && e.customType === GOAL_CONTINUATION_TYPE);
-		send({ op: "continuationStarted", token: w.token, entryId: tagged?.id });
-	};
-	const runStarted = (): void => {
-		const w = watching;
-		if (!w) return;
-		w.running = true;
-		if (w.queued) admit(w);
-	};
-	const runEnded = (): void => {
-		if (watching) watching.running = false;
-	};
-	const taggedMessage = (): void => {
-		const w = watching;
-		if (!w) return;
-		if (w.running) admit(w);
-		else w.queued = true;
-	};
-
-	/** Marks stock's tagged goal-continuation message. */
-	const continuationMessage = (event: unknown): void => {
-		if (!event || typeof event !== "object" || !("message" in event)) return;
-		const message = event.message;
-		if (message && typeof message === "object" && "customType" in message && message.customType === GOAL_CONTINUATION_TYPE) {
-			taggedMessage();
-		}
+		send({ op: "continuationStarted", token: w.token, timestamp: fp.timestamp, digest: fp.digest });
 	};
 
 	pi.registerFlag(GOAL_RESTORE_FLAG, { description: "allow /goal-restore in an omp-hosted handoff", type: "boolean" });
@@ -424,10 +447,13 @@ export default function ompHosted(pi: HostedAPI): void {
 		description: "omp-hosted: resume the goal a launcher handoff paused (internal)",
 		handler: goalRestore,
 	});
-	pi.on("agent_start", runStarted);
-	pi.on("agent_end", runEnded);
-	pi.on("message_start", continuationMessage);
-	pi.on("message_end", continuationMessage);
+	pi.on("context", contextSeen);
+	pi.on("turn_start", turnStarted);
+	pi.on("turn_end", turnOrRunEnded);
+	pi.on("agent_start", turnOrRunEnded);
+	pi.on("agent_end", turnOrRunEnded);
+	pi.on("message_start", turnInput);
+	pi.on("message_end", turnInput);
 
 	pi.on("session_start", hello);
 	pi.on("session_switch", hello);

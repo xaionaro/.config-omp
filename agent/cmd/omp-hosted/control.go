@@ -212,6 +212,10 @@ type ControlMessage struct {
 	LeafID string `json:"leafId,omitempty"`
 	// EntryID is the journal entry a resume report names.
 	EntryID string `json:"entryId,omitempty"`
+	// Timestamp and Digest fingerprint the native continuation message a continuationStarted report's turn carried:
+	// stock's message timestamp (ms) and the SHA-256 hex of its text.
+	Timestamp int64  `json:"timestamp,omitempty"`
+	Digest    string `json:"digest,omitempty"`
 	// FileID is the journal's "dev:ino" as the extension observed it when reporting a Hello; absent before the file
 	// exists.
 	FileID string `json:"fileId,omitempty"`

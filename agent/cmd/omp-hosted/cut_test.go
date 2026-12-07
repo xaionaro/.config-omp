@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"os"
@@ -141,15 +143,32 @@ func (r *cutRig) fake(
 			send(ControlMessage{Op: OpResumed, Generation: 1, Token: m.Intent.Token, OK: true, Goal: "active", EntryID: "r"})
 		case OpConfirm:
 			switch state.c4 {
-			case "admitted", "mismatched":
-				r.appendJournal(`{"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation"}`)
+			case "switched":
+				send(ControlMessage{Op: OpHello, Generation: 1, SessionFile: r.journal + ".other", SessionID: "O"})
+			case "closed":
+				_ = conn.Close()
+				return
+			case "replaced":
+				data, _ := os.ReadFile(r.journal)
+				_ = os.WriteFile(r.journal+".new", data, 0o600)
+				_ = os.Rename(r.journal+".new", r.journal)
+			}
+			switch state.c4 {
+			case "admitted", "mismatched", "switched", "replaced":
+				r.appendJournal(`{"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation",` +
+					`"content":"go on","timestamp":"2026-12-07T10:00:00.123Z"}`)
 			case "untagged":
 				r.appendJournal(`{"type":"message","id":"u","parentId":"r","message":{"role":"user"}}`)
 			}
 			if state.c4 != "gated" {
-				// The run report names the message it carries; "mismatched" names another than the journaled one.
-				entry := map[string]string{"admitted": "c", "untagged": "u", "mismatched": "x"}[state.c4]
-				send(ControlMessage{Op: OpContinuationStarted, Generation: 1, Token: m.Token, EntryID: entry})
+				// The turn report fingerprints the message it carried; "mismatched" names another instant.
+				sum := sha256.Sum256([]byte("go on"))
+				at := time.Date(2026, 12, 7, 10, 0, 0, 123e6, time.UTC).UnixMilli()
+				if state.c4 == "mismatched" {
+					at++
+				}
+				send(ControlMessage{Op: OpContinuationStarted, Generation: 1, Token: m.Token, Timestamp: at,
+					Digest: hex.EncodeToString(sum[:])})
 			}
 		}
 	}
@@ -284,6 +303,9 @@ func TestGoalContinuationNeedsTheTaggedNativeTurn(t *testing.T) {
 		"admitted":                {fakeState{c4: "admitted"}, ContinuationAdmitted},
 		"untagged":                {fakeState{c4: "untagged"}, ContinuationFailed},
 		"another run's message":   {fakeState{c4: "mismatched"}, ContinuationFailed},
+		"a session switch first":  {fakeState{c4: "switched"}, ContinuationFailed},
+		"the stream ends first":   {fakeState{c4: "closed"}, ContinuationFailed},
+		"the journal is replaced": {fakeState{c4: "replaced"}, ContinuationFailed},
 		"budget gate":             {fakeState{c4: "gated"}, ContinuationGated},
 		"interactive mode is off": {fakeState{c4: "untagged", continuationModes: `["rpc"]`}, ContinuationGated},
 	} {

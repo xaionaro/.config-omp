@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -114,34 +116,6 @@ func journalWith(
 	return path
 }
 
-func TestContinuationWitnessNeedsTheTaggedTurnOnTheResumedBranch(t *testing.T) {
-	t.Parallel()
-	resume := `{"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}`
-	for name, tc := range map[string]struct {
-		lines   []string
-		witness bool
-	}{
-		"tagged continuation after the resume": {[]string{resume,
-			`{"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation"}`}, true},
-		"tagged continuation deeper on the branch": {[]string{resume, `{"type":"message","id":"m","parentId":"r"}`,
-			`{"type":"custom_message","id":"c","parentId":"m","customType":"goal-continuation"}`}, true},
-		"untagged run after the resume": {[]string{resume,
-			`{"type":"message","id":"u","parentId":"r","message":{"role":"user"}}`}, false},
-		"other custom message": {[]string{resume,
-			`{"type":"custom_message","id":"c","parentId":"r","customType":"async-result"}`}, false},
-		"tagged message on another branch": {[]string{resume,
-			`{"type":"custom_message","id":"c","parentId":"p","customType":"goal-continuation"}`}, false},
-		"tagged message before the resume": {[]string{
-			`{"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation"}`, resume}, false},
-		"a historical tagged message, not this run's": {[]string{resume,
-			`{"type":"custom_message","id":"old","parentId":"r","customType":"goal-continuation"}`}, false},
-	} {
-		ok, err := ContinuationWitnessed(journalWith(t, tc.lines...), 0, "r", "c")
-		require.NoError(t, err, name)
-		assert.Equal(t, tc.witness, ok, name)
-	}
-}
-
 func TestResumeRecordNamesTheExactNewEntryOnTheStoppedBranch(t *testing.T) {
 	t.Parallel()
 	before := `{"type":"message","id":"L","parentId":"x"}` + "\n" + `{"type":"message","id":"S","parentId":"x"}`
@@ -243,4 +217,36 @@ func TestASecondOversizeEpisodeBeginsFresh(t *testing.T) {
 	assert.Equal(t, 2, got.Identity.Generation)
 	assert.Equal(t, second.Episode, got.Episode)
 	assert.ErrorAs(t, first.Grow(dir, v), &StaleEpisodeError{}, "the old episode's handle is stale")
+}
+
+func TestContinuationWitnessNeedsTheTaggedTurnOnTheResumedBranch(t *testing.T) {
+	t.Parallel()
+	resume := `{"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}`
+	tagged := func(id, parent, content, at string) string {
+		return `{"type":"custom_message","id":"` + id + `","parentId":"` + parent +
+			`","customType":"goal-continuation","content":"` + content + `","timestamp":"` + at + `"}`
+	}
+	const at = "2026-12-07T10:00:00.123Z"
+	sum := sha256.Sum256([]byte("go on"))
+	turn := TurnFingerprint{Timestamp: time.Date(2026, 12, 7, 10, 0, 0, 123e6, time.UTC).UnixMilli(),
+		Digest: hex.EncodeToString(sum[:])}
+	for name, tc := range map[string]struct {
+		lines   []string
+		witness bool
+	}{
+		"the turn's message after the resume": {[]string{resume, tagged("c", "r", "go on", at)}, true},
+		"deeper on the branch": {[]string{resume, `{"type":"message","id":"m","parentId":"r"}`,
+			tagged("c", "m", "go on", at)}, true},
+		"untagged run after the resume": {[]string{resume,
+			`{"type":"message","id":"u","parentId":"r","message":{"role":"user"}}`}, false},
+		"on another branch":           {[]string{resume, tagged("c", "p", "go on", at)}, false},
+		"before the resume":           {[]string{tagged("c", "r", "go on", at), resume}, false},
+		"equal text, another instant": {[]string{resume, tagged("c", "r", "go on", "2026-12-07T10:00:01.000Z")}, false},
+		"another text, same instant":  {[]string{resume, tagged("c", "r", "stop", at)}, false},
+		"two matching entries":        {[]string{resume, tagged("c", "r", "go on", at), tagged("d", "c", "go on", at)}, false},
+	} {
+		ok, err := ContinuationWitnessed(journalWith(t, tc.lines...), 0, "r", turn)
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.witness, ok, name)
+	}
 }

@@ -3,12 +3,14 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"strconv"
+	"time"
 )
 
 // C4 handoff for an active goal: instead of stock --restore (which would re-run the interrupted turn and its
@@ -176,10 +178,10 @@ type journalEntry struct {
 // ends; it reports whether visit stopped it.
 //
 // Example: found, err := scanAfter(journal, offset, func(e journalEntry) bool { return e.ID == id }).
-func scanAfter(
+func scanAfter[E any](
 	journal string,
 	offset int64,
-	visit func(journalEntry) bool,
+	visit func(E) bool,
 ) (_ bool, _err error) {
 	f, err := os.Open(journal)
 	if err != nil {
@@ -192,7 +194,7 @@ func scanAfter(
 	r := bufio.NewReader(f)
 	for {
 		line, err := r.ReadBytes('\n')
-		var e journalEntry
+		var e E
 		if json.Unmarshal(line, &e) == nil && visit(e) {
 			return true, nil
 		}
@@ -280,10 +282,11 @@ func ContinuationWitnessed(
 	journal string,
 	offset int64,
 	resumeID string,
-	messageID string,
+	turn TurnFingerprint,
 ) (bool, error) {
 	branch := map[string]struct{}{}
-	return scanAfter(journal, offset, func(e journalEntry) bool {
+	matches := 0
+	_, err := scanAfter(journal, offset, func(e continuationEntry) bool {
 		_, onBranch := branch[e.ParentID]
 		switch {
 		case e.ID == resumeID && resumeID != "":
@@ -293,8 +296,51 @@ func ContinuationWitnessed(
 			return false
 		}
 		branch[e.ID] = struct{}{}
-		return e.ID == messageID && e.Type == customMessageEntry && e.CustomType == goalContinuationType
+		if e.Type == customMessageEntry && e.CustomType == goalContinuationType && turn.matches(e) {
+			matches++
+		}
+		return false
 	})
+	return err == nil && matches == 1, err
+}
+
+// TurnFingerprint identifies the native continuation message a turn carried: stock's own message timestamp (ms)
+// and the SHA-256 of its text content, as the extension saw them as that turn's input.
+//
+// Example: TurnFingerprint{Timestamp: 1765000000000, Digest: "ab12..."}.
+type TurnFingerprint struct {
+	Timestamp int64
+	Digest    string
+}
+
+// matches reports whether journal entry e is the message turn names: the same timestamp, which stock keeps on the
+// entry, and the same text content.
+//
+// Example: if turn.matches(e) { count it }.
+func (turn TurnFingerprint) matches(e continuationEntry) bool {
+	at, err := time.Parse(time.RFC3339Nano, e.Timestamp)
+	if err != nil || turn.Timestamp == 0 || at.UnixMilli() != turn.Timestamp {
+		return false
+	}
+	var text string
+	if json.Unmarshal(e.Content, &text) != nil {
+		return false
+	}
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:]) == turn.Digest
+}
+
+// continuationEntry is a journal entry read for a continuation witness: the tree fields, the tag, and a custom
+// message's timestamp and content.
+//
+// Example: {"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation","content":"go","timestamp":"2026-12-07T10:00:00.000Z"}.
+type continuationEntry struct {
+	Type       string          `json:"type"`
+	ID         string          `json:"id"`
+	ParentID   string          `json:"parentId"`
+	CustomType string          `json:"customType"`
+	Timestamp  string          `json:"timestamp"`
+	Content    json.RawMessage `json:"content"`
 }
 
 // GoalRestoreError is a C4 handoff that did not end in a confirmed resume of the same goal.
