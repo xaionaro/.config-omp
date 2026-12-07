@@ -80,11 +80,11 @@ func (m Maintainer) deferBusy(
 		}
 		return
 	}
-	goalID := ""
+	var goalID GoalID
 	if ParseGoalStatus(status.Goal) == GoalActive {
-		goalID = string(status.GoalID)
+		goalID = status.GoalID
 	}
-	id := JournalIdentity{Generation: int(s.gen.Number), Journal: s.journal, SessionID: string(s.id), GoalID: goalID, Version: s.version}
+	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: goalID, Version: s.version}
 	// The one warning names the actual reason no cut is taken; only a busy wait (no reason) uses the busy wording.
 	m.Term.Notice(unmetWarning(id, reason))
 	if reason == "" {
@@ -99,18 +99,18 @@ func (m Maintainer) deferBusy(
 }
 
 // continueGoal arms the C4 successor with a one-use intent and waits for its resume report naming the new native
-// resume entry. The intent names the branch the predecessor actually stopped at: stoppedLeaf (its final sample) or
-// the single chain stock durably grew from it before the stop, with the goal's accounting there, both read from the
-// session's own placed file anchor; without them nothing is armed. It confirms the startup command only when that
-// exact entry, for the same goal, is durable in the anchored journal after offset, directly on stock's startup
-// pause descending from the stopped leaf, and the successor's stream neither ended nor switched meanwhile; it does
-// not wait for the continuation there, which stock schedules only after the command returns. A resume that stock
-// persisted budget-limited is Gated. Otherwise the goal counts as admitted only on the successor's first native
-// continuation turn: stock's goal-continuation message on the branch grown from the resume entry, and the
-// extension's report that a run started with it, in either order. A refusal, a missing record or the budget's end
-// without that witness is ContinuationFailed and is never retried.
+// resume entry. The intent names stopped, the branch the predecessor's placed journal replays to and the goal's
+// accounting there, which the caller read before it started the successor (StoppedBranch). It confirms the startup
+// command only when that exact entry, for the same goal, is durable in the anchored journal after offset, directly
+// on stock's startup pause descending from the stopped leaf, and the successor's stream neither ended nor switched
+// before it was seen, including a stream end already queued then; it does not wait for the continuation there,
+// which stock schedules only after the command returns. A resume that stock persisted budget-limited is Gated.
+// Otherwise the goal counts as admitted only on the successor's first native continuation turn: stock's
+// goal-continuation message on the branch grown from the resume entry, and the extension's report that a run
+// started with it, in either order. A refusal, a missing record or the budget's end without that witness is
+// ContinuationFailed and is never retried.
 //
-// Example: c := m.continueGoal(ctx, s, watcher, 1, SealQuiet, goalID, sealed.LeafID, placed, sizeAtStart).
+// Example: c := m.continueGoal(ctx, s, watcher, 1, SealQuiet, goalID, stopped, placed, sizeAtStart).
 func (m Maintainer) continueGoal(
 	ctx context.Context,
 	s *session,
@@ -118,7 +118,7 @@ func (m Maintainer) continueGoal(
 	predecessor GenerationNumber,
 	cut SealDecision,
 	goalID GoalID,
-	stoppedLeaf EntryID,
+	stopped StoppedGoal,
 	anchor fileIdentity,
 	offset int64,
 ) ContinuationOutcome {
@@ -126,12 +126,7 @@ func (m Maintainer) continueGoal(
 	if err != nil {
 		return ContinuationFailed
 	}
-	leaf, accounting, err := StoppedBranch(s.journal, anchor, offset, s.id, stoppedLeaf, goalID)
-	if err != nil {
-		logger.Warnf(ctx, "omp-hosted: not resuming the goal: %v", err)
-		return ContinuationFailed
-	}
-	intent.StoppedLeaf, intent.Accounting = leaf, accounting
+	intent.StoppedLeaf, intent.Accounting = stopped.Leaf, stopped.Accounting
 	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpArm, Intent: &intent}); err != nil {
 		return ContinuationFailed
 	}
@@ -143,7 +138,7 @@ func (m Maintainer) continueGoal(
 	durable := m.awaitJournal(ctx, s, watcher, func() (bool, error) {
 		var found bool
 		var err error
-		status, found, err = ResumeRecord(s.journal, anchor, offset, goalID, resumed.EntryID, leaf)
+		status, found, err = ResumeRecord(s.journal, anchor, offset, goalID, resumed.EntryID, stopped.Leaf)
 		return found, err
 	})
 	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpConfirm, Token: intent.Token, OK: durable}); err != nil || !durable {
@@ -159,7 +154,7 @@ func (m Maintainer) continueGoal(
 }
 
 // awaitJournal evaluates check now and again on every journal write until it holds, fails, the successor's stream
-// ends or switches session, or the generation or ctx ends.
+// ends or switches session, or the generation or ctx ends. A stream end already queued when check holds wins.
 //
 // Example: ok := m.awaitJournal(ctx, s, watcher, func() (bool, error) { return ResumeRecord(...) }).
 func (m Maintainer) awaitJournal(
@@ -171,7 +166,7 @@ func (m Maintainer) awaitJournal(
 	for {
 		ok, err := check()
 		if err != nil || ok {
-			return ok
+			return ok && !m.queuedStreamEnd(s)
 		}
 		select {
 		case <-watcherEvents(watcher):
@@ -183,6 +178,23 @@ func (m Maintainer) awaitJournal(
 		case <-s.gen.Exited():
 			return false
 		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// queuedStreamEnd takes the control events already queued and reports whether one of them ends the C4 exchange
+// with s's generation (streamEnded): a durable fact seen on disk does not outrun a stream end that came first.
+//
+// Example: if ok && !m.queuedStreamEnd(s) { confirm }.
+func (m Maintainer) queuedStreamEnd(s *session) bool {
+	for {
+		select {
+		case msg := <-m.Control.Events():
+			if s.streamEnded(msg) {
+				return true
+			}
+		default:
 			return false
 		}
 	}
@@ -233,7 +245,7 @@ func (m Maintainer) awaitAdmission(
 				return false
 			}
 			if ok {
-				return true
+				return !m.queuedStreamEnd(s)
 			}
 		}
 		select {
@@ -351,7 +363,6 @@ func (m Maintainer) placeAfterExit(
 	if err != nil || !info.Mode().IsRegular() || TriggerFor(info.Size()) == TriggerNone {
 		return
 	}
-	s.size = info.Size()
 	ctx, cancel := context.WithTimeout(ctx, m.budget())
 	defer cancel()
 	outcome, report := PlaceFailed, PlaceReport{}
@@ -361,6 +372,10 @@ func (m Maintainer) placeAfterExit(
 	stopped, err := stoppedTarget(s)
 	if err == nil {
 		authorized = stopped
+	}
+	// Like the identity, the recorded size is the checked or the last authorized one's, never a substitute's.
+	s.size = authorized.Size
+	if err == nil {
 		var sel *stockbuild.Binding
 		if sel, err = m.selectStock(); err == nil {
 			outcome, report, err = m.place(ctx, s.journal, stopped, s.id, sel)
@@ -370,11 +385,13 @@ func (m Maintainer) placeAfterExit(
 	if err != nil {
 		logger.Warnf(ctx, "omp-hosted: placing %s after exit: %v", s.journal, err)
 	}
-	if _, proven := placementReceipt(outcome, report, s.journal, s.id, stopped); !proven {
+	// The placed size is the receipted result's, checked on disk; the body's own size claim proves nothing.
+	anchor, proven := placementReceipt(outcome, report, s.journal, s.id, stopped)
+	if !proven {
 		outcome = PlaceFailed
 	}
-	r := Resolution{Kind: ResolvedRestart, Archive: outcome, Size: report.Size, Location: report.Backup, Checked: stopped}
-	id := JournalIdentity{Generation: int(s.gen.Number), Journal: s.journal, SessionID: string(s.id),
+	r := Resolution{Kind: ResolvedRestart, Archive: outcome, Size: anchor.Size, Location: report.Backup, Checked: stopped}
+	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id,
 		Version: authorized}
 	if s.record != nil && !s.record.matches(id, false) {
 		s.record = nil

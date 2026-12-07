@@ -10,7 +10,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,6 +79,15 @@ func appendTo(
 	require.NoError(t, errors.Join(err, f.Close()))
 }
 
+// row3OffBranch is an off-branch entry id on parent that replays to the captured leaf active (stock's late usage).
+func row3OffBranch(
+	id string,
+	parent string,
+	active string,
+) string {
+	return `{"type":"model_usage","id":"` + id + `","parentId":"` + parent + `","activeLeafId":"` + active + `"}`
+}
+
 func TestRow3ArmNamesTheActualStoppedBranch(t *testing.T) {
 	t.Parallel()
 	p := row3Mode("p", "", "goal", "active", "10")
@@ -85,15 +97,24 @@ func TestRow3ArmNamesTheActualStoppedBranch(t *testing.T) {
 		leaf   EntryID
 		tokens json.Number
 	}{
-		"C-15 A-17 B-18 the descendant Q, not P or the later tail sibling": {
-			lines: []string{row3Header, p, row3Mode("q", "p", "goal", "active", "12"), row3Mode("x", "", "goal", "active", "99")},
+		"C-15 A-17 B-18 the descendant Q, not P or the later off-branch tail": {
+			lines: []string{row3Header, p, row3Mode("q", "p", "goal", "active", "12"), row3OffBranch("x", "", "q")},
 			leaf:  "q", tokens: "12"},
 		"E2E-1 stock's exit and aborted reply below P": {
 			lines: []string{row3Header, p, row3Exit, row3Abort}, leaf: "abort", tokens: "10"},
-		"C-15 control stopped at P": {lines: []string{row3Header, p, row3Mode("x", "", "goal", "active", "99")},
+		"C-15 control stopped at P": {lines: []string{row3Header, p, row3OffBranch("x", "", "p")},
 			leaf: "p", tokens: "10"},
-		"B-18 a fork below P accounts for no branch": {
-			lines: []string{row3Header, p, row3Mode("q", "p", "goal", "active", "12"), row3Mode("y", "p", "goal", "active", "13")}},
+		"B-18 a sampling change below Q keeps Q": {lines: []string{row3Header, p, row3Mode("q", "p", "goal", "active", "12"),
+			`{"type":"sampling_change","id":"s","parentId":"q","activeLeafId":"q","sampling":{}}`}, leaf: "q", tokens: "12"},
+		"A-17 a metadata child of P keeps P": {lines: []string{row3Header, p,
+			`{"type":"model_usage","id":"u","parentId":"p","activeLeafId":"p"}`}, leaf: "p", tokens: "10"},
+		"B-18 a fork below P replays its newest self-selected leaf": {
+			lines: []string{row3Header, p, row3Mode("q", "p", "goal", "active", "12"), row3Mode("y", "p", "goal", "active", "13")},
+			leaf:  "y", tokens: "13"},
+		"B-18 a dangling captured leaf falls back to the newest self-selected": {lines: []string{row3Header, p,
+			row3Mode("q", "p", "goal", "active", "12"), row3OffBranch("u", "q", "gone")}, leaf: "q", tokens: "12"},
+		"B-18 a replayed leaf off P's branch accounts for no branch": {
+			lines: []string{row3Header, p, row3Mode("z", "", "goal", "active", "13")}},
 		"A-17 C-26 an unrelated header": {lines: []string{`{"type":"session","version":3,"id":"OTHER"}`, p,
 			row3Mode("q", "p", "goal", "active", "12")}},
 		"C-26 the checked binding swapped before the arm": {lines: []string{row3Header, p}, swap: true},
@@ -120,7 +141,11 @@ func TestRow3ArmNamesTheActualStoppedBranch(t *testing.T) {
 				require.NoError(t, os.Rename(other, r.journal))
 			}
 
-			got := r.m.continueGoal(ctx, r.s, nil, 1, SealForcedGoal, "G", "p", identityOf(info), info.Size())
+			got := ContinuationFailed
+			// As restore does: the stopped branch is read from the checked stopped journal before anything runs.
+			if stopped, err := StoppedBranch(r.journal, identityOf(info), info.Size(), r.s.id, "p", "G"); err == nil {
+				got = r.m.continueGoal(ctx, r.s, nil, 1, SealForcedGoal, "G", stopped, identityOf(info), info.Size())
+			}
 
 			assert.Equal(t, ContinuationFailed, got, "the fake refuses every resume")
 			if tc.leaf == "" {
@@ -260,7 +285,9 @@ func row3Continue(
 	t.Helper()
 	info, err := os.Stat(r.journal)
 	require.NoError(t, err)
-	return r.m.continueGoal(ctx, r.s, watcher, 1, SealForcedGoal, "G", "p", identityOf(info), info.Size())
+	stopped, err := StoppedBranch(r.journal, identityOf(info), info.Size(), r.s.id, "p", "G")
+	require.NoError(t, err)
+	return r.m.continueGoal(ctx, r.s, watcher, 1, SealForcedGoal, "G", stopped, identityOf(info), info.Size())
 }
 
 func TestRow3DurabilityWaitEndsOnTheStream(t *testing.T) {
@@ -336,8 +363,9 @@ func TestRow3AdmissionNeedsTheExactStreamAndDisk(t *testing.T) {
 		"B-22 persistence and another input":           {[]string{"persist", "other"}, ContinuationFailed},
 		"A-22 C-25 EOF first, the report on a stale stream": {[]string{"persist", "eof", "stale"},
 			ContinuationFailed},
-		"A-22 a switch first, then the report":     {[]string{"persist", "switch", "report"}, ContinuationFailed},
-		"A-22 C-25 control: the report before EOF": {[]string{"persist", "report", "eof"}, ContinuationAdmitted},
+		"A-22 a switch first, then the report": {[]string{"persist", "switch", "report"}, ContinuationFailed},
+		// The stream ends only after the outcome (rig cleanup): an EOF already queued when the witness is read wins.
+		"A-22 C-25 control: the report before EOF": {[]string{"persist", "report"}, ContinuationAdmitted},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -489,4 +517,179 @@ func blockingDup(
 	blocking := os.NewFile(uintptr(dup), f.Name())
 	t.Cleanup(func() { _ = blocking.Close() })
 	return blocking
+}
+
+// row3StockJournal returns the lines of the real stock 19.4.8 journal of E2E-1, each with its newline.
+func row3StockJournal(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "e2e1-stock-19.4.8.jsonl"))
+	require.NoError(t, err)
+	return strings.SplitAfter(strings.TrimSuffix(string(data), "\n"), "\n")
+}
+
+const (
+	// row3StockSession, row3StockGoal and row3StockSampled are the E2E-1 journal's session, goal and the leaf of the
+	// final busy sample (stock's goal-continuation message); stock then wrote its exit and aborted reply.
+	row3StockSession = "01a251ba-803a-7641-8783-bd040221df8a"
+	row3StockGoal    = "15ebbbfb8111a4cc"
+	row3StockSampled = "133ce926"
+	// row3StockStopped counts the lines the stopped predecessor wrote (through the aborted reply 276ab9ea); the
+	// next two are the successor's session_activation and its startup pause 497751aa.
+	row3StockStopped = 20
+)
+
+func TestRow3RealStockChainResumes(t *testing.T) {
+	t.Parallel()
+	lines := row3StockJournal(t)
+	arms := make(chan GoalRestoreIntent, 1)
+	confirms := make(chan bool, 1)
+	r, _ := row3Rig(t, func(r *cutRig, m ControlMessage, send func(ControlMessage), _ net.Conn) {
+		if m.Op == OpConfirm {
+			confirms <- m.OK
+			return
+		}
+		arms <- *m.Intent
+		// The successor: stock's own activation and startup pause exactly as recorded, then the resume on the pause.
+		r.appendJournal(strings.TrimSuffix(lines[row3StockStopped]+lines[row3StockStopped+1], "\n"))
+		r.appendJournal(`{"type":"mode_change","id":"res","parentId":"497751aa","mode":"goal","data":{"goal":{"id":"` +
+			row3StockGoal + `","status":"active","tokensUsed":2,"timeUsedSeconds":4}}}`)
+		send(ControlMessage{Op: OpResumed, Generation: 1, Token: m.Intent.Token, OK: true, EntryID: "res"})
+	})
+	require.NoError(t, os.WriteFile(r.journal, []byte(strings.Join(lines[:row3StockStopped], "")), 0o600))
+	r.s.id = row3StockSession
+	info, err := os.Stat(r.journal)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	stopped, err := StoppedBranch(r.journal, identityOf(info), info.Size(), r.s.id, row3StockSampled, row3StockGoal)
+	require.NoError(t, err)
+	got := r.m.continueGoal(ctx, r.s, nil, 1, SealForcedGoal, row3StockGoal, stopped, identityOf(info), info.Size())
+
+	assert.Equal(t, ContinuationFailed, got, "no continuation turn is played")
+	require.Len(t, arms, 1)
+	arm := <-arms
+	assert.Equal(t, EntryID("276ab9ea"), arm.StoppedLeaf, "stock's aborted reply is the replayed stopped leaf")
+	assert.Equal(t, GoalAccounting{TokensUsed: "2", TimeUsedSeconds: "4"}, arm.Accounting)
+	require.Len(t, confirms, 1)
+	assert.True(t, <-confirms, "the resume on stock's recorded startup pause is confirmed")
+}
+
+// row3QueueThenOpen makes the next journal open after armed is set run queue (which puts a stream event in the
+// launcher's control queue) and then write, so a durable fact lands with the stream fact already queued.
+func row3QueueThenOpen(
+	t *testing.T,
+	r *cutRig,
+	armed *atomic.Bool,
+	queue func(),
+	write func(),
+) {
+	t.Helper()
+	openJournal = func(path string) (*os.File, error) {
+		if armed.CompareAndSwap(true, false) {
+			queue()
+			for len(r.m.Control.events) == 0 {
+				runtime.Gosched()
+			}
+			write()
+		}
+		return os.Open(path)
+	}
+	t.Cleanup(func() { openJournal = os.Open })
+}
+
+func TestRow3QueuedStreamEndOvertakesLateDisk(t *testing.T) {
+	// Not parallel: the read-boundary barrier replaces the package's journal opener.
+	durable := row3Mode("q", "p", "goal_paused", "paused", "10") + "\n" + row3Mode("r", "q", "goal", "active", "10")
+	for name, tc := range map[string]struct {
+		admission bool
+		end       string
+		want      ContinuationOutcome
+		confirmed bool
+	}{
+		"B-19 a queued switch before the durable resume":    {end: "switch", want: ContinuationFailed},
+		"B-19 control: the durable resume confirms":         {want: ContinuationFailed, confirmed: true},
+		"A-22 a queued EOF before the turn's witness":       {admission: true, end: "eof", want: ContinuationFailed, confirmed: true},
+		"A-22 a queued switch before the turn's witness":    {admission: true, end: "switch", want: ContinuationFailed, confirmed: true},
+		"A-22 control: the witness after the report admits": {admission: true, want: ContinuationAdmitted, confirmed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var armed atomic.Bool
+			confirms := make(chan bool, 2)
+			var conn net.Conn
+			var send func(ControlMessage)
+			r, watcher := row3Rig(t, func(r *cutRig, m ControlMessage, s func(ControlMessage), c net.Conn) {
+				conn, send = c, s
+				if m.Op == OpConfirm {
+					confirms <- m.OK
+					if m.OK && tc.admission {
+						report := row3Turn(0)
+						report.Token = m.Token
+						armed.Store(true)
+						send(report)
+					}
+					return
+				}
+				if tc.admission {
+					r.appendJournal(durable)
+				} else {
+					armed.Store(true)
+				}
+				send(ControlMessage{Op: OpResumed, Generation: 1, Token: m.Intent.Token, OK: true, EntryID: "r"})
+			})
+			row3QueueThenOpen(t, r, &armed, func() {
+				switch tc.end {
+				case "switch":
+					send(ControlMessage{Op: OpHello, Generation: 1, SessionFile: r.journal + ".other", SessionID: "O"})
+				case "eof":
+					_ = conn.Close()
+				default:
+					send(ControlMessage{Op: OpChanged, Generation: 1})
+				}
+			}, func() {
+				if tc.admission {
+					r.appendJournal(row3Tag("r"))
+					return
+				}
+				r.appendJournal(durable)
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			assert.Equal(t, tc.want, row3Continue(ctx, t, r, watcher))
+			got := false
+			for len(confirms) > 0 {
+				got = got || <-confirms
+			}
+			assert.Equal(t, tc.confirmed, got, "a positive confirm only without a queued stream end")
+		})
+	}
+}
+
+func TestRow3StoppedBranchKeepsNoPayloads(t *testing.T) {
+	// Not parallel: it measures the process's allocations.
+	payload := strings.Repeat("x", 256<<10)
+	lines := []string{row3Header, row3Mode("p", "", "goal", "active", "10")}
+	parent := "p"
+	for i := range 24 {
+		id := "m" + strconv.Itoa(i)
+		lines = append(lines, `{"type":"message","id":"`+id+`","parentId":"`+parent+
+			`","message":{"role":"assistant","content":[{"type":"text","text":"`+payload+`"}]}}`)
+		parent = id
+	}
+	journal := journalWith(t, lines...)
+	info, err := os.Stat(journal)
+	require.NoError(t, err)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	stopped, err := StoppedBranch(journal, identityOf(info), info.Size(), "S", "p", "G")
+	runtime.ReadMemStats(&after)
+
+	require.NoError(t, err)
+	assert.Equal(t, EntryID("m23"), stopped.Leaf)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("allocated %d bytes for a %d-byte journal", allocated, info.Size())
+	assert.Less(t, allocated, uint64(info.Size())*5/2, "the replay keeps no copy of message payloads")
 }

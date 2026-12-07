@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -203,10 +204,24 @@ type journalEntry struct {
 		} `json:"goal"`
 	} `json:"data"`
 	Message struct {
-		Role       string          `json:"role"`
-		StopReason string          `json:"stopReason"`
-		Content    json.RawMessage `json:"content"`
+		Role       string       `json:"role"`
+		StopReason string       `json:"stopReason"`
+		Content    emptyContent `json:"content"`
 	} `json:"message"`
+}
+
+// emptyContent records only whether a message's content is the empty array, never the content itself, so a scan
+// over a journal of large replies keeps none of them.
+//
+// Example: stock's empty aborted reply {"content":[]} decodes to true.
+type emptyContent bool
+
+// UnmarshalJSON sets c to whether data is the empty JSON array.
+//
+// Example: json.Unmarshal(line, &entry) fills entry.Message.Content.
+func (c *emptyContent) UnmarshalJSON(data []byte) error {
+	*c = emptyContent(bytes.Equal(bytes.TrimSpace(data), []byte("[]")))
+	return nil
 }
 
 // isGoalMode reports whether e is a mode_change of goalID to mode.
@@ -229,7 +244,7 @@ func (e journalEntry) isStockPassage() bool {
 	case e.Type == customEntry && (e.CustomType == sessionExitType || e.CustomType == sessionActivationType):
 		return true
 	case e.Type == messageEntry:
-		return e.Message.Role == "assistant" && e.Message.StopReason == "aborted" && string(e.Message.Content) == "[]"
+		return e.Message.Role == "assistant" && e.Message.StopReason == "aborted" && bool(e.Message.Content)
 	default:
 		return false
 	}
@@ -334,10 +349,14 @@ func ResumeRecord(
 		return "", false, nil
 	}
 	written := map[EntryID]journalEntry{}
-	found, err := scanAnchored(journal, anchor, offset, -1, func(e journalEntry) bool {
-		written[e.ID] = e
-		return e.ID == entryID
-	})
+	found, err := scanAnchored(journal, anchor, offset, -1,
+		// collect what the successor wrote, up to the reported resume entry.
+		//
+		// Example: written["r"] is the resume once visit returns true for it.
+		func(e journalEntry) bool {
+			written[e.ID] = e
+			return e.ID == entryID
+		})
 	if err != nil || !found {
 		return "", false, err
 	}
@@ -397,21 +416,25 @@ func ContinuationWitnessed(
 ) (bool, error) {
 	branch := map[EntryID]struct{}{}
 	matches := 0
-	_, err := scanAnchored(journal, anchor, offset, -1, func(e continuationEntry) bool {
-		_, onBranch := branch[e.ParentID]
-		switch {
-		case e.ID == resumeID && resumeID != "":
+	_, err := scanAnchored(journal, anchor, offset, -1,
+		// grow the resumed branch and count the tagged messages on it that match turn.
+		//
+		// Example: the goal-continuation message c on the resume r counts once.
+		func(e continuationEntry) bool {
+			_, onBranch := branch[e.ParentID]
+			switch {
+			case e.ID == resumeID && resumeID != "":
+				branch[e.ID] = struct{}{}
+				return false
+			case !onBranch:
+				return false
+			}
 			branch[e.ID] = struct{}{}
+			if e.Type == customMessageEntry && e.CustomType == goalContinuationType && turn.matches(e) {
+				matches++
+			}
 			return false
-		case !onBranch:
-			return false
-		}
-		branch[e.ID] = struct{}{}
-		if e.Type == customMessageEntry && e.CustomType == goalContinuationType && turn.matches(e) {
-			matches++
-		}
-		return false
-	})
+		})
 	return err == nil && matches == 1, err
 }
 
@@ -479,13 +502,80 @@ type GoalAccounting struct {
 	TokenBudget     json.Number `json:"tokenBudget,omitempty"`
 }
 
-// StoppedBranch returns the leaf the predecessor actually stopped at and the goal's accounting there, read from the
-// placed file anchor up to end (its size at placement): the journal must be the session sessionID's own (its first
-// stock session header names it), sampled must be on it, and the stopped leaf is the end of the single chain that
-// grew from sampled after the final sample (sampled itself when nothing did). A fork below sampled names no stopped
-// branch. The accounting is that of goalID's newest goal mode entry on the branch ending at the stopped leaf.
+// StoppedGoal is the branch a stopped predecessor's journal replays to and the goal's accounting there: what a C4
+// intent arms.
 //
-// Example: leaf, acc, err := StoppedBranch(journal, anchor, size, "S", sealed.LeafID, "G").
+// Example: StoppedGoal{Leaf: "q", Accounting: GoalAccounting{TokensUsed: "12"}}.
+type StoppedGoal struct {
+	Leaf       EntryID
+	Accounting GoalAccounting
+}
+
+// replayEntry is the part of a journal line stock's replay leaf and the goal accounting depend on: the tree, the
+// captured active leaf of an off-branch entry, and a goal mode's facts; no message payload.
+//
+// Example: {"type":"sampling_change","id":"s","parentId":"q","activeLeafId":"q"}.
+type replayEntry struct {
+	Type         string     `json:"type"`
+	ID           EntryID    `json:"id"`
+	ParentID     EntryID    `json:"parentId"`
+	ActiveLeafID activeLeaf `json:"activeLeafId"`
+	Mode         string     `json:"mode"`
+	Data         struct {
+		Goal struct {
+			ID GoalID `json:"id"`
+			GoalAccounting
+		} `json:"goal"`
+	} `json:"data"`
+}
+
+// activeLeaf is an entry's captured active leaf: absent (the entry selects itself on replay), null (it clears the
+// leaf) or an entry ID.
+//
+// Example: stock's late usage {"activeLeafId":"q"} replays to q, not to itself.
+type activeLeaf struct {
+	Set bool
+	ID  *EntryID
+}
+
+// UnmarshalJSON records that the field is present, and its ID unless it is null.
+//
+// Example: json.Unmarshal(line, &entry) fills entry.ActiveLeafID.
+func (a *activeLeaf) UnmarshalJSON(data []byte) error {
+	a.Set = true
+	return json.Unmarshal(data, &a.ID)
+}
+
+// selects returns the leaf replaying e selects, as stock's sessionEntryLeafId does, and false when it clears it.
+//
+// Example: leaf, ok := e.selects().
+func (e replayEntry) selects() (EntryID, bool) {
+	switch {
+	case !e.ActiveLeafID.Set:
+		return e.ID, true
+	case e.ActiveLeafID.ID == nil:
+		return "", false
+	default:
+		return *e.ActiveLeafID.ID, true
+	}
+}
+
+// replayNode is what StoppedBranch keeps of one entry: its parent and, for the goal's mode entries, the accounting.
+//
+// Example: replayNode{Parent: "p", Goal: true, Accounting: acc}.
+type replayNode struct {
+	Parent     EntryID
+	Goal       bool
+	Accounting GoalAccounting
+}
+
+// StoppedBranch returns the branch the predecessor actually stopped on, read from the placed file anchor up to end
+// (its size at placement): the journal must be the session sessionID's own (its first stock session header names
+// it); its leaf is the one stock's replay of those bytes selects (resolveSessionLeafId: the last entry's captured
+// active leaf or itself, else the newest self-selecting entry), and it must be sampled, the leaf of the final busy
+// sample, or descend from it. The accounting is that of goalID's newest goal mode entry on that branch.
+//
+// Example: stopped, err := StoppedBranch(journal, anchor, size, "S", sealed.LeafID, "G").
 func StoppedBranch(
 	journal string,
 	anchor fileIdentity,
@@ -493,52 +583,72 @@ func StoppedBranch(
 	sessionID SessionID,
 	sampled EntryID,
 	goalID GoalID,
-) (EntryID, GoalAccounting, error) {
+) (StoppedGoal, error) {
 	// fail reports that no stopped branch can be armed, and why.
-	fail := func(reason string) (EntryID, GoalAccounting, error) {
-		return "", GoalAccounting{}, StoppedBranchError{Journal: journal, Reason: reason}
+	//
+	// Example: return fail("the journal replays to no leaf").
+	fail := func(reason string) (StoppedGoal, error) {
+		return StoppedGoal{}, StoppedBranchError{Journal: journal, Reason: reason}
 	}
-	var header *journalEntry
-	nodes := map[EntryID]journalEntry{}
-	children := map[EntryID][]EntryID{}
-	if _, err := scanAnchored(journal, anchor, 0, end, func(e journalEntry) bool {
-		if e.Type == sessionEntry && header == nil {
-			header = &e
+	header := false
+	headerOK := false
+	nodes := map[EntryID]replayNode{}
+	var last replayEntry
+	var newestSelf EntryID
+	if _, err := scanAnchored(journal, anchor, 0, end,
+		// replay one entry: the first header names the session; title slots and other ID-less lines are no entries.
+		//
+		// Example: a sampling_change keeps the leaf it captured.
+		func(e replayEntry) bool {
+			switch {
+			case e.Type == sessionEntry && !header:
+				header, headerOK = true, string(e.ID) == string(sessionID)
+				return !headerOK
+			case e.ID == "":
+				return false
+			}
+			n := replayNode{Parent: e.ParentID}
+			if e.Type == modeChangeEntry && (e.Mode == goalActiveMode || e.Mode == goalPausedMode) && e.Data.Goal.ID == goalID {
+				n.Goal, n.Accounting = true, e.Data.Goal.GoalAccounting
+			}
+			nodes[e.ID] = n
+			if leaf, ok := e.selects(); ok && leaf == e.ID {
+				newestSelf = e.ID
+			}
+			last = e
 			return false
-		}
-		nodes[e.ID] = e
-		children[e.ParentID] = append(children[e.ParentID], e.ID)
-		return false
-	}); err != nil {
-		return "", GoalAccounting{}, err
+		}); err != nil {
+		return StoppedGoal{}, err
 	}
-	if header == nil || string(header.ID) != string(sessionID) {
+	if !headerOK {
 		return fail("the journal is not the session's own")
 	}
-	if _, ok := nodes[sampled]; !ok {
-		return fail("the sampled leaf is not in the journal")
+	leaf, ok := last.selects()
+	if _, exists := nodes[leaf]; ok && !exists {
+		leaf = newestSelf
 	}
-	leaf := sampled
-	for range len(nodes) {
-		next := children[leaf]
-		if len(next) == 0 {
-			break
-		}
-		if len(next) > 1 {
-			return fail("the branch forked after the final sample")
-		}
-		leaf = next[0]
+	if !ok || leaf == "" {
+		return fail("the journal replays to no leaf")
 	}
+	onSampled := false
+	var accounting *GoalAccounting
 	id := leaf
 	for range len(nodes) {
-		e, ok := nodes[id]
-		if !ok {
+		n, exists := nodes[id]
+		if !exists {
 			break
 		}
-		if e.isGoalMode(goalActiveMode, goalID) || e.isGoalMode(goalPausedMode, goalID) {
-			return leaf, e.Data.Goal.GoalAccounting, nil
+		if n.Goal && accounting == nil {
+			accounting = &n.Accounting
 		}
-		id = e.ParentID
+		onSampled = onSampled || id == sampled
+		if onSampled && accounting != nil {
+			return StoppedGoal{Leaf: leaf, Accounting: *accounting}, nil
+		}
+		id = n.Parent
+	}
+	if !onSampled {
+		return fail("the replayed leaf is not on the sampled branch")
 	}
 	return fail("no accounting of the goal on the stopped branch")
 }

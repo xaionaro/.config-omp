@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -205,7 +206,13 @@ func (r *cutRig) fake(
 func (r *cutRig) helloAfterTerm(conn net.Conn) {
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if r.termed() {
-			line, _ := json.Marshal(ControlMessage{Op: OpHello, Generation: 2, SessionFile: r.journal, SessionID: "S"})
+			// The successor reports the file it opened, as a real extension does.
+			hello := ControlMessage{Op: OpHello, Generation: 2, SessionFile: r.journal, SessionID: "S"}
+			if info, err := os.Stat(r.journal); err == nil {
+				id := identityOf(info)
+				hello.FileID = strconv.FormatUint(id.Dev, 10) + ":" + strconv.FormatUint(id.Ino, 10)
+			}
+			line, _ := json.Marshal(hello)
 			_, _ = conn.Write(append(line, '\n'))
 			return
 		}
@@ -345,7 +352,9 @@ func TestGoalContinuationNeedsTheTaggedNativeTurn(t *testing.T) {
 			r.appendJournal(`{"type":"mode_change","id":"p","mode":"goal","data":{"goal":{"id":"G","status":"active","tokensUsed":10}}}`)
 			info, err := os.Stat(r.journal)
 			require.NoError(t, err)
-			got := r.m.continueGoal(ctx, r.s, nil, 0, SealQuiet, "G", "p", identityOf(info), info.Size())
+			stopped, err := StoppedBranch(r.journal, identityOf(info), info.Size(), "S", "p", "G")
+			require.NoError(t, err)
+			got := r.m.continueGoal(ctx, r.s, nil, 0, SealQuiet, "G", stopped, identityOf(info), info.Size())
 
 			assert.Equal(t, tc.want, got, "a generic run start next to a resume record is not admission")
 			require.NoError(t, r.s.gen.Retire(context.Background()))

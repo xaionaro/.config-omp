@@ -339,7 +339,8 @@ func TestRow1ASessionChangeOnTheSameStreamOwnsItsRequests(t *testing.T) {
 		return r, switched
 	}
 	hello := func(r *cutRig) ControlMessage {
-		return ControlMessage{Op: OpHello, Generation: 1, Conn: r.s.conn, SessionFile: r.journal, SessionID: "T"}
+		return ControlMessage{Op: OpHello, Generation: 1, Conn: r.s.conn, SessionFile: r.journal, SessionID: "T",
+			FileID: fileID(t, r.journal)}
 	}
 	t.Run("A-03_B-02", func(t *testing.T) {
 		t.Parallel()
@@ -359,7 +360,7 @@ func TestRow1ASessionChangeOnTheSameStreamOwnsItsRequests(t *testing.T) {
 		require.Equal(t, SessionID("T"), fresh.SessionID)
 		require.NoError(t, r.m.onMessage(ctx, r.s, nil, fresh))
 		require.NotNil(t, r.s.record, "T's own answer is acted on")
-		assert.Equal(t, "T", r.s.record.Identity.SessionID)
+		assert.Equal(t, unmetrecord.SessionID("T"), r.s.record.Identity.SessionID)
 		r.assertUntouched(t)
 	})
 	t.Run("B-03", func(t *testing.T) {
@@ -374,10 +375,10 @@ func TestRow1ASessionChangeOnTheSameStreamOwnsItsRequests(t *testing.T) {
 		require.NoError(t, r.m.onMessage(ctx, r.s, nil, r.next(t)))
 
 		require.NotNil(t, r.s.record)
-		assert.Equal(t, "T", r.s.record.Identity.SessionID, "the new wait belongs to T")
+		assert.Equal(t, unmetrecord.SessionID("T"), r.s.record.Identity.SessionID, "the new wait belongs to T")
 		assert.NotEqual(t, first, r.s.record.Episode, "in an episode of its own, not S's")
 		got := readUnmet(t, r.s.record.Path(r.m.UnmetDir))
-		assert.Equal(t, "T", got.Identity.SessionID)
+		assert.Equal(t, unmetrecord.SessionID("T"), got.Identity.SessionID)
 		assert.Equal(t, r.s.record.Episode, got.Episode)
 	})
 	t.Run("C-02", func(t *testing.T) {
@@ -560,17 +561,32 @@ func TestRow2TheCanonicalProjectFileBoundsEveryAction(t *testing.T) {
 func TestRow2OnlyAProvedWriterAuthorizesACut(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	// materialize starts from a Hello naming a journal not yet on disk, then has another writer create it.
+	// materialize switches to a journal by a Hello without a file identity; another writer created the file after
+	// the Hello was sent and before the host consumed it. held makes the generation itself hold it writable.
 	materialize := func(t *testing.T, held bool) *cutRig {
 		t.Helper()
-		r := newCutRig(t, fakeState{})
+		var journal atomic.Pointer[string]
+		r := newCutRig(t, fakeState{answer: func(_ int, m *ControlMessage) {
+			if j := journal.Load(); j != nil {
+				m.SessionFile, m.SessionID = *j, "Y"
+			}
+		}})
 		r.m.Budget = 2 * time.Second
 		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
-		require.NoError(t, os.Remove(r.journal))
-		r.s.version = unmetrecord.Version{}
-		writeJournal(t, r.journal, "S", maintenanceSize+1, entryLine("p", ""))
+		w, err := fsnotify.NewWatcher()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = w.Close() })
+		y := filepath.Join(r.dir, "y.jsonl")
+		nativeJournal(t, y, "Y", maintenanceSize+1, entryLine("p", ""))
+		journal.Store(&y)
+
+		require.NoError(t, r.m.onMessage(ctx, r.s, w, ControlMessage{Op: OpHello, Generation: 1, Conn: r.s.conn,
+			SessionFile: y, SessionID: "Y"}))
+
+		require.Equal(t, y, r.s.journal)
+		require.Zero(t, r.s.version.Ino, "a Hello that observed no file binds no identity")
 		if held {
-			r.hold(t, r.journal)
+			r.hold(t, y)
 		}
 		r.sampleAndDecide(t)
 		return r
@@ -582,13 +598,13 @@ func TestRow2OnlyAProvedWriterAuthorizesACut(t *testing.T) {
 		assert.Zero(t, r.s.version.Ino, "the pathname and its echo never bind the writer")
 		assert.True(t, materialize(t, true).termed(), "a proved first materialization authorizes the cut")
 	})
-	// replace swaps another file in at the authorized path, held writable by the generation itself.
+	// replace swaps a native titled journal in at the authorized path, held writable by the generation itself.
 	replace := func(t *testing.T, lines ...string) *cutRig {
 		t.Helper()
 		r := newCutRig(t, fakeState{})
 		r.m.Budget = 2 * time.Second
 		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
-		writeJournal(t, r.journal+".new", "S", maintenanceSize+1, lines...)
+		nativeJournal(t, r.journal+".new", "S", maintenanceSize+1, lines...)
 		require.NoError(t, os.Rename(r.journal+".new", r.journal))
 		r.hold(t, r.journal)
 		r.sampleAndDecide(t)
@@ -600,6 +616,71 @@ func TestRow2OnlyAProvedWriterAuthorizesACut(t *testing.T) {
 		r.assertUntouched(t)
 		assert.True(t, replace(t, entryLine("p", "")).termed(), "the sampled branch on the held file authorizes it")
 	})
+}
+
+func TestRowTitleTheStockHeaderFollowsItsTitleSlot(t *testing.T) {
+	t.Parallel()
+	native := nativeLines(t, "S")
+	for name, tc := range map[string]struct {
+		lines string
+		want  string
+	}{
+		"R-title/native titled journal":   {native, "S"},
+		"R-title/header only":             {headerLine("S"), "S"},
+		"R-title/wrong header":            {nativeLines(t, "X"), "X"},
+		"R-title/generic title lookalike": {`{"type":"title","title":"t"}` + "\n" + headerLine("S"), ""},
+		"R-title/two title slots":         {strings.SplitAfter(native, "\n")[0] + native, ""},
+		"R-title/empty id":                {headerLine(""), ""},
+		"R-title/surrogate id":            {`{"type":"session","id":"\ud800"}` + "\n", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			id, err := sessionHeader(strings.NewReader(tc.lines + entryLine("p", "")))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, id)
+		})
+	}
+}
+
+// nativeLines are stock 19.4.8's leading title slot and session header, as recorded, for session id.
+func nativeLines(
+	t *testing.T,
+	id string,
+) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "e2e1-stock-19.4.8.jsonl"))
+	require.NoError(t, err)
+	lines := strings.SplitAfterN(string(data), "\n", 3)
+	require.Len(t, lines, 3)
+	return lines[0] + strings.Replace(lines[1], "01a251ba-803a-7641-8783-bd040221df8a", id, 1)
+}
+
+// nativeJournal writes a stock-shaped journal of session id, title slot first, holding lines, grown to size.
+func nativeJournal(
+	t *testing.T,
+	path string,
+	id string,
+	size int64,
+	lines ...string,
+) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path, []byte(nativeLines(t, id)+strings.Join(lines, "")), 0o600))
+	require.NoError(t, os.Truncate(path, size))
+}
+
+// unmetRecords reads every unmet-bound record in dir.
+func unmetRecords(
+	t *testing.T,
+	dir string,
+) []UnmetBound {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	require.NoError(t, err)
+	var out []UnmetBound
+	for _, p := range paths {
+		out = append(out, readUnmet(t, p))
+	}
+	return out
 }
 
 func TestRow2EverySampleMustNameTheCurrentAttachment(t *testing.T) {
@@ -728,8 +809,9 @@ func TestRow2ThePinnedStockIsCheckedBeforeTheSignal(t *testing.T) {
 func TestRow2TheStoppedJournalIsCheckedOnce(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	// stopped cuts a settled session; its stop may rewrite the header in place, keeping path and inode.
-	stopped := func(t *testing.T, header string) (*cutRig, []string) {
+	// stopped cuts a settled session on a native titled journal; its stop may rewrite the file in place, keeping
+	// path and inode, as another session's journal.
+	stopped := func(t *testing.T, header string) (*cutRig, unmetrecord.Version, []string) {
 		t.Helper()
 		scratch := t.TempDir()
 		onTerm := filepath.Join(scratch, "onterm")
@@ -737,25 +819,39 @@ func TestRow2TheStoppedJournalIsCheckedOnce(t *testing.T) {
 		marker := r.markPlacements(t)
 		r.m.Budget = 2 * time.Second
 		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
-		hdr := filepath.Join(scratch, "header")
-		require.NoError(t, os.WriteFile(hdr, []byte(headerLine(header)), 0o600))
-		require.NoError(t, os.WriteFile(onTerm, []byte("dd if="+hdr+" of="+r.journal+" conv=notrunc 2>/dev/null\n"),
-			0o600))
+		require.NoError(t, os.WriteFile(r.journal, []byte(nativeLines(t, "S")), 0o600))
 		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
+		script := ""
+		if header != "S" {
+			other := filepath.Join(scratch, "other")
+			require.NoError(t, os.WriteFile(other, []byte(nativeLines(t, header)), 0o600))
+			script = "cat " + other + " > " + r.journal + "\n"
+		}
+		require.NoError(t, os.WriteFile(onTerm, []byte(script), 0o600))
+		prior := r.s.version
 		r.sampleAndDecide(t)
 		require.True(t, r.termed())
-		return r, placements(t, marker)
+		return r, prior, placements(t, marker)
 	}
 	t.Run("A-13_B-13_C-14", func(t *testing.T) {
 		t.Parallel()
-		_, calls := stopped(t, "X")
+		r, prior, calls := stopped(t, "X")
 		assert.Empty(t, calls, "a stopped file of another session is not placed")
-		r, calls := stopped(t, "S")
-		require.Len(t, calls, 1)
+		records := unmetRecords(t, r.m.UnmetDir)
+		require.Len(t, records, 1, "the conflict is durable")
+		assert.Equal(t, [2]uint64{prior.Dev, prior.Ino},
+			[2]uint64{records[0].Identity.Version.Dev, records[0].Identity.Version.Ino},
+			"against the prior authorized identity")
+
+		r, _, calls = stopped(t, "S")
+		require.Len(t, calls, 1, "the native titled journal of this session is placed")
 		info, err := os.Lstat(r.journal)
 		require.NoError(t, err)
-		assert.Equal(t, unmetrecord.VersionOf(info).String(), argOf(calls[0], "-expect"),
-			"one checked stopped version drives the argv")
+		expect := argOf(calls[0], "-expect")
+		assert.Equal(t, unmetrecord.VersionOf(info).String(), expect, "one checked stopped version drives the argv")
+		records = unmetRecords(t, r.m.UnmetDir)
+		require.Len(t, records, 1, "the guarded refusal is recorded")
+		assert.Equal(t, expect, records[0].Identity.Version.String(), "and the same version drives the record")
 	})
 	t.Run("B-13", func(t *testing.T) {
 		t.Parallel()
@@ -776,19 +872,19 @@ func TestRow2TheStoppedJournalIsCheckedOnce(t *testing.T) {
 			t.Fatal("the stopped check waited on a non-regular file's I/O")
 		}
 	})
-	// exitSwap exits a session over the bound; swap puts another inode at the path before the stopped capture.
+	// exitSwap exits a native titled session over the bound; swap puts another, larger inode at the path before
+	// the stopped capture.
 	exitSwap := func(t *testing.T, swap bool) (*cutRig, unmetrecord.Version, []string) {
 		t.Helper()
 		r := newCutRig(t, fakeState{})
 		marker := r.markPlacements(t)
+		require.NoError(t, os.WriteFile(r.journal, []byte(nativeLines(t, "S")), 0o600))
 		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 		r.m.evaluate(ctx, r.s)
 		prior := r.s.version
 		r.exit(t)
 		if swap {
-			data, err := os.ReadFile(r.journal)
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(r.journal+".new", data, 0o600))
+			nativeJournal(t, r.journal+".new", "S", maintenanceSize+2048)
 			require.NoError(t, os.Rename(r.journal+".new", r.journal))
 		}
 		r.m.placeAfterExit(ctx, r.s, nil)
@@ -800,18 +896,18 @@ func TestRow2TheStoppedJournalIsCheckedOnce(t *testing.T) {
 		assert.Empty(t, calls, "no place for a substituted inode")
 		require.NotNil(t, r.s.record, "the conflict is recorded")
 		got := readUnmet(t, r.s.record.Path(r.m.UnmetDir))
-		assert.Equal(t, [2]uint64{prior.Dev, prior.Ino}, [2]uint64{got.Identity.Version.Dev, got.Identity.Version.Ino},
-			"against the last authorized identity, never the replacement's stat")
+		assert.Equal(t, prior, got.Identity.Version, "the last authorized identity, never the replacement's stat")
+		assert.Equal(t, prior.Size, got.EntrySize, "nor its size")
+		assert.Equal(t, prior.Size, got.CurrentSize)
 
 		r, _, calls = exitSwap(t, false)
-		require.Len(t, calls, 1)
+		require.Len(t, calls, 1, "the native titled journal is placed")
 		expect := argOf(calls[0], "-expect")
 		info, err := os.Lstat(r.journal)
 		require.NoError(t, err)
 		assert.Equal(t, unmetrecord.VersionOf(info).String(), expect)
-		if r.s.record != nil {
-			got := readUnmet(t, r.s.record.Path(r.m.UnmetDir))
-			assert.Equal(t, expect, got.Identity.Version.String(), "-expect is the durable status version")
-		}
+		require.NotNil(t, r.s.record, "the guarded refusal is recorded")
+		got = readUnmet(t, r.s.record.Path(r.m.UnmetDir))
+		assert.Equal(t, expect, got.Identity.Version.String(), "-expect is the durable status version")
 	})
 }

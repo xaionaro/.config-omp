@@ -15,6 +15,7 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	"github.com/xaionaro-go/observability"
+	"omp.local/unmetrecord"
 )
 
 // The control channel is a unix socket in the host's private runtime dir. Each generation's copy of the host
@@ -417,10 +418,11 @@ func (c *Control) forget(epoch StreamEpoch) {
 	}
 }
 
-// GenerationNumber numbers a hosted session's stock generations from 1; the extension reports it as "gen".
+// GenerationNumber numbers a hosted session's stock generations from 1; the extension reports it as "gen". It is
+// the unmet-bound record's own generation type, so a record identity takes it without conversion.
 //
 // Example: GenerationNumber(2) is the first successor.
-type GenerationNumber int
+type GenerationNumber = unmetrecord.Generation
 
 // StreamEpoch numbers the control connections the host accepted; 0 is none. It never goes on the wire.
 //
@@ -437,15 +439,15 @@ type RequestSeq int
 // Example: IntentToken("9f2c...").
 type IntentToken string
 
-// SessionID is stock's session ID, as its journal header and the extension report it.
+// SessionID is stock's session ID, as its journal header and the extension report it; the record's own type.
 //
 // Example: SessionID("01a2b3c4-...").
-type SessionID string
+type SessionID = unmetrecord.SessionID
 
-// GoalID is stock's goal ID.
+// GoalID is stock's goal ID; the record's own type.
 //
 // Example: GoalID("g-1").
-type GoalID string
+type GoalID = unmetrecord.GoalID
 
 // EntryID is a journal entry's ID: a branch leaf, a resume record.
 //

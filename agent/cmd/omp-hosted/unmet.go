@@ -141,7 +141,8 @@ const (
 type Resolution struct {
 	Kind    ResolutionKind
 	Archive PlaceOutcome
-	Size    int64
+	// Size is the placed result's receipted size, checked on disk; meaningful only for a placed archive.
+	Size int64
 	// Goal marks a cut that continued a native goal, whose continuation must be proven too.
 	Goal         bool
 	Continuation ContinuationOutcome
@@ -296,27 +297,27 @@ func (u *UnmetBound) Resolve(
 		})
 }
 
-// SetReason records a changed reason on the same unresolved episode; an unchanged one writes nothing.
+// SetReason records a changed reason on the same unresolved episode and reports whether the authoritative record
+// changed: a reason it already holds, or a record resolved meanwhile, writes nothing and reports no change.
 //
 // Example: changed, err := u.SetReason(dir, unmetReasonBridge).
 func (u *UnmetBound) SetReason(
 	dir string,
 	reason string,
 ) (bool, error) {
-	if u.Reason == reason {
-		return false, nil
-	}
-	return true, u.edit(dir,
-		// The change sets the reason of an unresolved record.
+	changed := false
+	err := u.edit(dir,
+		// The change sets the reason of an unresolved record that holds another one.
 		//
 		// Example: run by edit on the freshly loaded record.
 		func(r *unmetrecord.Record) bool {
-			if r.State == UnmetResolved {
+			if r.State == UnmetResolved || r.Reason == reason {
 				return false
 			}
-			r.Reason = reason
+			r.Reason, changed = reason, true
 			return true
 		})
+	return changed, err
 }
 
 // Retire ends the watch without a claim about the bound; a settled record keeps its state and facts, since a cold

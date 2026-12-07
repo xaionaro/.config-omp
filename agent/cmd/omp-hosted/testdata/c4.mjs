@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,8 +33,14 @@ extension({
 		hooks.set(n, [...(hooks.get(n) ?? []), f]);
 	},
 });
-const accounting = { tokensUsed: 10, timeUsedSeconds: 2, tokenBudget: 100 };
-const goal = (status, acc = accounting, id = "g") => ({ id, status, ...acc });
+// E2E-1 on the real path: the journal real stock 19.4.8 wrote across a signal stop and the successor's startup pause.
+const real =
+	scenario === "e2e-real"
+		? readFileSync(new URL("e2e1-stock-19.4.8.jsonl", import.meta.url), "utf8").trim().split("\n").map((l) => JSON.parse(l))
+		: undefined;
+const GOAL = real ? "15ebbbfb8111a4cc" : "g";
+const accounting = real ? { tokensUsed: 2, timeUsedSeconds: 4 } : { tokensUsed: 10, timeUsedSeconds: 2, tokenBudget: 100 };
+const goal = (status, acc = accounting, id = GOAL) => ({ id, status, ...acc });
 const mode = (id, parentId, status, acc = accounting) => ({
 	type: "mode_change",
 	id,
@@ -63,6 +69,11 @@ switch (scenario) {
 	case "e2e-abort-leaf":
 		branch.push(exit, abort, activation);
 		stoppedLeaf = "abort";
+		break;
+	case "e2e-real":
+		// Everything after the title slot and header, through stock's own activation of the successor.
+		branch.splice(0, branch.length, ...real.slice(2, 21));
+		stoppedLeaf = "276ab9ea";
 		break;
 	case "e2e-foreign":
 		branch.push(exit, foreign, activation);
@@ -146,7 +157,7 @@ try {
 	// Stock's startup pause: the paused mode entry on the stopped branch, then its native goal_updated.
 	const pauseParent = scenario === "wrong-parent" ? "elsewhere" : branch.at(-1).id;
 	const pauseAccounting = scenario === "wrong-accounting" ? { ...accounting, tokensUsed: 11 } : accounting;
-	branch.push(mode("q", pauseParent, "paused", pauseAccounting));
+	branch.push(real ? real[21] : mode("q", pauseParent, "paused", pauseAccounting));
 	nativeStatus = "paused";
 	if (scenario !== "no-native-pause") emit("goal_updated", { goal: goal("paused", pauseAccounting) });
 	if (scenario === "native-active") nativeStatus = "active";
@@ -157,7 +168,7 @@ try {
 	const successor = scenario === "wrong-successor" ? 3 : 2;
 	send({
 		op: "arm",
-		intent: { token: "x", successor, sessionFile: "/h/p/j", sessionId: "S", goalId: "g", stoppedLeaf, accounting },
+		intent: { token: "x", successor, sessionFile: "/h/p/j", sessionId: "S", goalId: GOAL, stoppedLeaf, accounting },
 	});
 	const running = run("", context);
 	const reply = await read("resumed");
@@ -216,6 +227,7 @@ try {
 			}
 			case "admitted":
 			case "e2e-chain":
+			case "e2e-real":
 			case "e2e-abort-leaf": {
 				nativeTurn(now);
 				const seen = await reportsUntilStatus();
@@ -225,7 +237,7 @@ try {
 				// The intent is one-use: a second arm and run cannot mutate again.
 				send({
 					op: "arm",
-					intent: { token: "y", successor: 2, sessionFile: "/h/p/j", sessionId: "S", goalId: "g", stoppedLeaf, accounting },
+					intent: { token: "y", successor: 2, sessionFile: "/h/p/j", sessionId: "S", goalId: GOAL, stoppedLeaf, accounting },
 				});
 				await run("", context);
 				assert.equal(mutations, 1, "a second arm resumed again");

@@ -2124,7 +2124,7 @@ func unmetEpisode(
 	h, err := readTranscriptHeader(path)
 	require.NoError(t, err)
 	r := unmetrecord.Record{
-		Identity: unmetrecord.Identity{Generation: 1, Journal: path, SessionID: string(h.ID), Version: v},
+		Identity: unmetrecord.Identity{Generation: 1, Journal: path, SessionID: unmetrecord.SessionID(h.ID), Version: v},
 		State:    unmetrecord.Outstanding, Since: testNow.UTC(), Reason: "busy", Continuation: unmetrecord.ContinuationFailed,
 		Episode: unmetrecord.NewEpisode(),
 	}

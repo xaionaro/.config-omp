@@ -253,12 +253,12 @@ func TestSWRRow3AccountingIsReadOnTheStoppedBranch(t *testing.T) {
 
 	info, err := os.Stat(journal)
 	require.NoError(t, err)
-	leaf, acc, err := StoppedBranch(journal, identityOf(info), info.Size(), "S", "x", "G")
+	stopped, err := StoppedBranch(journal, identityOf(info), info.Size(), "S", "x", "G")
 
 	require.NoError(t, err)
-	assert.Equal(t, EntryID("x"), leaf)
-	assert.Equal(t, GoalAccounting{TokensUsed: "10", TimeUsedSeconds: "2.5", TokenBudget: "100"}, acc,
+	assert.Equal(t, EntryID("x"), stopped.Leaf)
+	assert.Equal(t, GoalAccounting{TokensUsed: "10", TimeUsedSeconds: "2.5", TokenBudget: "100"}, stopped.Accounting,
 		"the stopped branch's newest record, not a sibling's or the latest line")
-	_, _, err = StoppedBranch(journal, identityOf(info), info.Size(), "S", "x", "other")
+	_, err = StoppedBranch(journal, identityOf(info), info.Size(), "S", "x", "other")
 	assert.ErrorAs(t, err, &StoppedBranchError{}, "another goal has no accounting here")
 }

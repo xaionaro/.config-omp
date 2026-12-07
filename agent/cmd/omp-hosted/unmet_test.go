@@ -214,7 +214,7 @@ func TestASecondOversizeEpisodeBeginsFresh(t *testing.T) {
 
 	got := readUnmet(t, second.Path(dir))
 	assert.Equal(t, UnmetOutstanding, got.State, "a later episode begins, not stuck behind the retired one")
-	assert.Equal(t, 2, got.Identity.Generation)
+	assert.Equal(t, GenerationNumber(2), got.Identity.Generation)
 	assert.Equal(t, second.Episode, got.Episode)
 	assert.ErrorAs(t, first.Grow(dir, v), &StaleEpisodeError{}, "the old episode's handle is stale")
 }

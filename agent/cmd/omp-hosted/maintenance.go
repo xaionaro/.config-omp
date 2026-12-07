@@ -492,7 +492,7 @@ func (m Maintainer) attach(
 	if s.journal == "" {
 		return
 	}
-	s.version = m.liveIdentity(s, hello)
+	s.version = liveIdentity(hello)
 	s.foreign = !m.inHostedStore(s.journal)
 	if s.foreign {
 		m.Term.Notice("omp-hosted: this session is outside the hosted store; its journal is not bounded while it is open")
@@ -841,7 +841,8 @@ func (m Maintainer) finishHandoff(
 		logger.Warnf(ctx, "omp-hosted: closing the pty: %v", err)
 	}
 	s.releaseStock(ctx)
-	id := JournalIdentity{Generation: int(s.gen.Number), Journal: s.journal, SessionID: string(s.id), GoalID: string(sealed.GoalID)}
+	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID,
+		Version: s.version}
 	stopped, err := stoppedTarget(s)
 	if err != nil {
 		m.closeBinding(ctx, sel)
@@ -889,7 +890,7 @@ func (m Maintainer) finishHandoff(
 		// A successor that did not take over is no restored session, whatever the archive did.
 		continuation = ContinuationFailed
 	}
-	m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Size: report.Size, Continuation: continuation,
+	m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Size: anchor.Size, Continuation: continuation,
 		Location: report.Backup})
 	return err
 }
@@ -1006,7 +1007,11 @@ func (m Maintainer) sample(
 	err := m.Control.Send(answerCtx, s.conn, ControlMessage{Op: OpStatus, Seq: seq})
 	var msg ControlMessage
 	if err == nil {
-		msg, err = m.await(answerCtx, s, func(msg ControlMessage) bool { return msg.Op == OpStatus && msg.Seq == seq })
+		msg, err = m.await(answerCtx, s,
+			// The callback accepts only the answer to this sample's own request.
+			//
+			// Example: a status answer carrying seq.
+			func(msg ControlMessage) bool { return msg.Op == OpStatus && msg.Seq == seq })
 	}
 	s.seq = 0
 	// The bridge's health has one owner: a lost stream, a failed send or an unanswered request is reported here too.
@@ -1117,6 +1122,14 @@ func (m Maintainer) restore(
 		m.closeBinding(ctx, sel)
 		return ContinuationNone, HandoffError{Journal: s.journal, Step: "reading the placed journal", Err: err}
 	}
+	// The goal's stopped branch and accounting come from the checked stopped journal before any successor runs.
+	var stopped StoppedGoal
+	if successor == SuccessorGoalRestore {
+		if stopped, err = StoppedBranch(s.journal, identityOf(info), info.Size(), s.id, sealed.LeafID, sealed.GoalID); err != nil {
+			m.closeBinding(ctx, sel)
+			return ContinuationNone, HandoffError{Journal: s.journal, Step: "reading the stopped goal branch", Err: err}
+		}
+	}
 	g, err := m.start(ctx, s.gen.Number+1, successor.Args(m.Host.Runtime, s.journal), sel)
 	if err != nil {
 		m.closeBinding(ctx, sel)
@@ -1139,7 +1152,7 @@ func (m Maintainer) restore(
 		return fail("restoring the session", ForkError{Journal: hello.SessionFile})
 	}
 	// The successor must report the receipted file itself: its own appends change the size, never the inode.
-	if live := m.liveIdentity(s, hello); live.Dev != anchor.Dev || live.Ino != anchor.Ino {
+	if live := liveIdentity(hello); live.Dev != anchor.Dev || live.Ino != anchor.Ino {
 		return fail("restoring the session", JournalReplacedError{Journal: journal})
 	}
 	s.record = nil
@@ -1147,7 +1160,7 @@ func (m Maintainer) restore(
 	s.unmet, s.record = unmet, record
 	continuation := ContinuationNone
 	if successor == SuccessorGoalRestore {
-		continuation = m.continueGoal(ctx, s, watcher, predecessor, cut, sealed.GoalID, sealed.LeafID, identityOf(info), info.Size())
+		continuation = m.continueGoal(ctx, s, watcher, predecessor, cut, sealed.GoalID, stopped, identityOf(info), info.Size())
 		if continuation == ContinuationFailed {
 			return fail("continuing the goal", GoalRestoreError{GoalID: string(sealed.GoalID), Reason: "no confirmed resume"})
 		}

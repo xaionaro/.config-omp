@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,8 +10,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	"golang.org/x/sys/unix"
@@ -19,27 +22,17 @@ import (
 )
 
 // liveIdentity is the writer identity an attachment binds to: the one the extension observed live in its Hello
-// frame, or, while the generation still runs, the journal read now. A journal not yet materialized, or a frame
-// queued after the exit without its own observation, stays pending (zero) and authorizes nothing.
+// frame. A Hello without one (a journal not yet materialized when the extension reported it, or a frame queued
+// after the exit) stays pending (zero) and authorizes nothing: a file found at the path later is bound only by
+// bindWriter's positive writer proof, never by a pathname stat.
 //
-// Example: s.version = m.liveIdentity(s, hello).
-func (m Maintainer) liveIdentity(
-	s *session,
-	hello ControlMessage,
-) unmetrecord.Version {
-	if id, ok := parseFileID(hello.FileID); ok {
-		return unmetrecord.Version{Dev: id.Dev, Ino: id.Ino}
-	}
-	select {
-	case <-s.gen.Exited():
-		return unmetrecord.Version{}
-	default:
-	}
-	info, err := os.Stat(s.journal)
-	if err != nil || !info.Mode().IsRegular() {
+// Example: s.version = liveIdentity(hello).
+func liveIdentity(hello ControlMessage) unmetrecord.Version {
+	id, ok := parseFileID(hello.FileID)
+	if !ok {
 		return unmetrecord.Version{}
 	}
-	return unmetrecord.VersionOf(info)
+	return unmetrecord.Version{Dev: id.Dev, Ino: id.Ino}
 }
 
 // parseFileID reads the extension's "dev:ino" file identity.
@@ -74,7 +67,14 @@ func (m Maintainer) bindWriter(
 	leaf EntryID,
 ) bool {
 	info, err := os.Lstat(s.journal)
-	if err != nil || !info.Mode().IsRegular() {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		// Not materialized yet: nothing to bind.
+		return false
+	case err != nil:
+		logger.Warnf(ctx, "omp-hosted: reading the journal for its writer: %v", err)
+		return false
+	case !info.Mode().IsRegular():
 		return false
 	}
 	v := unmetrecord.VersionOf(info)
@@ -83,7 +83,9 @@ func (m Maintainer) bindWriter(
 	}
 	proved, err := m.provesWriter(s, v, leaf)
 	if err != nil {
+		// A failed check is no proof, whatever it observed before failing.
 		logger.Warnf(ctx, "omp-hosted: checking the journal's writer: %v", err)
+		proved = false
 	}
 	if proved {
 		s.version, s.conflicted = v, false
@@ -116,7 +118,8 @@ func (m Maintainer) provesWriter(
 	return fileCarries(s.journal, v, s.id, leaf)
 }
 
-// fileCarries reports whether journal is still the file v and carries session id's header and an entry leaf.
+// fileCarries reports whether journal is still the file v and carries session id's header and an entry leaf, all
+// read through one descriptor anchored to v. Any error makes the answer false.
 //
 // Example: ok, err := fileCarries("/h/p/x.jsonl", v, "S", "a1b2").
 func fileCarries(
@@ -124,12 +127,16 @@ func fileCarries(
 	v unmetrecord.Version,
 	id SessionID,
 	leaf EntryID,
-) (_ bool, _err error) {
+) (_ok bool, _err error) {
 	f, err := os.OpenFile(journal, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _err = errors.Join(_err, f.Close()) }()
+	defer func() {
+		if err := f.Close(); err != nil {
+			_ok, _err = false, errors.Join(_err, err)
+		}
+	}()
 	info, err := f.Stat()
 	if err != nil {
 		return false, err
@@ -141,10 +148,34 @@ func fileCarries(
 	if err != nil || SessionID(header) != id {
 		return false, err
 	}
-	return scanAfter(journal, 0,
-		// visit stops at the sampled leaf's entry.
-		func(e journalEntry) bool { return e.ID == leaf },
-	)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	return hasEntry(f, leaf)
+}
+
+// hasEntry reports whether r, a journal read from its start, holds an entry with ID leaf.
+//
+// Example: found, err := hasEntry(f, "a1b2").
+func hasEntry(
+	r io.Reader,
+	leaf EntryID,
+) (bool, error) {
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadBytes('\n')
+		var e journalEntry
+		if json.Unmarshal(line, &e) == nil && e.ID == leaf {
+			return true, nil
+		}
+		switch {
+		case err == nil:
+		case errors.Is(err, io.EOF):
+			return false, nil
+		default:
+			return false, err
+		}
+	}
 }
 
 // writerHolds reports whether process pid has a descriptor open for writing on the file want, read from
@@ -226,23 +257,123 @@ func (e FdInfoError) Error() string {
 	return "fdinfo of descriptor " + e.Fd + " has no flags"
 }
 
-// sessionHeader reads the session ID from a journal's first line, its session header; another first entry has none.
+const (
+	// headerLineLimit bounds one leading line read for the title slot or the session header.
+	//
+	// Example: a 70 KiB first line establishes no header.
+	headerLineLimit = 64 << 10
+	// titleSlotVersion is the only title slot format version the pinned stock writes and reads.
+	//
+	// Example: {"type":"title","v":1,...}.
+	titleSlotVersion = 1
+)
+
+// headerSurrogateEscape matches a \u escape of a UTF-16 surrogate, which JSON.parse keeps as a lone code unit and Go
+// replaces, so an id holding one cannot be compared faithfully.
+//
+// Example: headerSurrogateEscape.Match([]byte(`"\ud800"`)) is true.
+var headerSurrogateEscape = regexp.MustCompile(`\\u[dD][89a-fA-F]`)
+
+// leadingObject is one JSON object from a journal's leading lines: each member's raw value under its exact key, the
+// last duplicate winning as in JSON.parse.
+//
+// Example: o, ok := parseLeadingObject(line).
+type leadingObject map[string]json.RawMessage
+
+// text returns the string value of key, and false when key is absent or not a JSON string.
+//
+// Example: typ, ok := o.text("type").
+func (o leadingObject) text(key string) (string, bool) {
+	raw := o[key]
+	if len(raw) == 0 || raw[0] != '"' {
+		return "", false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// isTitleSlot reports whether o is the pinned stock's title slot (session-title-slot.ts): type "title", v 1, string
+// title, updatedAt and pad, and an optional source of "auto" or "user". A generic {"type":"title"} is not one.
+//
+// Example: isTitleSlot(o) is true for {"type":"title","v":1,"title":"t","updatedAt":"...","pad":""}.
+func (o leadingObject) isTitleSlot() bool {
+	var version float64
+	if raw := o["v"]; len(raw) == 0 || raw[0] == '"' || json.Unmarshal(raw, &version) != nil ||
+		version != titleSlotVersion {
+		return false
+	}
+	for _, key := range []string{"type", "title", "updatedAt", "pad"} {
+		s, ok := o.text(key)
+		if !ok || (key == "type" && s != "title") {
+			return false
+		}
+	}
+	if _, present := o["source"]; !present {
+		return true
+	}
+	source, ok := o.text("source")
+	return ok && (source == "auto" || source == "user")
+}
+
+// parseLeadingObject parses line as exactly one JSON object of valid UTF-8; anything else is not one.
+//
+// Example: o, ok := parseLeadingObject([]byte(`{"type":"session","id":"S"}`)).
+func parseLeadingObject(line []byte) (leadingObject, bool) {
+	trimmed := bytes.TrimLeft(line, " \t\r\n")
+	if !utf8.Valid(line) || len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	var o leadingObject
+	if json.Unmarshal(line, &o) != nil {
+		return nil, false
+	}
+	return o, true
+}
+
+// sessionHeader reads the session ID from a journal's session header: its first parsed value, after the pinned
+// stock's title slot when one leads, as stock's loader reads it. A journal whose leading lines establish no header
+// of type "session" with a nonempty, faithfully comparable string id (an incomplete or overlong line, a generic
+// lookalike, another first entry) has none: "".
 //
 // Example: id, err := sessionHeader(f).
 func sessionHeader(r io.Reader) (string, error) {
-	line, err := bufio.NewReaderSize(r, 64<<10).ReadSlice('\n')
-	if err != nil {
+	br := bufio.NewReaderSize(r, headerLineLimit)
+	o, err := readLeadingObject(br)
+	if o == nil || err != nil {
 		return "", err
 	}
-	var h struct {
-		Type string `json:"type"`
-		ID   string `json:"id"`
+	if o.isTitleSlot() {
+		if o, err = readLeadingObject(br); o == nil || err != nil {
+			return "", err
+		}
 	}
-	if err := json.Unmarshal(line, &h); err != nil {
-		return "", err
-	}
-	if h.Type != "session" {
+	typ, ok := o.text("type")
+	if !ok || typ != "session" {
 		return "", nil
 	}
-	return h.ID, nil
+	id, ok := o.text("id")
+	if !ok || id == "" || headerSurrogateEscape.Match(o["id"]) {
+		return "", nil
+	}
+	return id, nil
+}
+
+// readLeadingObject reads the next complete leading line from br as one JSON object; nil when the line is not one,
+// is incomplete or exceeds headerLineLimit.
+//
+// Example: o, err := readLeadingObject(br).
+func readLeadingObject(br *bufio.Reader) (leadingObject, error) {
+	line, err := br.ReadSlice('\n')
+	switch {
+	case err == nil:
+	case errors.Is(err, io.EOF), errors.Is(err, bufio.ErrBufferFull):
+		return nil, nil
+	default:
+		return nil, err
+	}
+	o, _ := parseLeadingObject(line)
+	return o, nil
 }

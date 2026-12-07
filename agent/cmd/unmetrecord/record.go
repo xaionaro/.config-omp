@@ -147,16 +147,31 @@ func VersionOf(info os.FileInfo) Version {
 	return v
 }
 
+// Generation numbers a hosted session's stock generations from 1.
+//
+// Example: Generation(2) is the first successor.
+type Generation int
+
+// SessionID is stock's session ID, as its journal header names it.
+//
+// Example: SessionID("01a2b3c4-...").
+type SessionID string
+
+// GoalID is stock's native goal ID; empty is no goal.
+//
+// Example: GoalID("g-1").
+type GoalID string
+
 // Identity binds a record to one generation's journal, session, native goal and the journal version its latest
 // evidence saw.
 //
 // Example: Identity{Generation: 2, Journal: "/h/p/x.jsonl", SessionID: "S", GoalID: "G"}.
 type Identity struct {
-	Generation int     `json:"generation"`
-	Journal    string  `json:"journal"`
-	SessionID  string  `json:"sessionId"`
-	GoalID     string  `json:"goalId"`
-	Version    Version `json:"version"`
+	Generation Generation `json:"generation"`
+	Journal    string     `json:"journal"`
+	SessionID  SessionID  `json:"sessionId"`
+	GoalID     GoalID     `json:"goalId"`
+	Version    Version    `json:"version"`
 }
 
 // Record is one journal's unmet-bound episode.
@@ -357,7 +372,7 @@ func Reconcile(
 	changed := false
 	err := update(dir, o.Journal, func(cur *Record) *Record {
 		if cur == nil || (cur.State != Outstanding && cur.State != Retired) || cur.Identity.Journal != o.Journal ||
-			cur.Identity.SessionID != o.SessionID || cur.Identity.Version != o.Version ||
+			cur.Identity.SessionID != SessionID(o.SessionID) || cur.Identity.Version != o.Version ||
 			o.Episode == "" || cur.Episode != o.Episode {
 			return nil
 		}

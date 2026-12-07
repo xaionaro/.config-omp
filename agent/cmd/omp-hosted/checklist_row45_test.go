@@ -507,7 +507,7 @@ func TestRow5GoalCutNeverWritesAnotherGoalsEpisode(t *testing.T) {
 		assert.Equal(t, before, stale.Record, "the other goal's handle is untouched")
 		got := readUnmet(t, stale.Path(r.m.UnmetDir)).Record
 		assert.NotEqual(t, before.Episode, got.Episode, "the outcome is its own episode, not attributed to the old one")
-		assert.Equal(t, "G", got.Identity.GoalID)
+		assert.Equal(t, GoalID("G"), got.Identity.GoalID)
 	})
 }
 
@@ -605,5 +605,78 @@ func TestRow5FirstNoticeNamesTheActualReason(t *testing.T) {
 		require.NoError(t, r.decide(t, true, maintenanceSize+2))
 
 		assert.Equal(t, 1, strings.Count(termText(t, r), unmetBaseWarning), "the genuine busy wait reports busy once")
+	})
+}
+
+func TestRow5AReasonChangesOnlyOnTheAuthoritativeRecord(t *testing.T) {
+	t.Parallel()
+	t.Run("A-38 a genuine change", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		u, err := EnterUnmetBound(dir, JournalIdentity{Generation: 1, Journal: "/h/p/x.jsonl", SessionID: "S"},
+			time.Now().UTC(), maintenanceSize+1, "busy")
+		require.NoError(t, err)
+
+		changed, err := u.SetReason(dir, unmetReasonBridge)
+
+		require.NoError(t, err)
+		assert.True(t, changed)
+		assert.Equal(t, unmetReasonBridge, readUnmet(t, u.Path(dir)).Reason, "the durable reason changed")
+	})
+	t.Run("A-38 no change on a record resolved meanwhile", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		u, _ := coldEpisode(t, dir, "cold-moved", 0)
+
+		changed, err := u.SetReason(dir, unmetReasonBridge)
+
+		require.NoError(t, err)
+		assert.False(t, changed, "nothing changed on the authoritative record, so nothing is logged")
+		assert.Equal(t, "busy", readUnmet(t, u.Path(dir)).Reason)
+	})
+}
+
+// overBoundPlaced places nothing smaller: the result is the journal itself, still over the bound, with its full
+// version receipted and no separate size claim.
+const overBoundPlaced = `touch -d @1700000000 "$p"; r="$(stat -c %d:%i:%s "$p"):1700000000000000000"` + "\n" +
+	`echo "` + receiptHead + `,\"outcome\":\"placed\",\"published\":true,\"result\":\"$r\"}"`
+
+func TestRow5AnOverBoundResultNeverResolves(t *testing.T) {
+	t.Parallel()
+	t.Run("C-43", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{})
+		r.m.Budget = 5 * time.Second
+		archiveWith(t, r, overBoundPlaced)
+		id := JournalIdentity{Generation: 1, Journal: r.journal, SessionID: "S"}
+		rec, err := EnterUnmetBound(r.m.UnmetDir, id, time.Now().UTC(), maintenanceSize+1, waitReason(id))
+		require.NoError(t, err)
+		r.s.record = rec
+		retireCurrent(t, r)
+
+		_ = r.decide(t, false, maintenanceSize+1)
+
+		got := readUnmet(t, rec.Path(r.m.UnmetDir))
+		assert.Equal(t, UnmetOutstanding, got.State, "an over-bound result resolves nothing")
+		assert.Empty(t, got.Kind)
+		assert.Equal(t, int64(maintenanceSize+1), got.CurrentSize, "the size is the receipted result's")
+	})
+	t.Run("C-44", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{})
+		archiveWith(t, r, overBoundPlaced)
+		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
+		r.m.evaluate(context.Background(), r.s)
+		g := r.s.gen
+		require.NoError(t, g.Retire(context.Background()))
+
+		r.m.placeAfterExit(context.Background(), r.s, nil)
+
+		assert.Same(t, g, r.s.gen, "an ordinary exit never restarts")
+		require.NotNil(t, r.s.record, "the unmet bound is recorded")
+		got := readUnmet(t, r.s.record.Path(r.m.UnmetDir))
+		assert.Equal(t, UnmetOutstanding, got.State)
+		assert.Equal(t, int64(maintenanceSize+1), got.CurrentSize, "not a default zero size")
+		assert.Equal(t, r.journal+".bak", got.Location)
 	})
 }
