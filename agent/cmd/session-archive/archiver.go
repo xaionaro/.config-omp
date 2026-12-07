@@ -250,7 +250,7 @@ func (a Archiver) SweepStale(ctx context.Context) error {
 	sweeper := staleSweeper{now: a.Now}
 	var errs []error
 	for _, r := range a.Store.roots() {
-		errs = append(errs, filepath.WalkDir(r.Dir, sweeper.visitCandidate))
+		errs = append(errs, a.Store.walkRoot(r, sweeper.visitCandidate))
 	}
 	errs = append(errs, sweeper.sweepScratch(a.Store.Scratch()))
 	for _, path := range sweeper.removed {

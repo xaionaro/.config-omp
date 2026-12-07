@@ -104,6 +104,8 @@ type Store struct {
 	Unsupported []UnsupportedRootError
 	// excluded are the session roots the duties skip: absent ones (nothing to keep bounded) and Unsupported ones.
 	excluded []string
+	// absent are the session roots that do not exist.
+	absent []string
 }
 
 // sessionRoot is one session store the archiver keeps bounded: its resolved directory, laid out as omp's sessions
@@ -115,8 +117,8 @@ type sessionRoot struct {
 	Namespace string
 }
 
-// roots returns every session store of s: omp's sessions root, then the hosted sessions root that exist and can be kept bounded:
-// omp's sessions root, then the hosted sessions root.
+// roots returns the session roots that exist and can be kept bounded, the only ones a duty moves in: omp's sessions
+// root, then the hosted sessions root.
 //
 // Example: for _, r := range s.roots() { filepath.WalkDir(r.Dir, visit) }.
 func (s Store) roots() []sessionRoot {
@@ -125,6 +127,26 @@ func (s Store) roots() []sessionRoot {
 		{Dir: s.Hosted, Namespace: hostedSessionsDirName},
 	}
 	return slices.DeleteFunc(all, func(r sessionRoot) bool { return slices.Contains(s.excluded, r.Dir) })
+}
+
+// observedRoots returns every existing session root for safety discovery (ancestry), including those no duty may move
+// in: their transcripts still reach movable ones. A root equal to or nested in an earlier one is walked as part of it,
+// once.
+//
+// Example: for _, r := range s.observedRoots() { filepath.WalkDir(r.Dir, visit) }.
+func (s Store) observedRoots() []sessionRoot {
+	var out []sessionRoot
+	for _, r := range []sessionRoot{
+		{Dir: s.Sessions, Namespace: sessionsDirName},
+		{Dir: s.Hosted, Namespace: hostedSessionsDirName},
+	} {
+		if slices.Contains(s.absent, r.Dir) || slices.ContainsFunc(out, func(o sessionRoot) bool { return pathWithin(r.Dir, o.Dir) }) {
+			continue
+		}
+		// r holds an earlier root: walking r covers it.
+		out = append(slices.DeleteFunc(out, func(o sessionRoot) bool { return pathWithin(o.Dir, r.Dir) }), r)
+	}
+	return out
 }
 
 // rootOf returns the session root path lies strictly below, or false when it lies below none.
@@ -184,6 +206,7 @@ func NewStore(
 		}
 		if !present {
 			s.excluded = append(s.excluded, dir)
+			s.absent = append(s.absent, dir)
 			continue
 		}
 		same, err := sameFilesystem(dir, s.Backup)
@@ -423,7 +446,7 @@ func (s Store) ListGroups() ([]Group, error) {
 			continue
 		}
 		for _, project := range projects {
-			if !project.IsDir() {
+			if !project.IsDir() || s.nestedRoot(r, filepath.Join(r.Dir, project.Name())) {
 				continue
 			}
 			projectGroups, err := listProjectGroups(filepath.Join(r.Dir, project.Name()), nil)
@@ -1016,4 +1039,30 @@ func (e GroupGoneError) Error() string {
 // Example: errors.Is(err, fs.ErrNotExist).
 func (e GroupGoneError) Unwrap() error {
 	return fs.ErrNotExist
+}
+
+// walkRoot walks r like filepath.WalkDir but skips the other session root when it is nested in r: files below it
+// belong to neither store unambiguously, so no duty moves them through r.
+//
+// Example: err := s.walkRoot(r, finder.visit).
+func (s Store) walkRoot(
+	r sessionRoot,
+	visit fs.WalkDirFunc,
+) error {
+	return filepath.WalkDir(r.Dir, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() && s.nestedRoot(r, path) {
+			return filepath.SkipDir
+		}
+		return visit(path, d, err)
+	})
+}
+
+// nestedRoot reports whether path is the other configured session root, strictly below walk root r.
+//
+// Example: if s.nestedRoot(r, dir) { skip it }.
+func (s Store) nestedRoot(
+	r sessionRoot,
+	path string,
+) bool {
+	return path != r.Dir && (path == s.Sessions || path == s.Hosted)
 }

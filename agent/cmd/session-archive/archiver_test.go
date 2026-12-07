@@ -2259,3 +2259,21 @@ func TestColdBigMovesOnlyWhenVerificationAloneIsUnavailable(t *testing.T) {
 		})
 	}
 }
+
+func TestANestedHostedRootIsObservedButNotMovedThrough(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	// The hosted root resolves inside the sessions root: an ambiguous, unsupported layout.
+	nested := filepath.Join(e.Sessions, "hosted")
+	require.NoError(t, os.MkdirAll(nested, 0o700))
+	require.NoError(t, os.Symlink(nested, filepath.Join(e.AgentDir, hostedSessionsDirName)))
+	root := writeBigJournal(t, e, "v/big.jsonl", "")
+	rootSum := fileSum(t, root)
+	e.write(t, "hosted/w/c.jsonl", childHeader("C", root), old)
+	inNested := e.sparse(t, "hosted/u/x.jsonl", header("X"), testBigLimit+1, old)
+
+	require.NoError(t, e.archiver(t, fakeLeases{Held: map[SessionID]bool{"C": true}}, testRejectionError{}, false).Big(e.ctx()))
+
+	assert.Equal(t, rootSum, fileSum(t, root), "a live child in the nested root still keeps its ancestor")
+	assert.FileExists(t, inNested, "nothing below the nested root moves through the sessions root")
+}

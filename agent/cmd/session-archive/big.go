@@ -97,7 +97,7 @@ func (a Archiver) Big(ctx context.Context) error {
 	for _, r := range a.Store.roots() {
 		logger.Infof(ctx, "big: scanning %q", r.Dir)
 		finder.root = r.Dir
-		errs = append(errs, filepath.WalkDir(r.Dir, finder.visit))
+		errs = append(errs, a.Store.walkRoot(r, finder.visit))
 	}
 	errs = append(errs, finder.entries.errs...)
 	for _, p := range finder.changed {

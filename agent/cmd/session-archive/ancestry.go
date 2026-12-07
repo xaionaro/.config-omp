@@ -161,7 +161,7 @@ func (c *ancestryCollector) resolvePath(
 // Example: x, err := s.observeAncestry().
 func (s Store) observeAncestry() (ancestryIndex, error) {
 	c := ancestryCollector{headers: map[string]transcriptHeader{}}
-	for _, r := range s.roots() {
+	for _, r := range s.observedRoots() {
 		if err := filepath.WalkDir(r.Dir, c.visit); err != nil {
 			return ancestryIndex{}, err
 		}
