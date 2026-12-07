@@ -5,18 +5,21 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
 
 // install atomically replaces path with an executable shell script printing text, the way an update renames a new
-// file over the old name.
+// file over the old name; it holds syscall.ForkLock so no concurrent fork inherits the write descriptor (ETXTBSY).
 func install(
 	t *testing.T,
 	path string,
 	text string,
 ) {
 	t.Helper()
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	tmp := path + ".new"
 	if err := os.WriteFile(tmp, []byte("#!/bin/sh\necho "+text+"\n"), 0o700); err != nil {
 		t.Fatal(err)

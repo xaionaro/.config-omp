@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,12 +49,16 @@ func TestParsePlaceResult(t *testing.T) {
 	}
 }
 
+// testRetireGrace is test generations' retirement grace, so a forced kill proof does not wait 10 s.
+const testRetireGrace = time.Second
+
 // startShell runs script under sh as a generation and returns it.
 func startShell(t *testing.T, script string) *Generation {
 	t.Helper()
 	sh, err := exec.LookPath("sh")
 	require.NoError(t, err)
-	g, err := StartGeneration(context.Background(), GenerationSpec{Number: 1, Stock: bindStock(t, sh), Args: []string{"-c", script}, Leaf: testLeaf(t)}, io.Discard)
+	g, err := StartGeneration(context.Background(), GenerationSpec{Number: 1, Stock: bindStock(t, sh), Args: []string{"-c", script}, Leaf: testLeaf(t),
+		RetireGrace: testRetireGrace}, io.Discard)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = g.Close() })
 	return g
@@ -115,4 +121,17 @@ func bindStock(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = b.Close() })
 	return b
+}
+
+// writeExecutable writes an executable script while holding syscall.ForkLock for reading, so no process forked
+// concurrently by a parallel test inherits its write descriptor; an inherited one makes exec fail with ETXTBSY.
+func writeExecutable(
+	t *testing.T,
+	path string,
+	content string,
+) {
+	t.Helper()
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o700))
 }

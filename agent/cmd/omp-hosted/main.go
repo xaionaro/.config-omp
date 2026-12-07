@@ -56,7 +56,12 @@ const (
 	// Example: printed for -h and, on stderr, for a wrong command line.
 	usageText = "usage: omp-hosted run [omp arguments...]\n" +
 		"  runs an interactive omp session and keeps its journal bounded near 100 MiB at quiet points, reporting an " +
-		"unmet bound when it cannot; other omp invocations pass through"
+		"unmet bound when it cannot; other omp invocations pass through\n" +
+		"known limits:\n" +
+		"  - stock command words are matched against a table pinned to omp v19.4.8; a command word or alias missing " +
+		"from it (for example `omp wt list`) is hosted as a start, with --session-dir and -e appended\n" +
+		"  - `omp -- <word>` is treated as a start, not as stock's command <word>\n" +
+		"  - to run stock omp directly, bypassing this launcher: command omp ..."
 
 	// exitUsage is the status of a wrong command line.
 	//

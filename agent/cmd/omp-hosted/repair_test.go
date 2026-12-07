@@ -55,7 +55,7 @@ func TestPlaceBindsTheStoppedVersion(t *testing.T) {
 	t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
 	argsFile := filepath.Join(r.dir, "args")
 	archive := filepath.Join(r.dir, "archive")
-	require.NoError(t, os.WriteFile(archive, []byte("#!/bin/sh\necho \"$@\" > "+argsFile+"\nexit 1\n"), 0o700))
+	writeExecutable(t, archive, "#!/bin/sh\necho \"$@\" > "+argsFile+"\nexit 1\n")
 	r.m.Host.Archive = archive
 	require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 	info, err := os.Stat(r.journal)
@@ -127,7 +127,7 @@ func TestGoalRouteFollowsStockModeControl(t *testing.T) {
 			dir := t.TempDir()
 			argsFile := filepath.Join(dir, "args")
 			stock := filepath.Join(dir, "omp")
-			require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\necho \"$@\" > "+argsFile+"\necho '"+tc.reply+"'\n"), 0o700))
+			writeExecutable(t, stock, "#!/bin/sh\necho \"$@\" > "+argsFile+"\necho '"+tc.reply+"'\n")
 			m := Maintainer{Host: Host{Runtime: []string{"--model=m", "--config=/op.yml"}}}
 
 			assert.Equal(t, tc.reason, m.goalRouteBlocked(context.Background(), bindStock(t, stock)))
@@ -143,7 +143,7 @@ func TestDisabledModeControlLeavesAnActiveGoalRunning(t *testing.T) {
 	t.Parallel()
 	r := newCutRig(t, fakeState{})
 	stock := filepath.Join(r.dir, "omp-config")
-	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":false}'\n"), 0o700))
+	writeExecutable(t, stock, "#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":false}'\n")
 	r.s.stock = bindStock(t, stock)
 	require.NoError(t, os.Truncate(r.journal, ceilingSize))
 	ctx := context.Background()
@@ -171,7 +171,7 @@ func installStock(
 ) {
 	t.Helper()
 	script := "#!/bin/sh\necho " + text + " >> " + ran + "\nexec sleep 300\n"
-	require.NoError(t, os.WriteFile(path+".new", []byte(script), 0o700))
+	writeExecutable(t, path+".new", script)
 	require.NoError(t, os.Rename(path+".new", path))
 }
 
@@ -231,9 +231,9 @@ func TestADifferingBuildWithDisabledModeControlKeepsTheGoalRunning(t *testing.T)
 	t.Parallel()
 	r := newCutRig(t, fakeState{goalID: "G"})
 	enabled := filepath.Join(r.dir, "enabled")
-	require.NoError(t, os.WriteFile(enabled, []byte("#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":true}'\n"), 0o700))
+	writeExecutable(t, enabled, "#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":true}'\n")
 	r.s.stock = bindStock(t, enabled)
-	require.NoError(t, os.WriteFile(r.m.Host.Stock, []byte("#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":false}'\n"), 0o700))
+	writeExecutable(t, r.m.Host.Stock, "#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":false}'\n")
 	require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 	ctx := context.Background()
 	r.m.evaluate(ctx, r.s)
@@ -258,7 +258,7 @@ func TestAPlacementAttemptsLeftoverIsKilledWithItsLeaf(t *testing.T) {
 	archive := filepath.Join(r.dir, "archive")
 	script := "#!/bin/sh\nsetsid sh -c 'echo $$ > " + pidFile + "; exec sleep 60' >/dev/null 2>&1 </dev/null &\n" +
 		"while [ ! -s " + pidFile + " ]; do sleep 0.01; done\nexit 1\n"
-	require.NoError(t, os.WriteFile(archive, []byte(script), 0o700))
+	writeExecutable(t, archive, script)
 	r.m.Host.Archive = archive
 	require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 

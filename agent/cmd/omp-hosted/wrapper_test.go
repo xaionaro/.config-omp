@@ -54,7 +54,7 @@ func fakeStock(t *testing.T) (string, string) {
 	dir := t.TempDir()
 	record := filepath.Join(dir, "argv")
 	script := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > " + record + "\nexit 0\n"
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "omp"), []byte(script), 0o700))
+	writeExecutable(t, filepath.Join(dir, "omp"), script)
 	return dir, record
 }
 
@@ -149,10 +149,10 @@ func TestWrapperHostsAnUnknownCommandWordUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	record := filepath.Join(dir, "argv")
 	stock := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > " + record + "\nexit 7\n"
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "omp"), []byte(stock), 0o700))
+	writeExecutable(t, filepath.Join(dir, "omp"), stock)
 	store := filepath.Join(dir, "store")
 	archive := "#!/bin/sh\necho " + store + "\n"
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "session-archive"), []byte(archive), 0o700))
+	writeExecutable(t, filepath.Join(dir, "session-archive"), archive)
 	args := []string{"--model", "m", "newcmd", "x"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

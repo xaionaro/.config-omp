@@ -53,6 +53,8 @@ type Generation struct {
 	released chan struct{}
 	// leaf is the generation's own cgroup, which the generation owns.
 	leaf *Leaf
+	// retireGrace is how long Retire waits before it kills the leaf.
+	retireGrace time.Duration
 }
 
 // GenerationSpec is what starting a generation needs.
@@ -68,6 +70,8 @@ type GenerationSpec struct {
 	Size *pty.Winsize
 	// Leaf is the empty cgroup the generation is born into; the generation takes it over.
 	Leaf *Leaf
+	// RetireGrace overrides retireGrace for this generation; zero keeps it.
+	RetireGrace time.Duration
 }
 
 // StartGeneration starts spec's stock build as a session leader on a new pty and begins reaping it; output reads
@@ -90,7 +94,10 @@ func StartGeneration(
 		return nil, GenerationStartError{Binary: spec.Stock.Path, Err: err}
 	}
 	g := &Generation{Number: spec.Number, PTY: ptmx, cmd: cmd, exited: make(chan struct{}), released: make(chan struct{}),
-		leaf: spec.Leaf}
+		leaf: spec.Leaf, retireGrace: retireGrace}
+	if spec.RetireGrace != 0 {
+		g.retireGrace = spec.RetireGrace
+	}
 	observability.Go(ctx, g.reap)
 	observability.Go(ctx,
 		// copy the generation's output to the outer terminal until the family releases the pty.
@@ -152,7 +159,7 @@ func (g *Generation) Retire(ctx context.Context) error {
 			return err
 		}
 	}
-	if g.settled(ctx, retireGrace) == nil {
+	if g.settled(ctx, g.retireGrace) == nil {
 		return nil
 	}
 	if err := g.leaf.Kill(); err != nil {

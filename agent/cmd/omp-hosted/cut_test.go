@@ -60,7 +60,7 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = out.Close() })
 	stock := filepath.Join(dir, "stock")
-	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700))
+	writeExecutable(t, stock, "#!/bin/sh\nexec sleep 300\n")
 	r.m = Maintainer{
 		Host:     Host{Stock: stock, Archive: "/bin/false", Scope: testScope},
 		Term:     &Terminal{in: devnull, out: out},
