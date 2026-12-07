@@ -157,7 +157,6 @@ func TestDisabledModeControlLeavesAnActiveGoalRunning(t *testing.T) {
 	}
 
 	r.assertUntouched(t)
-	assert.Zero(t, r.count(OpFence), "the goal is never paused against the operator's setting")
 	require.NotNil(t, r.s.record)
 	assert.Equal(t, unmetReasonModeControlDisabled, r.s.record.Reason, "the unmet bound names the reason")
 	require.NoError(t, r.s.gen.Retire(ctx))
@@ -182,21 +181,19 @@ func TestACutKeepsTheStockItSelectedAcrossAnUpdate(t *testing.T) {
 	r.m.Budget = time.Second
 	stock, ran := r.m.Host.Stock, filepath.Join(r.dir, "ran")
 	installStock(t, stock, ran, "B")
-	g := r.s.gen
+	// The update lands after the cut committed: the archiver, which runs between retirement and the successor,
+	// renames build C over the stock path.
+	archive := filepath.Join(r.dir, "archive")
+	writeExecutable(t, archive, "#!/bin/sh\nprintf '#!/bin/sh\\necho C >> "+ran+"\\nexec sleep 300\\n' > "+stock+".new\n"+
+		"chmod 700 "+stock+".new\nmv "+stock+".new "+stock+"\nexit 1\n")
+	r.m.Host.Archive = archive
 
-	require.NoError(t, r.decide(t, false, maintenanceSize+1))
-	require.NotNil(t, r.s.closing, "the cut committed")
-	installStock(t, stock, ran, "C")
-	select {
-	case <-g.Exited():
-	case <-time.After(10 * time.Second):
-		t.Fatal("the generation did not close natively")
-	}
-	require.NoError(t, g.Settle(context.Background(), settleGrace))
-	_ = r.m.continueAfterClose(context.Background(), r.s, nil)
+	_ = r.decide(t, false, maintenanceSize+1)
 
-	got, err := os.ReadFile(ran)
-	require.NoError(t, err)
+	assert.True(t, r.termed(), "the settled cut retired the generation by signal")
+	t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+	var got []byte
+	require.Eventually(t, func() bool { got, _ = os.ReadFile(ran); return len(got) > 0 }, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, "B\n", string(got), "the successor runs the build selected before commitment, not the update")
 	later, err := r.m.selectStock()
 	require.NoError(t, err)
@@ -225,7 +222,7 @@ func TestAMissingStockLeavesTheSessionAndRetriesAtTheNextTrigger(t *testing.T) {
 	assert.Contains(t, r.s.record.Reason, unmetReasonStockSelection, "a retryable selection failure is recorded")
 	require.NoError(t, os.Rename(stock+".away", stock))
 	require.NoError(t, r.decide(t, false, maintenanceSize+2))
-	assert.True(t, r.saw(OpQuietShutdown), "the next trigger selects afresh and cuts")
+	assert.True(t, r.termed(), "the next trigger selects afresh and cuts")
 }
 
 func TestADifferingBuildWithDisabledModeControlKeepsTheGoalRunning(t *testing.T) {
@@ -245,7 +242,6 @@ func TestADifferingBuildWithDisabledModeControlKeepsTheGoalRunning(t *testing.T)
 	require.NoError(t, r.m.decide(ctx, r.s, nil, status))
 
 	r.assertUntouched(t)
-	assert.Zero(t, r.count(OpFence), "the successor's own setting blocks the goal cut before anything is paused")
 	require.NotNil(t, r.s.record)
 	assert.Equal(t, unmetReasonModeControlDisabled, r.s.record.Reason)
 	require.NoError(t, r.s.gen.Retire(ctx))
@@ -270,7 +266,7 @@ func TestAPlacementAttemptsLeftoverIsKilledWithItsLeaf(t *testing.T) {
 	require.NoError(t, readErr)
 	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
 	require.NoError(t, convErr)
-	assert.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "the escaped verifier child is gone with the attempt's leaf")
+	assert.Eventually(t, func() bool { return processGone(pid) }, 5*time.Second, 10*time.Millisecond, "the escaped verifier child is gone with the attempt's leaf")
 }
 
 func TestAForcedCutRechecksTheJournalAfterStockSelection(t *testing.T) {
@@ -334,7 +330,7 @@ func TestAPlacementReturnsWhileAnEscapedChildHoldsItsOutput(t *testing.T) {
 	require.NoError(t, readErr)
 	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
 	require.NoError(t, convErr)
-	assert.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "the escaped child is settled with the attempt")
+	assert.Eventually(t, func() bool { return processGone(pid) }, 5*time.Second, 10*time.Millisecond, "the escaped child is settled with the attempt")
 	assert.NoError(t, sentinel.Process.Signal(syscall.Signal(0)), "an unrelated process survives")
 }
 
@@ -355,4 +351,14 @@ func TestAPlacementLeafThatCannotBeKilledBlocksTheSuccessor(t *testing.T) {
 
 	require.ErrorAs(t, err, &FamilyNotSettledError{}, "a denied kill leaves custody unknown, so no successor runs")
 	require.NoError(t, os.Chmod(kill, 0o600))
+}
+
+// processGone reports whether pid no longer runs: absent, or a zombie its new parent has not reaped yet.
+func processGone(pid int) bool {
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true
+	}
+	end := strings.LastIndexByte(string(stat), ')')
+	return end > 0 && strings.HasPrefix(string(stat[end+1:]), " Z")
 }

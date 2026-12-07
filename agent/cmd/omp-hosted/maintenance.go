@@ -176,8 +176,6 @@ type session struct {
 	unmet bool
 	// record is the unmet-bound record of a deferred session, or of a cut that has not proven the bound.
 	record *UnmetBound
-	// closing is a quiet cut whose native shutdown request is outstanding; see closeState.
-	closing *quietClose
 	// switched is a hello of the current generation that arrived while a cut waited for another answer; Run
 	// applies it as soon as the wait ends.
 	switched *ControlMessage
@@ -202,28 +200,14 @@ func (s *session) newSeq() int {
 	return s.lastSeq
 }
 
-// releaseStock closes the current generation's binding and any pending cut's.
+// releaseStock closes the current generation's binding.
 //
 // Example: defer s.releaseStock(ctx).
 func (s *session) releaseStock(ctx context.Context) {
-	s.dropClosing(ctx)
 	if err := s.stock.Close(); err != nil {
 		logger.Warnf(ctx, "omp-hosted: closing the generation's stock binding: %v", err)
 	}
 	s.stock = nil
-}
-
-// dropClosing abandons the pending quiet cut and closes its binding.
-//
-// Example: s.dropClosing(ctx) on a refusal.
-func (s *session) dropClosing(ctx context.Context) {
-	if s.closing == nil {
-		return
-	}
-	if err := s.closing.Stock.Close(); err != nil {
-		logger.Warnf(ctx, "omp-hosted: closing a pending cut's stock binding: %v", err)
-	}
-	s.closing = nil
 }
 
 // fileIdentity is a file's device and inode.
@@ -243,36 +227,6 @@ func identityOf(info os.FileInfo) fileIdentity {
 		return fileIdentity{}
 	}
 	return fileIdentity{Dev: st.Dev, Ino: st.Ino}
-}
-
-// closeState is how far a quiet close got: stock's answer decides between committed and refused, and no answer is
-// neither.
-//
-// Example: closeAwaitingAnswer after a send whose answer did not arrive within the budget.
-type closeState int
-
-const (
-	// closeAwaitingAnswer is a close request without an answer: neither a refusal nor a commitment.
-	//
-	// Example: the answer was lost or delayed past the budget.
-	closeAwaitingAnswer closeState = iota
-	// closeCommitted is a close stock accepted; the generation's exit continues the handoff.
-	//
-	// Example: {"op":"shutdownAnswer","ok":true}.
-	closeCommitted
-)
-
-// quietClose is a quiet cut whose close request was sent: the cut, the sample taken under seal, the request's
-// sequence number, which its late answer must carry, and the stock binding selected for the cut, which the
-// verifier and the successor use however late the answer comes.
-//
-// Example: s.closing = &quietClose{Cut: SealNormal, Sealed: sealed, Seq: 7, Stock: sel}.
-type quietClose struct {
-	Cut    SealDecision
-	Sealed ControlMessage
-	Seq    int
-	State  closeState
-	Stock  *stockbuild.Binding
 }
 
 // Run starts the first generation with the user's arguments and keeps its journal bounded; it returns the exit
@@ -306,17 +260,6 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 		case <-s.gen.Exited():
 			m.Term.Seal()
 			err := s.gen.Settle(ctx, settleGrace)
-			if s.closing != nil && s.closing.State == closeCommitted && err == nil {
-				if err := m.continueAfterClose(ctx, s, watcher); err != nil {
-					return m.abandon(ctx, s, err)
-				}
-				continue
-			}
-			if s.closing != nil {
-				m.Term.Notice("omp-hosted: the session exited while its maintenance close had no answer from stock; " +
-					"it is not restarted")
-				s.dropClosing(ctx)
-			}
 			m.placeAfterExit(ctx, s, err)
 			return s.gen.ExitCode(), joinClose(err, s.gen)
 		case msg := <-m.Control.Events():
@@ -338,22 +281,6 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 			return 1, ctx.Err()
 		}
 	}
-}
-
-// continueAfterClose finishes a committed quiet close once its generation exited and settled, within a fresh
-// handoffBudget: the native exit itself may take any time and is not part of the budget.
-//
-// Example: err := m.continueAfterClose(ctx, s, watcher).
-func (m Maintainer) continueAfterClose(
-	ctx context.Context,
-	s *session,
-	watcher *fsnotify.Watcher,
-) error {
-	ctx, cancel := context.WithTimeout(ctx, m.budget())
-	defer cancel()
-	c := *s.closing
-	s.closing = nil
-	return m.finishHandoff(ctx, s, watcher, c.Cut, c.Sealed, c.Stock)
 }
 
 // onMessage applies one extension message of the current generation; others are stale and ignored.
@@ -381,12 +308,12 @@ func (m Maintainer) onMessage(
 		m.evaluate(ctx, s)
 		return nil
 	case OpChanged:
-		if s.oversize && s.closing == nil {
+		if s.oversize {
 			m.requestStatus(ctx, s)
 		}
 		return nil
 	case OpStatus:
-		if msg.Seq != s.seq || !s.oversize || s.closing != nil {
+		if msg.Seq != s.seq || !s.oversize {
 			return nil
 		}
 		s.seq = 0
@@ -396,38 +323,12 @@ func (m Maintainer) onMessage(
 			return err
 		}
 		// A change seen while this sample was pending may postdate it: sample again rather than lose that wake.
-		if dirty && s.oversize && s.closing == nil {
+		if dirty && s.oversize {
 			m.requestStatus(ctx, s)
 		}
 		return nil
-	case OpShutdownAnswer:
-		m.lateCloseAnswer(ctx, s, msg)
-		return nil
 	default:
 		return nil
-	}
-}
-
-// lateCloseAnswer applies stock's answer to a close request that had none when its wait ended: a commitment lets
-// the exit continue the handoff, a refusal ends the close (undoing only the cut's own goal fence).
-//
-// Example: m.lateCloseAnswer(ctx, s, answer).
-func (m Maintainer) lateCloseAnswer(
-	ctx context.Context,
-	s *session,
-	answer ControlMessage,
-) {
-	c := s.closing
-	if c == nil || c.State != closeAwaitingAnswer || answer.Seq != c.Seq {
-		return
-	}
-	if answer.OK {
-		c.State = closeCommitted
-		return
-	}
-	s.dropClosing(ctx)
-	if c.Cut == SealQuiet {
-		m.send(ctx, s, ControlMessage{Op: OpUnfence})
 	}
 }
 
@@ -452,7 +353,6 @@ func (m Maintainer) attach(
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 		}
 	}
-	s.dropClosing(ctx)
 	*s = session{gen: s.gen, journal: hello.SessionFile, id: hello.SessionID, stock: s.stock, conn: hello.Conn,
 		lastSeq: s.lastSeq}
 	if s.journal == "" {
@@ -471,7 +371,7 @@ func (m Maintainer) evaluate(
 	ctx context.Context,
 	s *session,
 ) {
-	if s.journal == "" || s.unmet || s.closing != nil {
+	if s.journal == "" || s.unmet {
 		return
 	}
 	info, err := os.Stat(s.journal)
@@ -541,19 +441,6 @@ func (m Maintainer) bridgeUnavailable(
 	}
 }
 
-// send sends m, logging a failure: for requests whose answer nothing awaits.
-//
-// Example: m.send(ctx, s, ControlMessage{Op: OpUnfence}).
-func (m Maintainer) send(
-	ctx context.Context,
-	s *session,
-	msg ControlMessage,
-) {
-	if err := m.Control.Send(ctx, s.conn, msg); err != nil {
-		logger.Warnf(ctx, "omp-hosted: %s request: %v", msg.Op, err)
-	}
-}
-
 // decide acts on a fresh sample: wait, defer a busy session with its unmet-bound record, or cut. An unknown goal
 // mode never cuts; above the bound it is recorded as unmet with that reason.
 //
@@ -580,11 +467,8 @@ func (m Maintainer) decide(
 	case SealDefer:
 		m.deferBusy(ctx, s, status, "")
 		return nil
-	case SealNormal, SealQuiet:
-		m.quietCut(ctx, s, decision, status)
-		return nil
 	default:
-		return m.forcedCut(ctx, s, watcher, decision, status)
+		return m.cut(ctx, s, watcher, decision, status)
 	}
 }
 
@@ -618,89 +502,6 @@ func (m Maintainer) sealAndConfirm(
 	return sealed, true
 }
 
-// quietCut takes a cut at a quiet point: under seal it confirms the quiet sample, fences an active goal, and asks
-// the extension for stock's own settled shutdown, which makes the final admission check. Stock's answer decides:
-// a refusal reopens ingress, undoes the cut's own fence and the session goes on; a commitment reopens ingress, so a
-// genuine close prompt stays answerable through stock's own UI, and the generation's actual exit continues the
-// handoff. No answer (lost, late, or the generation exiting first) is neither: ingress reopens for stock's own
-// close UI, the fence stays, the request is not repeated, and a late answer still decides (lateCloseAnswer).
-// Nothing signals the still-live generation, however long its exit takes.
-//
-// Example: m.quietCut(ctx, s, SealNormal, status).
-func (m Maintainer) quietCut(
-	ctx context.Context,
-	s *session,
-	cut SealDecision,
-	before ControlMessage,
-) {
-	ctx, cancel := context.WithTimeout(ctx, m.budget())
-	defer cancel()
-	sealed, ok := m.sealAndConfirm(ctx, s, cut, before)
-	if !ok {
-		return
-	}
-	sel, ok := m.selectForCut(ctx, s, cut, sealed)
-	if !ok {
-		return
-	}
-	if cut == SealQuiet && !m.fence(ctx, s, sealed.GoalID) {
-		m.Term.Open(s.gen.PTY)
-		m.closeBinding(ctx, sel)
-		return
-	}
-	target := ControlMessage{Op: OpQuietShutdown, SessionFile: s.journal, SessionID: s.id}
-	if cut == SealQuiet {
-		target.GoalID = sealed.GoalID
-	}
-	seq, answer, err := m.quietShutdown(ctx, s, target)
-	m.Term.Open(s.gen.PTY)
-	var notSent NotConnectedError
-	switch {
-	case errors.As(err, &notSent), answer != nil && !answer.OK:
-		m.closeBinding(ctx, sel)
-		if cut == SealQuiet {
-			m.send(ctx, s, ControlMessage{Op: OpUnfence})
-		}
-	case answer != nil:
-		s.closing = &quietClose{Cut: cut, Sealed: sealed, Seq: seq, State: closeCommitted, Stock: sel}
-		m.Term.Notice("omp-hosted: closing this session at a quiet point to archive its journal; it reopens here")
-	default:
-		s.closing = &quietClose{Cut: cut, Sealed: sealed, Seq: seq, State: closeAwaitingAnswer, Stock: sel}
-		m.Term.Notice("omp-hosted: a maintenance close was requested and stock has not answered; it is not " +
-			"requested again, and the session is restarted only if stock confirms it")
-	}
-}
-
-// quietShutdown asks the extension to recheck quiet and request stock's settled shutdown, and waits for its answer;
-// nil without an error is no answer (the generation exited first), and an error is no answer either unless it is a
-// NotConnectedError, which means the request was never sent.
-//
-// Example: seq, answer, err := m.quietShutdown(ctx, s, target).
-func (m Maintainer) quietShutdown(
-	ctx context.Context,
-	s *session,
-	target ControlMessage,
-) (int, *ControlMessage, error) {
-	seq := s.newSeq()
-	s.seq = seq
-	target.Seq = seq
-	if err := m.Control.Send(ctx, s.conn, target); err != nil {
-		s.seq = 0
-		return seq, nil, err
-	}
-	msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpShutdownAnswer && msg.Seq == seq })
-	s.seq = 0
-	var exited GenerationExitedError
-	switch {
-	case errors.As(err, &exited):
-		return seq, nil, nil
-	case err != nil:
-		return seq, nil, err
-	default:
-		return seq, &msg, nil
-	}
-}
-
 // await waits for the current generation's message matching match; a hello from that generation (a session
 // switch) ends the wait as a SessionSwitchedError and is kept for Run.
 //
@@ -729,25 +530,40 @@ func (m Maintainer) await(
 	}
 }
 
-// ceilingHolds re-reads the journal at the moment of a busy cut: it must still be the file the decision saw and at
-// or above ceilingSize.
+// journalHolds re-reads the journal at the moment of a cut: it must still be the file the decision saw, above the
+// bound for a settled cut and at or above ceilingSize for a busy one.
 //
-// Example: if !ceilingHolds(s) { reopen ingress }.
-func ceilingHolds(s *session) bool {
+// Example: if !journalHolds(s, SealNormal) { reopen ingress }.
+func journalHolds(
+	s *session,
+	cut SealDecision,
+) bool {
 	info, err := os.Stat(s.journal)
 	if err != nil {
 		return false
 	}
 	now := identityOf(info)
-	return now.Dev == s.version.Dev && now.Ino == s.version.Ino && TriggerFor(info.Size()) == TriggerCeiling
+	if now.Dev != s.version.Dev || now.Ino != s.version.Ino {
+		return false
+	}
+	switch cut {
+	case SealNormal, SealQuiet:
+		return TriggerFor(info.Size()) != TriggerNone
+	default:
+		return TriggerFor(info.Size()) == TriggerCeiling
+	}
 }
 
-// forcedCut takes the ceiling's busy cut: under seal it confirms the fresh known target and re-reads the journal,
-// which must still be the same file at or above the ceiling; it warns, retires the generation (SIGTERM, then
-// SIGKILL of the family: the only cut that signals live work) and finishes the handoff within the same budget.
+// cut is the one maintenance cut: a settled session above the bound (SealNormal, SealQuiet) or a busy one at the
+// ceiling (SealForced, SealForcedGoal). Under seal it confirms the fresh known target, selects stock and warns;
+// then a final sample must still support the same cut (a settled cut still settled) and the journal, read last
+// with nothing blocking before the signal, must still satisfy the cut's own size. A lost predicate reopens the
+// same generation and reclassifies; nothing is ever promoted to a busy cut. Stock is asked for nothing: the
+// generation is retired by signal (SIGTERM, then its leaf only) and the handoff finishes within the same budget.
+// A generation already gone before the signal takes the ordinary-exit route in Run: no successor.
 //
-// Example: err := m.forcedCut(ctx, s, watcher, SealForced, status).
-func (m Maintainer) forcedCut(
+// Example: err := m.cut(ctx, s, watcher, SealNormal, status).
+func (m Maintainer) cut(
 	ctx context.Context,
 	s *session,
 	watcher *fsnotify.Watcher,
@@ -765,25 +581,29 @@ func (m Maintainer) forcedCut(
 		return nil
 	}
 	switch cut {
+	case SealNormal, SealQuiet:
+		m.Term.Notice(settledCutWarning)
 	case SealForced:
 		m.Term.Notice(forcedSealWarning)
 	case SealForcedGoal:
 		m.Term.Notice(forcedGoalWarning)
 	}
-	// Selection and the warning may have taken a while: a final current sample must still support the cut against
-	// both earlier ones, and the journal, read last with nothing blocking before the signal, must still be the
-	// same file at the ceiling.
 	final, err := m.sample(ctx, s)
-	if err != nil || !sameCut(cut, before, final, s) || !sameCut(cut, sealed, final, s) || !ceilingHolds(s) {
+	if err != nil || !sameCut(cut, before, final, s) || !sameCut(cut, sealed, final, s) || !journalHolds(s, cut) {
 		m.closeBinding(ctx, sel)
 		m.Term.Open(s.gen.PTY)
 		m.Term.Notice(forcedCutDroppedNotice)
 		m.evaluate(ctx, s)
 		return nil
 	}
-	if err := s.gen.Retire(ctx); err != nil {
+	signaled, err := s.gen.Terminate(ctx)
+	if err != nil || !signaled {
+		// Unsignaled, the generation exited on its own: Run takes the ordinary-exit route, with no successor.
 		m.closeBinding(ctx, sel)
-		return HandoffError{Journal: s.journal, Step: "stopping the generation", Err: err}
+		if err != nil {
+			return HandoffError{Journal: s.journal, Step: "stopping the generation", Err: err}
+		}
+		return nil
 	}
 	return m.finishHandoff(ctx, s, watcher, cut, sealed, sel)
 }

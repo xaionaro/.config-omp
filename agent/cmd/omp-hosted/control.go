@@ -84,26 +84,10 @@ const (
 	//
 	// Example: {"op":"status","seq":3}.
 	OpStatus
-	// OpShutdown asks the generation to shut down through stock's own exit path.
-	//
-	// Example: {"op":"shutdown"}.
-	OpShutdown
 	// OpDraft gives a successor the predecessor's draft and the notice to show.
 	//
 	// Example: {"op":"draft","text":"half-typed","notice":"..."}.
 	OpDraft
-	// OpFence asks for the quiet-point fence of the active goal GoalID; OpFenced answers it.
-	//
-	// Example: {"op":"fence","seq":4,"goalId":"G"}.
-	OpFence
-	// OpFenced reports whether the fence holds.
-	//
-	// Example: {"op":"fenced","seq":4,"ok":true,"pauseEntryId":"e1"}.
-	OpFenced
-	// OpUnfence undoes a fence's own pause, if it is still the goal's newest record.
-	//
-	// Example: {"op":"unfence"}.
-	OpUnfence
 	// OpArm gives a C4 successor its one-use intent.
 	//
 	// Example: {"op":"arm","intent":{...}}.
@@ -124,24 +108,15 @@ const (
 	//
 	// Example: ControlMessage{Op: OpClosed, Conn: 3}.
 	OpClosed
-	// OpQuietShutdown asks the extension to recheck the quiet point and request stock's settled shutdown.
-	//
-	// Example: {"op":"quietShutdown","seq":5}.
-	OpQuietShutdown
-	// OpShutdownAnswer reports whether stock accepted the quiet shutdown (ok) or it was refused before that point.
-	//
-	// Example: {"op":"shutdownAnswer","seq":5,"ok":true}.
-	OpShutdownAnswer
 )
 
 // opWire are the ops' wire strings; OpClosed has none, since it never crosses the socket.
 //
 // Example: opWire[OpStatus] is "status".
 var opWire = map[Op]string{
-	OpHello: "hello", OpChanged: "changed", OpStatus: "status", OpShutdown: "shutdown", OpDraft: "draft",
-	OpFence: "fence", OpFenced: "fenced", OpUnfence: "unfence", OpArm: "arm", OpResumed: "resumed",
-	OpConfirm: "confirm", OpContinuationStarted: "continuationStarted", OpQuietShutdown: "quietShutdown",
-	OpShutdownAnswer: "shutdownAnswer",
+	OpHello: "hello", OpChanged: "changed", OpStatus: "status", OpDraft: "draft",
+	OpArm: "arm", OpResumed: "resumed",
+	OpConfirm: "confirm", OpContinuationStarted: "continuationStarted",
 }
 
 // UnknownOpError is an op without a wire string, or a wire string naming no op.
@@ -390,7 +365,7 @@ func (c *Control) Close() error {
 
 // NotConnectedError is a message for a generation whose extension is not connected.
 //
-// Example: NotConnectedError{Op: OpShutdown}.
+// Example: NotConnectedError{Op: OpStatus}.
 type NotConnectedError struct {
 	Op Op
 }

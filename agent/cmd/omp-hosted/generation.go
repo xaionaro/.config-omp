@@ -152,20 +152,34 @@ func (g *Generation) ExitCode() int {
 //
 // Example: if err := g.Retire(ctx); err != nil { report and do not place }.
 func (g *Generation) Retire(ctx context.Context) error {
+	_, err := g.Terminate(ctx)
+	return err
+}
+
+// Terminate is Retire that also reports whether the signal reached a live main process; false means the generation
+// had already exited on its own and nothing was signaled, though its family is still settled.
+//
+// Example: signaled, err := g.Terminate(ctx).
+func (g *Generation) Terminate(ctx context.Context) (bool, error) {
+	signaled := false
 	select {
 	case <-g.exited:
 	default:
-		if err := g.cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			return err
+		err := g.cmd.Process.Signal(syscall.SIGTERM)
+		switch {
+		case err == nil:
+			signaled = true
+		case !errors.Is(err, os.ErrProcessDone):
+			return false, err
 		}
 	}
 	if g.settled(ctx, g.retireGrace) == nil {
-		return nil
+		return signaled, nil
 	}
 	if err := g.leaf.Kill(); err != nil {
-		return err
+		return signaled, err
 	}
-	return g.settled(ctx, settleGrace)
+	return signaled, g.settled(ctx, settleGrace)
 }
 
 // Settle waits up to grace for a generation that is closing natively: its main process must exit and its leaf

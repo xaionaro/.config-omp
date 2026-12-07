@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -23,23 +22,18 @@ type cutRig struct {
 	s       *session
 	dir     string
 	journal string
-	// mu guards seen, the ops the fake extension received.
-	mu   sync.Mutex
-	seen []Op
 }
 
 // fakeState is what the fake extension reports and how it answers a quiet shutdown.
 type fakeState struct {
-	busy        bool
-	refuseClose bool
-	// silentClose never answers a quiet shutdown; with exitSilently the generation exits anyway.
-	silentClose  bool
-	exitSilently bool
+	busy bool
 	// c4 scripts a C4 successor: "" answers nothing; "admitted" journals the tagged continuation and reports its run;
 	// "untagged" reports a run start but journals only an ordinary message; "gated" resumes budget-limited.
 	c4 string
 	// goalID, when set, makes status samples report that goal active.
 	goalID string
+	// busyFrom, when set, makes the busyFrom-th status answer and later ones report a running turn.
+	busyFrom int
 }
 
 // newCutRig starts generation 1 and a fake extension answering per state.
@@ -68,7 +62,11 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 		UnmetDir: filepath.Join(dir, "unmet"),
 		Budget:   10 * time.Second,
 	}
-	g := startShell(t, `trap 'touch `+dir+`/termed; exit 0' TERM; while [ ! -f `+dir+`/close ]; do sleep 0.05; done`)
+	g := startShell(t, `trap 'touch `+dir+`/termed; exit 0' TERM; touch `+dir+`/trapped; `+
+		`while [ ! -f `+dir+`/close ]; do sleep 0.05; done`)
+	// A signal before the trap is set would end the shell without the record the tests read.
+	require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(dir, "trapped")); return err == nil },
+		5*time.Second, 10*time.Millisecond)
 	r.s = &session{gen: g, journal: r.journal, id: "S", oversize: true, stock: bindStock(t, stock)}
 	r.m.Term.Open(g.PTY)
 	conn, err := net.Dial("unix", control.Path)
@@ -86,8 +84,8 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 	return r
 }
 
-// fake is the scripted extension: status samples per state, quiet shutdown answered then "stock" closing natively
-// after a delay, forced shutdown recorded, and a hello from generation 2 after a forced stop.
+// fake is the scripted extension: status samples per state, scripted C4 answers, and a hello from generation 2
+// after a stop.
 func (r *cutRig) fake(
 	conn net.Conn,
 	state fakeState,
@@ -97,6 +95,7 @@ func (r *cutRig) fake(
 		_, _ = conn.Write(append(line, '\n'))
 	}
 	send(ControlMessage{Op: OpHello, Generation: 1, SessionFile: r.journal, SessionID: "S"})
+	answers := 0
 	jobs := 0
 	scanner := bufio.NewScanner(conn)
 	for scanner.Scan() {
@@ -104,17 +103,16 @@ func (r *cutRig) fake(
 		if json.Unmarshal(scanner.Bytes(), &m) != nil {
 			continue
 		}
-		r.mu.Lock()
-		r.seen = append(r.seen, m.Op)
-		r.mu.Unlock()
 		switch m.Op {
 		case OpStatus:
+			answers++
+			busy := state.busy || (state.busyFrom != 0 && answers >= state.busyFrom)
 			goal := "inactive"
 			if state.goalID != "" {
 				goal = "active"
 			}
 			send(ControlMessage{Op: OpStatus, Seq: m.Seq, Generation: 1, SessionFile: r.journal, SessionID: "S",
-				Goal: goal, GoalID: state.goalID, Idle: !state.busy, Jobs: &jobs})
+				Goal: goal, GoalID: state.goalID, Idle: !busy, Jobs: &jobs})
 		case OpArm:
 			status := "active"
 			if state.c4 == "gated" {
@@ -133,20 +131,6 @@ func (r *cutRig) fake(
 			if state.c4 != "gated" {
 				send(ControlMessage{Op: OpContinuationStarted, Generation: 1, Token: m.Token})
 			}
-		case OpQuietShutdown:
-			if state.silentClose {
-				if state.exitSilently {
-					_ = os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600)
-				}
-				continue
-			}
-			send(ControlMessage{Op: OpShutdownAnswer, Seq: m.Seq, Generation: 1, OK: !state.refuseClose})
-			if !state.refuseClose {
-				go func() {
-					time.Sleep(300 * time.Millisecond)
-					_ = os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600)
-				}()
-			}
 		}
 	}
 }
@@ -161,18 +145,6 @@ func (r *cutRig) helloAfterTerm(conn net.Conn) {
 			return
 		}
 	}
-}
-
-// saw reports whether the fake extension received op.
-func (r *cutRig) saw(op Op) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, o := range r.seen {
-		if o == op {
-			return true
-		}
-	}
-	return false
 }
 
 // termed reports whether generation 1 got SIGTERM.
@@ -211,90 +183,6 @@ func (r *cutRig) decideAfter(
 	return r.m.decide(ctx, r.s, nil, status)
 }
 
-func TestQuietCutClosesNativelyWithoutSignals(t *testing.T) {
-	t.Parallel()
-	r := newCutRig(t, fakeState{})
-	g := r.s.gen
-	require.NoError(t, r.decide(t, false, maintenanceSize+1))
-
-	require.NotNil(t, r.s.closing, "stock committed the close; the handoff waits for the real exit")
-	assert.Equal(t, closeCommitted, r.s.closing.State)
-	assert.Same(t, g.PTY, r.m.Term.target.Load(), "ingress reopens after the commit, so a close prompt stays answerable")
-	assert.False(t, r.saw(OpShutdown), "no forced shutdown below the ceiling")
-	select {
-	case <-g.Exited():
-	case <-time.After(10 * time.Second):
-		t.Fatal("the generation did not close natively")
-	}
-	assert.False(t, r.termed(), "a quiet cut never signals the live generation")
-}
-
-func TestQuietCutLateAdmissionRefusalKeepsSession(t *testing.T) {
-	t.Parallel()
-	r := newCutRig(t, fakeState{refuseClose: true})
-	g := r.s.gen
-	require.NoError(t, r.decide(t, false, maintenanceSize+1))
-
-	assert.Nil(t, r.s.closing, "a refusal before stock committed is no cut")
-	assert.Same(t, g.PTY, r.m.Term.target.Load(), "ingress reopens and the session goes on")
-	select {
-	case <-g.Exited():
-		t.Fatal("a refused close must leave the generation running")
-	default:
-	}
-	assert.False(t, r.termed())
-	require.NoError(t, g.Retire(context.Background()))
-}
-
-// count returns how many op messages the fake extension received.
-func (r *cutRig) count(op Op) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	n := 0
-	for _, o := range r.seen {
-		if o == op {
-			n++
-		}
-	}
-	return n
-}
-
-func TestQuietCloseWithoutAnswerIsNeitherRefusalNorCommitment(t *testing.T) {
-	t.Parallel()
-	t.Run("no answer within the budget", func(t *testing.T) {
-		t.Parallel()
-		r := newCutRig(t, fakeState{silentClose: true})
-		r.m.Budget = time.Second // the wait for an answer that never comes ends at the budget
-		g := r.s.gen
-		require.NoError(t, r.decide(t, false, maintenanceSize+1))
-
-		require.NotNil(t, r.s.closing, "the request stays outstanding")
-		assert.Equal(t, closeAwaitingAnswer, r.s.closing.State, "no answer is not a commitment")
-		assert.Same(t, g.PTY, r.m.Term.target.Load(), "stock's own close UI stays reachable")
-		ctx := context.Background()
-		r.m.evaluate(ctx, r.s)
-		assert.Equal(t, 1, r.count(OpQuietShutdown), "the close is not requested again")
-		select {
-		case <-g.Exited():
-			t.Fatal("no answer must not stop the session")
-		default:
-		}
-		assert.False(t, r.termed(), "no answer never leads to a signal")
-
-		r.m.lateCloseAnswer(ctx, r.s, ControlMessage{Op: OpShutdownAnswer, Seq: r.s.closing.Seq, Generation: 1, OK: true})
-		assert.Equal(t, closeCommitted, r.s.closing.State, "a late commitment still continues the handoff")
-		require.NoError(t, g.Retire(ctx))
-	})
-	t.Run("the generation exits before answering", func(t *testing.T) {
-		t.Parallel()
-		r := newCutRig(t, fakeState{silentClose: true, exitSilently: true})
-		require.NoError(t, r.decide(t, false, maintenanceSize+1))
-
-		require.NotNil(t, r.s.closing)
-		assert.Equal(t, closeAwaitingAnswer, r.s.closing.State, "an exit without an answer is not a committed cut")
-	})
-}
-
 // assertUntouched checks that generation g is running and got no signal, right after a synchronous decision.
 func (r *cutRig) assertUntouched(t *testing.T) {
 	t.Helper()
@@ -304,7 +192,6 @@ func (r *cutRig) assertUntouched(t *testing.T) {
 	default:
 	}
 	assert.False(t, r.termed(), "no signal reached the session")
-	assert.False(t, r.saw(OpShutdown) || r.saw(OpQuietShutdown), "nothing asked the session to stop")
 	assert.Same(t, r.s.gen.PTY, r.m.Term.target.Load(), "ingress is open")
 }
 
@@ -388,4 +275,50 @@ func TestGoalContinuationNeedsTheTaggedNativeTurn(t *testing.T) {
 			require.NoError(t, r.s.gen.Retire(context.Background()))
 		})
 	}
+}
+
+func TestSettledCutRetiresBySignalOnlyWhileStillSettled(t *testing.T) {
+	t.Parallel()
+	t.Run("at the bound nothing happens", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{})
+		require.NoError(t, r.decide(t, false, maintenanceSize))
+		r.assertUntouched(t)
+		require.NoError(t, r.s.gen.Retire(context.Background()))
+	})
+	t.Run("one byte over the bound at a settled point retires the generation", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{})
+		r.m.Budget = time.Second
+		g := r.s.gen
+		_ = r.decide(t, false, maintenanceSize+1)
+		assert.True(t, r.termed(), "the settled cut signals; stock is asked for nothing")
+		select {
+		case <-g.Exited():
+		default:
+			t.Fatal("the predecessor is gone")
+		}
+		t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+	})
+	t.Run("a turn started before the final sample is no cut and no busy promotion", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{busyFrom: 2})
+		require.NoError(t, r.decide(t, false, maintenanceSize+1))
+		r.assertUntouched(t)
+		require.NoError(t, r.s.gen.Retire(context.Background()))
+	})
+	t.Run("an exit before the signal is an ordinary exit with no successor", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{})
+		g := r.s.gen
+		stock := r.m.Host.Stock
+		r.m.Host.ResolveStock = func() (string, error) {
+			_ = os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600)
+			<-g.Exited()
+			return stock, nil
+		}
+		require.NoError(t, r.decide(t, false, maintenanceSize+1))
+		assert.False(t, r.termed(), "nothing was signaled")
+		assert.Same(t, g, r.s.gen, "no successor started; Run takes the ordinary-exit route")
+	})
 }

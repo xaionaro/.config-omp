@@ -57,6 +57,8 @@ const (
 	usageText = "usage: omp-hosted run [omp arguments...]\n" +
 		"  runs an interactive omp session and keeps its journal bounded near 100 MiB at quiet points, reporting an " +
 		"unmet bound when it cannot; other omp invocations pass through\n" +
+		"  a maintenance restart signals the session at a settled point (or mid-turn at 200 MiB) and reopens it here; " +
+		"worktrees the session created are kept, not offered for removal\n" +
 		"known limits:\n" +
 		"  - stock command words and aliases are matched against stock v19.4.8's command registry; a command or alias " +
 		"a later release adds is hosted as a start, with --session-dir and -e appended, until the table is updated\n" +

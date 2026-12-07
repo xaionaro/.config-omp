@@ -37,21 +37,7 @@ const GOAL_CONTINUATION_TYPE = "goal-continuation";
 
 /** One control line, in either direction. */
 interface ControlMessage {
-	op:
-		| "hello"
-		| "changed"
-		| "status"
-		| "shutdown"
-		| "draft"
-		| "fence"
-		| "fenced"
-		| "unfence"
-		| "arm"
-		| "resumed"
-		| "confirm"
-		| "continuationStarted"
-		| "quietShutdown"
-		| "shutdownAnswer";
+	op: "hello" | "changed" | "status" | "draft" | "arm" | "resumed" | "confirm" | "continuationStarted";
 	seq?: number;
 	gen?: number;
 	sessionFile?: string;
@@ -67,7 +53,6 @@ interface ControlMessage {
 	notice?: string;
 	ok?: boolean;
 	reason?: string;
-	pauseEntryId?: string;
 	/** arm: the one-use intent; resumed/confirm/continuationStarted: its token. */
 	intent?: GoalRestoreIntent;
 	token?: string;
@@ -162,8 +147,6 @@ export default function ompHosted(pi: HostedAPI): void {
 	let compacting = false;
 	let socket: net.Socket | undefined;
 	let pendingLine = "";
-	/** The pause record this generation's fence wrote, so only that pause is ever undone. */
-	let maintenancePause: { goalId: string; entryId: string } | undefined;
 	/** The armed C4 intent, consumed by its single use; resolves the command's wait for it. */
 	let armed: GoalRestoreIntent | undefined;
 	let consumed = false;
@@ -200,52 +183,6 @@ export default function ompHosted(pi: HostedAPI): void {
 		draft: c.hasUI ? c.ui.getEditorText() : "",
 	});
 
-	/** Whether s shows nothing that a stop now would cut. */
-	const quiet = (s: ControlMessage): boolean => !s.pending && !s.compacting && s.idle === true && s.jobs === 0;
-
-	/**
-	 * Fences the active goal goalId at a quiet point: stock's own pause (refused while busy) cancels the next
-	 * autonomous tick; the fence holds only when the pause record is this goal's newest and the session is still
-	 * quiet afterwards. A fence that does not hold undoes exactly its own pause.
-	 */
-	const fence = async (c: HostedContext, seq: number, goalId: string): Promise<void> => {
-		const before = sample(c);
-		if (!quiet(before) || before.goal !== "active" || before.goalId !== goalId || !c.sessionModes) {
-			send({ op: "fenced", seq, ok: false, reason: "not quiet or not the active goal" });
-			return;
-		}
-		const result = await c.sessionModes.set({ mode: "goal", action: "pause" });
-		const record = latestGoalRecord(c);
-		if (!result.ok || record?.mode !== GOAL_PAUSED_MODE || record.data?.goal?.id !== goalId) {
-			send({ op: "fenced", seq, ok: false, reason: "stock refused the pause" });
-			return;
-		}
-		maintenancePause = { goalId, entryId: record.id };
-		if (!quiet(sample(c))) {
-			await unfence(c);
-			send({ op: "fenced", seq, ok: false, reason: "work was admitted during the fence" });
-			return;
-		}
-		send({ op: "fenced", seq, ok: true, pauseEntryId: record.id });
-	};
-
-	/** Resumes the goal only when its newest record is still this generation's own maintenance pause. */
-	const unfence = async (c: HostedContext): Promise<void> => {
-		const pause = maintenancePause;
-		const record = latestGoalRecord(c);
-		if (!pause || !c.sessionModes || record?.id !== pause.entryId) {
-			maintenancePause = undefined;
-			if (pause) c.ui.notify("omp-hosted: the goal's pause is no longer the maintenance pause; left as is", "warning");
-			return;
-		}
-		const result = await c.sessionModes.set({ mode: "goal", action: "resume" });
-		if (!result.ok) {
-			c.ui.notify("omp-hosted: stock refused to resume the goal the maintenance fence paused; it stays paused", "error");
-			return;
-		}
-		maintenancePause = undefined;
-	};
-
 	/** Acts on one launcher request; the socket opens only after the first session event set ctx. */
 	const handle = async (m: ControlMessage): Promise<void> => {
 		const c = ctx;
@@ -254,36 +191,6 @@ export default function ompHosted(pi: HostedAPI): void {
 			case "status":
 				send({ ...sample(c), seq: m.seq ?? 0 });
 				return;
-			case "fence":
-				await fence(c, m.seq ?? 0, m.goalId ?? "");
-				return;
-			case "unfence":
-				await unfence(c);
-				return;
-			case "shutdown":
-				c.shutdown();
-				return;
-			case "quietShutdown": {
-				// The last check before stock's own close, which latches and rechecks admission itself: the request
-				// must name this session (and, for a goal cut, the goal this generation's own fence paused), and the
-				// session must still be quiet; otherwise it is refused and the session goes on. After shutdown() the
-				// close is committed and not undone.
-				const now = sample(c);
-				const record = latestGoalRecord(c);
-				const sameTarget =
-					m.sessionFile === now.sessionFile &&
-					m.sessionId === now.sessionId &&
-					(!m.goalId ||
-						(maintenancePause?.goalId === m.goalId && record?.id === maintenancePause.entryId));
-				if (!sameTarget || !quiet(now)) {
-					const reason = sameTarget ? "work was admitted" : "not the session or fence the request names";
-					send({ op: "shutdownAnswer", seq: m.seq ?? 0, ok: false, reason });
-					return;
-				}
-				send({ op: "shutdownAnswer", seq: m.seq ?? 0, ok: true });
-				c.shutdown();
-				return;
-			}
 			case "draft":
 				if (m.text && c.ui.getEditorText() === "") c.ui.setEditorText(m.text);
 				if (m.notice) c.ui.notify(m.notice, "warning");

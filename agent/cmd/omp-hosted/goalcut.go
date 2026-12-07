@@ -30,6 +30,13 @@ const (
 	// forcedSealWarning is shown before the only mid-turn cut of a non-goal session.
 	//
 	// Example: printed when a busy session's journal reaches 200 MiB.
+	// settledCutWarning announces a cut at a settled point above the bound, before the final check.
+	//
+	// Example: shown once the session is idle with a 150 MiB journal.
+	settledCutWarning = "omp-hosted: the journal passed 100 MiB; restarting this session now to archive it. A " +
+		"turn started at this moment may be interrupted and redone, repeating effects it already had; worktrees " +
+		"this session created are kept."
+
 	// forcedCutDroppedNotice withdraws a ceiling warning whose cut was not taken because the session or journal
 	// changed before the signal.
 	//
@@ -77,30 +84,6 @@ func (m Maintainer) deferBusy(
 	s.record = record
 	m.Term.Notice(unmetWarning(id))
 	logger.Warnf(ctx, "omp-hosted: %s is %d bytes and not archived: %s", s.journal, s.size, reason)
-}
-
-// fence asks the generation to fence the active goal goalID and waits for the answer; false leaves the goal as the
-// extension left it (only its own pause undone) and the cut is not taken.
-//
-// Example: if !m.fence(ctx, s, goalID) { reopen ingress }.
-func (m Maintainer) fence(
-	ctx context.Context,
-	s *session,
-	goalID string,
-) bool {
-	seq := s.newSeq()
-	s.seq = seq
-	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpFence, Seq: seq, GoalID: goalID}); err != nil {
-		s.seq = 0
-		return false
-	}
-	msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpFenced && msg.Seq == seq })
-	s.seq = 0
-	if err != nil {
-		m.send(ctx, s, ControlMessage{Op: OpUnfence})
-		return false
-	}
-	return msg.OK
 }
 
 // continueGoal arms the C4 successor with a one-use intent and waits for its resume report naming the new native
