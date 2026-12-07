@@ -401,8 +401,11 @@ func TestTheWriterAndStoreAreAuthorizedBeforeAnyCut(t *testing.T) {
 		r.m.evaluate(ctx, r.s)
 
 		assert.Equal(t, writer.Ino, r.s.version.Ino, "a file event alone does not rebase the writer")
-		r.m.applyRebase(r.s, ControlMessage{SessionFile: r.journal, SessionID: "S"})
-		assert.NotEqual(t, writer.Ino, r.s.version.Ino, "the generation's own report adopts the rewrite")
+		jobs := 0
+		require.NoError(t, r.m.onMessage(ctx, r.s, nil, ControlMessage{Op: OpStatus, Seq: r.s.seq, Generation: 1,
+			Conn: r.s.conn, SessionFile: r.journal, SessionID: "S", Goal: "inactive", Idle: true, Jobs: &jobs, LeafID: "p"}))
+		assert.Equal(t, writer.Ino, r.s.version.Ino, "nor does the same path and ID echoed in a status")
+		r.assertUntouched(t)
 	})
 	t.Run("a moved leaf at the final sample is no settled cut", func(t *testing.T) {
 		t.Parallel()

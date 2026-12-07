@@ -7,6 +7,7 @@
  * and shows notices. It never submits input. Outside a launcher-started generation (no OMP_HOSTED_CONTROL) it does
  * nothing.
  */
+import { statSync } from "node:fs";
 import * as net from "node:net";
 
 /** Control socket path, set by the launcher for its generations only. */
@@ -42,6 +43,8 @@ interface ControlMessage {
 	gen?: number;
 	sessionFile?: string;
 	sessionId?: string;
+	/** The journal's "dev:ino" when a hello reports it. */
+	fileId?: string;
 	pending?: boolean;
 	compacting?: boolean;
 	idle?: boolean;
@@ -255,7 +258,10 @@ export default function ompHosted(pi: HostedAPI): void {
 	const hello = (_event: unknown, c: HostedContext): void => {
 		ctx = c;
 		if (!socket) connect();
-		send({ op: "hello", ...identity(c) });
+		// The journal's identity as observed now, live; a journal not yet written has none.
+		const file = c.sessionManager.getSessionFile();
+		const st = file ? statSync(file, { bigint: true, throwIfNoEntry: false }) : undefined;
+		send({ op: "hello", ...identity(c), fileId: st ? `${st.dev}:${st.ino}` : undefined });
 	};
 
 	/** Reports a change that may alter readiness. */

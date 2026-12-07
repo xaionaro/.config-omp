@@ -342,3 +342,10 @@ func (e OutputError) Error() string {
 func (e OutputError) Unwrap() error {
 	return e.Err
 }
+
+// Pid returns the generation's stock process ID.
+//
+// Example: held, err := writerHolds(g.Pid(), id).
+func (g *Generation) Pid() int {
+	return g.cmd.Process.Pid
+}

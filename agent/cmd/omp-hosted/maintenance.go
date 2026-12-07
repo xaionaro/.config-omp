@@ -159,6 +159,8 @@ type Maintainer struct {
 	UnmetDir string
 	// Budget bounds one sealed handoff; zero is handoffBudget.
 	Budget time.Duration
+	// HelloTimeout bounds the first generation's first report; zero is firstHelloTimeout.
+	HelloTimeout time.Duration
 }
 
 // budget returns the sealed-handoff budget.
@@ -202,12 +204,13 @@ type session struct {
 	lastSeq int
 	// dirty is a readiness change seen while a status request was pending; its answer is followed by a fresh one.
 	dirty bool
-	// rebase is a new file seen at the journal path, adopted as the writer only when the generation reports this
-	// journal again.
-	rebase *unmetrecord.Version
 	// foreign marks a journal outside this project's hosted store (stock's session picker can open one): stock keeps
 	// its lifecycle and maintenance is off until the session returns to the store.
 	foreign bool
+	// conflicted marks a replaced journal whose writer is not proven; it is reported once.
+	conflicted bool
+	// decidedSize is the journal size when the current cut was decided on; the cut's new entries lie after it.
+	decidedSize int64
 	// seqDeadline is when the pending status request s.seq is given up.
 	seqDeadline time.Time
 	// stock is the pinned executable the current generation was started from; the mode-control query of an
@@ -273,7 +276,18 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 	m.Term.Open(g.PTY)
 	s := &session{gen: g, stock: first}
 	defer func() { s.releaseStock(ctx) }()
+	// One owned first-Hello deadline: without a report the session runs on, visibly unbounded; nothing is signalled.
+	helloTimeout := m.HelloTimeout
+	if helloTimeout == 0 {
+		helloTimeout = firstHelloTimeout
+	}
+	helloTimer := time.NewTimer(helloTimeout)
+	defer helloTimer.Stop()
+	helloDue := helloTimer.C
 	for {
+		if s.conn != 0 {
+			helloDue = nil
+		}
 		if hello := s.switched; hello != nil {
 			s.switched = nil
 			m.attach(ctx, s, watcher, *hello)
@@ -282,14 +296,21 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 		select {
 		case <-s.gen.Exited():
 			m.sealOrLog(ctx)
-			m.drainAfterExit(ctx, s, watcher)
+			ended := m.drainAfterExit(ctx, s, watcher)
 			err := s.gen.Settle(ctx, settleGrace)
-			m.placeAfterExit(ctx, s, err)
+			if ended {
+				m.placeAfterExit(ctx, s, err)
+			} else {
+				logger.Warnf(ctx, "omp-hosted: the session's stream did not end in order; nothing is placed after exit")
+			}
 			return s.gen.ExitCode(), joinClose(err, s.gen)
 		case msg := <-m.Control.Events():
 			if err := m.onMessage(ctx, s, watcher, msg); err != nil {
 				return m.abandon(ctx, s, err)
 			}
+		case <-helloDue:
+			helloDue = nil
+			m.Term.Notice("omp-hosted: the session's bridge did not report; its journal is not kept bounded")
 		case <-statusDeadline(s):
 			m.statusExpired(ctx, s)
 		case ev := <-watcher.Events:
@@ -341,14 +362,15 @@ func (m Maintainer) onMessage(
 			return nil
 		}
 		s.seq = 0
-		m.applyRebase(s, msg)
 		dirty := s.dirty
 		s.dirty = false
 		if err := m.decide(ctx, s, watcher, msg); err != nil {
 			return err
 		}
-		// A change seen while this sample was pending may postdate it: sample again rather than lose that wake.
-		if dirty && s.oversize {
+		// A change seen while this sample was pending, or during the decision's own waits, may postdate it: sample
+		// again, once, rather than lose that wake.
+		if (dirty || s.dirty) && s.oversize && s.seq == 0 {
+			s.dirty = false
 			m.requestStatus(ctx, s)
 		}
 		return nil
@@ -392,6 +414,7 @@ func (m Maintainer) attach(
 	if s.journal == "" {
 		return
 	}
+	s.version = m.liveIdentity(s, hello)
 	s.foreign = !m.inHostedStore(s.journal)
 	if s.foreign {
 		m.Term.Notice("omp-hosted: this session is outside the hosted store; its journal is not bounded while it is open")
@@ -420,10 +443,10 @@ func (m Maintainer) evaluate(
 	switch {
 	case s.version.Ino == 0, v.Dev == s.version.Dev && v.Ino == s.version.Ino:
 		s.version = v
+	case m.rebind(ctx, s, v):
+		s.version = v
 	default:
-		// Another file at the path: a native rewrite is adopted only once the generation reports this journal
-		// again (applyRebase); until then the old writer identity stands and no cut can hold.
-		s.rebase = &v
+		// Another file at the path with no positive writer evidence: the old identity stands and no cut can hold.
 	}
 	s.size = v.Size
 	s.trigger = TriggerFor(s.size)
@@ -498,6 +521,7 @@ func (m Maintainer) decide(
 	watcher *fsnotify.Watcher,
 	status ControlMessage,
 ) error {
+	s.decidedSize = s.size
 	decision := DecideSeal(readinessOf(status), s.trigger)
 	if decision == SealQuiet || decision == SealForcedGoal {
 		if reason := m.goalRouteBlocked(ctx, s.stock); reason != "" {
@@ -546,11 +570,41 @@ func (m Maintainer) sealAndConfirm(
 		return ControlMessage{}, false
 	}
 	sealed, err := m.sample(ctx, s)
-	if err != nil || !sameCut(cut, before, sealed, s) {
+	if err != nil || !sameCut(cut, before, sealed, s) || !m.leafAdvanced(s, before, sealed) {
 		m.Term.Open(s.gen.PTY)
 		return ControlMessage{}, false
 	}
 	return sealed, true
+}
+
+// leafAdvanced reports whether sealed's branch leaf is before's or grows from it: a busy session appends to its
+// branch, but a sibling or reset branch is another history and no cut of the sampled one. The new entries lie after
+// the size the journal had when before was decided on.
+//
+// Example: if !m.leafAdvanced(s, before, sealed) { no cut }.
+func (m Maintainer) leafAdvanced(
+	s *session,
+	before ControlMessage,
+	sealed ControlMessage,
+) bool {
+	if sealed.LeafID == before.LeafID {
+		return sealed.LeafID != ""
+	}
+	if before.LeafID == "" {
+		return false
+	}
+	branch := map[string]struct{}{before.LeafID: {}}
+	found, err := scanAfter(s.journal, s.decidedSize, func(e journalEntry) bool {
+		if _, ok := branch[e.ParentID]; ok {
+			branch[e.ID] = struct{}{}
+		}
+		return e.ID == sealed.LeafID
+	})
+	if err != nil || !found {
+		return false
+	}
+	_, ok := branch[sealed.LeafID]
+	return ok
 }
 
 // await waits for the current generation's message matching match; a hello from that generation (a session
@@ -824,15 +878,23 @@ func (m Maintainer) sample(
 	ctx context.Context,
 	s *session,
 ) (ControlMessage, error) {
-	// A sample owns a fresh request: an earlier pending one, if any, is superseded.
+	// A sample owns a fresh request: an earlier pending one, if any, is superseded. Its answer is bounded like any
+	// status request's, inside the caller's own deadline.
 	seq := s.newSeq()
 	s.seq = seq
-	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpStatus, Seq: seq}); err != nil {
-		s.seq = 0
-		return ControlMessage{}, err
+	answerCtx, cancel := context.WithTimeout(ctx, controlAnswerTimeout)
+	defer cancel()
+	err := m.Control.Send(answerCtx, s.conn, ControlMessage{Op: OpStatus, Seq: seq})
+	var msg ControlMessage
+	if err == nil {
+		msg, err = m.await(answerCtx, s, func(msg ControlMessage) bool { return msg.Op == OpStatus && msg.Seq == seq })
 	}
-	msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpStatus && msg.Seq == seq })
 	s.seq = 0
+	// The bridge's health has one owner: a lost stream, a failed send or an unanswered request is reported here too.
+	if err != nil && ctx.Err() == nil && !errors.As(err, &SessionSwitchedError{}) &&
+		!errors.As(err, &GenerationExitedError{}) {
+		m.bridgeUnavailable(ctx, s, "the bridge did not answer a sample: "+err.Error())
+	}
 	return msg, err
 }
 
@@ -1301,43 +1363,34 @@ func (e PlaceUnprovenError) Error() string {
 
 // drainAfterExit reads what the exited generation's stream still holds, in order, up to its end, within
 // settleGrace: a queued Hello (a first report or a final switch) names the journal the generation last wrote, for
-// placement only; nothing restarts from it.
+// placement only; nothing restarts from it. It reports whether the current stream ended in order (its own EOF);
+// without that nothing is placed.
 //
-// Example: m.drainAfterExit(ctx, s, watcher).
+// Example: if m.drainAfterExit(ctx, s, watcher) { m.placeAfterExit(ctx, s, err) }.
 func (m Maintainer) drainAfterExit(
 	ctx context.Context,
 	s *session,
 	watcher *fsnotify.Watcher,
-) {
+) bool {
 	ctx, cancel := context.WithTimeout(ctx, settleGrace)
 	defer cancel()
+	// A switch already taken off the stream comes before what the stream still holds.
+	if hello := s.switched; hello != nil {
+		s.switched = nil
+		m.attach(ctx, s, watcher, *hello)
+	}
 	for {
 		select {
 		case msg := <-m.Control.Events():
 			switch {
-			case msg.Op == OpClosed && msg.Conn == s.conn:
-				return
-			case msg.Op == OpHello && msg.Generation == s.gen.Number:
+			case msg.Op == OpClosed && s.conn != 0 && msg.Conn == s.conn:
+				return true
+			case msg.Op == OpHello && msg.Generation == s.gen.Number && (s.conn == 0 || msg.Conn == s.conn):
 				m.attach(ctx, s, watcher, msg)
-				if s.journal != "" {
-					m.observe(s)
-				}
 			}
 		case <-ctx.Done():
-			return
+			return false
 		}
-	}
-}
-
-// observe reads the journal's version as its writer's identity when none is known yet for this attachment.
-//
-// Example: m.observe(s) after attaching a journal.
-func (m Maintainer) observe(s *session) {
-	if s.version.Ino != 0 {
-		return
-	}
-	if info, err := os.Stat(s.journal); err == nil {
-		s.size, s.version = info.Size(), unmetrecord.VersionOf(info)
 	}
 }
 
@@ -1352,26 +1405,6 @@ func (m Maintainer) inHostedStore(journal string) bool {
 	}
 	store, err := filepath.EvalSymlinks(m.Host.SessionDir)
 	return err == nil && dir == store
-}
-
-// applyRebase adopts a new file at the journal path as its writer once a sample of the generation reports the same
-// journal and session again and the path still holds that file.
-//
-// Example: m.applyRebase(s, status).
-func (m Maintainer) applyRebase(
-	s *session,
-	status ControlMessage,
-) {
-	if s.rebase == nil || status.SessionFile != s.journal || status.SessionID != s.id {
-		return
-	}
-	info, err := os.Stat(s.journal)
-	if err == nil {
-		if v := unmetrecord.VersionOf(info); v.Dev == s.rebase.Dev && v.Ino == s.rebase.Ino {
-			s.version = v
-		}
-	}
-	s.rebase = nil
 }
 
 // sealOrLog seals terminal input where nothing more is authorized by the seal (an exit or the end of hosting); a

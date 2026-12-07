@@ -57,6 +57,9 @@ const (
 	//
 	// Example: 10 s.
 	controlAnswerTimeout = 10 * time.Second
+	// firstHelloTimeout is how long a started generation has to report its session before the user is told its
+	// journal is not kept bounded.
+	firstHelloTimeout = 30 * time.Second
 )
 
 // extensionSource is the stock omp extension each generation loads.
@@ -209,6 +212,9 @@ type ControlMessage struct {
 	LeafID string `json:"leafId,omitempty"`
 	// EntryID is the journal entry a resume report names.
 	EntryID string `json:"entryId,omitempty"`
+	// FileID is the journal's "dev:ino" as the extension observed it when reporting a Hello; absent before the file
+	// exists.
+	FileID string `json:"fileId,omitempty"`
 	// Conn is the host-side epoch of the connection a received message came on; never sent.
 	Conn uint64 `json:"-"`
 }

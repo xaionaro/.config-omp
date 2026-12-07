@@ -297,6 +297,10 @@ func (m Maintainer) placeAfterExit(
 	if settleErr != nil || s.journal == "" {
 		return
 	}
+	// Only a journal in this project's hosted store is ever placed, whatever the session last named.
+	if s.foreign || !m.inHostedStore(s.journal) {
+		return
+	}
 	info, err := os.Stat(s.journal)
 	if err != nil || TriggerFor(info.Size()) == TriggerNone {
 		return
