@@ -640,26 +640,53 @@ func newestModTime(entries []groupEntry) time.Time {
 	return newest
 }
 
-// groupScope returns the liveness scope of a group's entries (every transcript ID, nested subagents included, and
-// every path) and the transcript paths among them, which moving the group removes. Each regular file is classified
-// (classifyEntry) as the version its entry recorded; a changed file is a VersionChangedError.
+// groupFacts is what one classification of a group's checked snapshot establishes: its liveness scope (every
+// transcript ID, nested subagents included, and every path) and its transcripts with their checked versions and
+// header IDs, which moving the group removes. Every later decision about the group reads these facts.
 //
-// Example: scope, transcripts, err := groupScope(entries).
-func groupScope(entries []groupEntry) (liveScope, []string, error) {
-	var scope liveScope
-	var transcripts []string
+// Example: facts, err := groupScope(entries).
+type groupFacts struct {
+	Scope       liveScope
+	Transcripts []checkedTranscript
+}
+
+// checkedTranscript is one transcript of a group's checked snapshot: its entry and its header's session ID.
+//
+// Example: checkedTranscript{Entry: e, ID: "01a2"}.
+type checkedTranscript struct {
+	Entry groupEntry
+	ID    SessionID
+}
+
+// paths returns the transcripts' paths.
+//
+// Example: a.descendantScope(facts.paths()).
+func (f groupFacts) paths() []string {
+	out := make([]string, 0, len(f.Transcripts))
+	for _, t := range f.Transcripts {
+		out = append(out, t.Entry.Path)
+	}
+	return out
+}
+
+// groupScope classifies a group's entries once (classifyEntry), each as the version its entry recorded; a changed
+// file is a VersionChangedError.
+//
+// Example: facts, err := groupScope(entries).
+func groupScope(entries []groupEntry) (groupFacts, error) {
+	var f groupFacts
 	for _, e := range entries {
-		scope.Paths = append(scope.Paths, e.Path)
+		f.Scope.Paths = append(f.Scope.Paths, e.Path)
 		c, err := classifyEntry(e)
 		if err != nil {
-			return liveScope{}, nil, err
+			return groupFacts{}, err
 		}
 		if h, ok := c.Transcript(); ok {
-			scope.IDs = append(scope.IDs, h.ID)
-			transcripts = append(transcripts, e.Path)
+			f.Scope.IDs = append(f.Scope.IDs, h.ID)
+			f.Transcripts = append(f.Transcripts, checkedTranscript{Entry: e, ID: h.ID})
 		}
 	}
-	return scope, transcripts, nil
+	return f, nil
 }
 
 // SessionID is an omp session id as written in a transcript header and used by the session lease.

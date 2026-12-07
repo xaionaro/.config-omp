@@ -390,11 +390,11 @@ func (a Archiver) groupLive(
 	if err != nil {
 		return "", err
 	}
-	target, _, err := groupScope(entries)
+	facts, err := groupScope(entries)
 	if err != nil {
 		return asChanged(err)
 	}
-	return a.Live.ScopeLive(ctx, target, descendants)
+	return a.Live.ScopeLive(ctx, facts.Scope, descendants)
 }
 
 // targetBlocker is big's final check right before the archiver's own link or rename: why t may not be placed now

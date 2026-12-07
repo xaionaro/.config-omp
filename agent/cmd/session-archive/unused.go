@@ -68,17 +68,18 @@ func (a Archiver) archiveUnusedGroup(
 		logSkip(ctx, fmt.Sprint(g.Members), why)
 		return nil
 	}
-	// What a move would commit is captured from the checked snapshot before the final guard; nothing is read again
-	// after it.
-	journals, why, err := a.checkedJournals(ctx, g, entries)
-	switch {
+	// The checked snapshot is classified once; what a move would commit, and the final guard's scope, both come from
+	// those facts, and nothing is read again after the guard.
+	facts, err := groupScope(entries)
+	switch why, err := asChanged(err); {
 	case err != nil:
 		return err
 	case why != "":
 		logSkip(ctx, fmt.Sprint(g.Members), why)
 		return nil
 	}
-	why, err = a.groupBlocker(ctx, g, entries)
+	journals := a.checkedJournals(ctx, g, facts)
+	why, err := a.groupBlocker(ctx, g, entries, facts)
 	switch {
 	case err != nil:
 		return err
@@ -115,43 +116,34 @@ func (a Archiver) archiveUnusedGroup(
 	return nil
 }
 
-// checkedJournals returns, for each member of g that is a transcript in the checked snapshot entries and has an
-// unmet-bound record, the cold outcome its move commits: session ID, checked version and the record's episode.
-// A member that changed since the snapshot is reasonChanged for the whole group; members without a record write
-// nothing.
+// checkedJournals returns, for each top-level member of g that is a transcript in the group's checked facts and has
+// an unmet-bound record, the cold outcome its move commits: session ID, checked version and the record's episode.
+// Members without a record write nothing.
 //
-// Example: journals, why, err := a.checkedJournals(ctx, g, entries).
+// Example: journals := a.checkedJournals(ctx, g, facts).
 func (a Archiver) checkedJournals(
 	ctx context.Context,
 	g Group,
-	entries []groupEntry,
-) (map[string]unmetrecord.ColdOutcome, Reason, error) {
+	facts groupFacts,
+) map[string]unmetrecord.ColdOutcome {
 	if a.UnmetDir == "" {
-		return nil, "", nil
+		return nil
 	}
 	members := make(map[string]struct{}, len(g.Members))
 	for _, m := range g.Members {
 		members[m] = struct{}{}
 	}
 	journals := make(map[string]unmetrecord.ColdOutcome)
-	for _, e := range entries {
-		if _, member := members[e.Path]; !member {
+	for _, t := range facts.Transcripts {
+		if _, member := members[t.Entry.Path]; !member {
 			continue
 		}
-		class, err := classifyEntry(e)
-		if why, err := asChanged(err); err != nil || why != "" {
-			return nil, why, err
-		}
-		header, transcript := class.Transcript()
-		if !transcript {
-			continue
-		}
-		if episode := a.captureEpisode(ctx, e.Path); episode != "" {
-			journals[e.Path] = unmetrecord.ColdOutcome{Journal: e.Path, SessionID: string(header.ID),
-				Version: recordVersion(e.Version), Archive: coldMoved, Episode: episode}
+		if episode := a.captureEpisode(ctx, t.Entry.Path); episode != "" {
+			journals[t.Entry.Path] = unmetrecord.ColdOutcome{Journal: t.Entry.Path, SessionID: string(t.ID),
+				Version: recordVersion(t.Entry.Version), Archive: coldMoved, Episode: episode}
 		}
 	}
-	return journals, "", nil
+	return journals
 }
 
 // groupBlocker is unused's final check right before the move: why g, whose checked snapshot is entries, may not move
@@ -162,23 +154,21 @@ func (a Archiver) checkedJournals(
 // keeps it. A session that starts between this check and the move is not excluded: omp's lease is a query, not a
 // reservation.
 //
-// Example: why, err := a.groupBlocker(ctx, g, entries).
+// Example: why, err := a.groupBlocker(ctx, g, entries, facts).
 func (a Archiver) groupBlocker(
 	ctx context.Context,
 	g Group,
 	entries []groupEntry,
+	facts groupFacts,
 ) (Reason, error) {
-	target, transcripts, err := groupScope(entries)
-	if err != nil {
-		return asChanged(err)
-	}
 	var descendants liveScope
-	if len(transcripts) > 0 {
-		if descendants, err = a.descendantScope(transcripts); err != nil {
+	if len(facts.Transcripts) > 0 {
+		var err error
+		if descendants, err = a.descendantScope(facts.paths()); err != nil {
 			return "", err
 		}
 	}
-	why, err := a.Live.ScopeLive(ctx, target, descendants)
+	why, err := a.Live.ScopeLive(ctx, facts.Scope, descendants)
 	if err != nil || why != "" {
 		return why, err
 	}
