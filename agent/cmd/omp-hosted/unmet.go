@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"omp.local/unmetrecord"
@@ -136,6 +137,8 @@ type Resolution struct {
 	// Goal marks a cut that continued a native goal, whose continuation must be proven too.
 	Goal         bool
 	Continuation ContinuationOutcome
+	// Location is where the archiver kept the original, when it reported one.
+	Location string
 }
 
 // proves reports whether r establishes the bound: a placed journal within it and, after a goal cut, the goal's
@@ -183,7 +186,21 @@ func EnterUnmetBound(
 		Episode: unmetrecord.NewEpisode(),
 		Reason:  reason, Archive: PlaceFailed.String(),
 	}}
-	return u, u.write(dir)
+	return u, u.begin(dir)
+}
+
+// begin writes u as a new episode: it replaces a finished (retired or resolved) one, or none, but never an
+// outstanding episode that began later.
+//
+// Example: err := u.begin(dir).
+func (u *UnmetBound) begin(dir string) error {
+	return unmetrecord.Update(dir, u.Identity.Journal, func(cur *unmetrecord.Record) *unmetrecord.Record {
+		if cur != nil && cur.State == UnmetOutstanding && cur.Since.After(u.Since) {
+			return nil
+		}
+		next := u.Record
+		return &next
+	})
 }
 
 // Path returns the record's file in dir.
@@ -213,6 +230,9 @@ func (u *UnmetBound) Resolve(
 	r Resolution,
 ) error {
 	u.Archive, u.Continuation = r.Archive.String(), string(r.Continuation)
+	if r.Location != "" {
+		u.Location = r.Location
+	}
 	if r.Archive == PlacePlaced {
 		u.CurrentSize = r.Size
 	}
@@ -254,12 +274,40 @@ func (u *UnmetBound) Retire(
 //
 // Example: err := u.write(dir).
 func (u *UnmetBound) write(dir string) error {
-	return unmetrecord.Update(dir, u.Identity.Journal, func(cur *unmetrecord.Record) *unmetrecord.Record {
-		if cur != nil && (cur.Episode != u.Episode || cur.Since.After(u.Since) ||
-			(cur.State == UnmetResolved && u.State != UnmetResolved)) {
+	stale := false
+	err := unmetrecord.Update(dir, u.Identity.Journal, func(cur *unmetrecord.Record) *unmetrecord.Record {
+		switch {
+		case cur == nil, cur.Episode != u.Episode:
+			// This episode is gone or was replaced by a later one: the update is stale.
+			stale = true
+			return nil
+		case cur.State == UnmetResolved:
+			// Resolved, by the host or by a committed cold archival: never reopened or rewritten.
 			return nil
 		}
 		next := u.Record
+		if next.Location == "" {
+			next.Location = cur.Location
+		}
 		return &next
 	})
+	if err == nil && stale {
+		return StaleEpisodeError{Journal: u.Identity.Journal, Episode: u.Episode}
+	}
+	return err
+}
+
+// StaleEpisodeError is an update for an unmet-bound episode that no longer is the journal's record.
+//
+// Example: StaleEpisodeError{Journal: "/h/p/x.jsonl", Episode: "ab12"}.
+type StaleEpisodeError struct {
+	Journal string
+	Episode string
+}
+
+// Error names the journal and episode.
+//
+// Example: `unmet-bound episode ab12 of "/h/p/x.jsonl" is no longer current`.
+func (e StaleEpisodeError) Error() string {
+	return "unmet-bound episode " + e.Episode + " of " + strconv.Quote(e.Journal) + " is no longer current"
 }

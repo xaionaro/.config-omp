@@ -300,7 +300,7 @@ type ColdOutcome struct {
 }
 
 // Reconcile records a committed cold archival on the matching episode only: the record must exist, still be
-// outstanding or retired, and name the same journal, session ID, journal version and, when o names one, episode;
+// outstanding or retired, and name the same journal, session ID, journal version and captured episode (an empty capture matches nothing);
 // without a record it creates nothing, not even the directory or its lock; it resolves when the journal
 // moved away or its replacement is within limit. Anything else leaves the record untouched. It reports whether it
 // changed the record.
@@ -316,9 +316,9 @@ func Reconcile(
 	}
 	changed := false
 	err := update(dir, o.Journal, func(cur *Record) *Record {
-		if cur == nil || cur.State == Resolved || cur.Identity.Journal != o.Journal ||
+		if cur == nil || (cur.State != Outstanding && cur.State != Retired) || cur.Identity.Journal != o.Journal ||
 			cur.Identity.SessionID != o.SessionID || cur.Identity.Version != o.Version ||
-			(o.Episode != "" && cur.Episode != o.Episode) {
+			o.Episode == "" || cur.Episode != o.Episode {
 			return nil
 		}
 		next := *cur

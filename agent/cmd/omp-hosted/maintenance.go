@@ -739,7 +739,8 @@ func (m Maintainer) finishHandoff(
 		// A successor that did not take over is no restored session, whatever the archive did.
 		continuation = ContinuationFailed
 	}
-	m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Size: report.Size, Continuation: continuation})
+	m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Size: report.Size, Continuation: continuation,
+		Location: report.Backup})
 	return err
 }
 

@@ -256,7 +256,7 @@ func (m Maintainer) recordOutcome(
 	}
 	r.Goal = SuccessorFor(cut) == SuccessorGoalRestore
 	record := s.record
-	if record != nil && record.Identity.Journal != canonicalJournal(id.Journal) {
+	if record != nil && (record.Identity.Journal != canonicalJournal(id.Journal) || record.Identity.SessionID != id.SessionID) {
 		record = nil
 	}
 	if !r.Goal && record != nil && record.Identity.GoalID != "" {
