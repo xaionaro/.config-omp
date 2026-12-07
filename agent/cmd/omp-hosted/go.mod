@@ -5,6 +5,7 @@ go 1.26.5
 require (
 	github.com/creack/pty v1.1.23
 	github.com/facebookincubator/go-belt v0.0.0-20250308011339-62fb7027b11f
+	github.com/fsnotify/fsnotify v1.9.0
 	github.com/stretchr/testify v1.12.1
 	github.com/xaionaro-go/observability v0.0.0-20251102143534-3aeb2a25e57d
 	golang.org/x/sys v0.50.0

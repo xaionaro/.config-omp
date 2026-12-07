@@ -1,10 +1,11 @@
 /**
  * omp-hosted's view into a hosted omp generation. The launcher (agent/cmd/omp-hosted) loads this file into every
  * generation it starts and talks to it over the private unix socket named by OMP_HOSTED_CONTROL, one JSON object per
- * line. The extension only reports and relays: it tells the launcher which journal the session writes, notices
- * state changes, answers status requests with a fresh sample, and on request shuts the generation down through
- * stock's own exit path, restores the predecessor's draft as editable text, or shows a notice. It never submits
- * input. Outside a launcher-started generation (no OMP_HOSTED_CONTROL) it does nothing.
+ * line. The extension reports and relays: it tells the launcher which journal the session writes, notices state
+ * changes, answers status requests with a fresh sample, fences an active goal at a quiet point with stock's own
+ * pause, shuts the generation down through stock's own exit path, restores the predecessor's draft as editable text
+ * and shows notices. It never submits input. Outside a launcher-started generation (no OMP_HOSTED_CONTROL) it does
+ * nothing.
  */
 import * as net from "node:net";
 
@@ -13,27 +14,97 @@ const CONTROL_PATH = process.env.OMP_HOSTED_CONTROL;
 /** Generation number the launcher gave this process; every report carries it. */
 const GENERATION = Number(process.env.OMP_HOSTED_GENERATION ?? "0");
 /** Events after which readiness or the goal mode may have changed; each prompts the launcher to sample again. */
-const CHANGE_EVENTS = ["agent_start", "agent_end", "turn_end", "message_end", "input", "mode_changed", "goal_updated"];
+const CHANGE_EVENTS = [
+	"agent_start",
+	"agent_end",
+	"turn_end",
+	"message_end",
+	"tool_execution_end",
+	"input",
+	"mode_changed",
+	"goal_updated",
+];
+/** Journal mode names stock writes for an active and a paused goal (goals/runtime.ts persist). */
+const GOAL_MODES: Record<string, true> = { goal: true, goal_paused: true };
+/** Stock's journal mode name for a paused goal. */
+const GOAL_PAUSED_MODE = "goal_paused";
+/** The Boolean flag that must accompany the goal-restore command; without this extension stock rejects it. */
+const GOAL_RESTORE_FLAG = "omp-hosted-goal-restore";
+/** The command a C4 successor runs at startup to resume its goal once. */
+const GOAL_RESTORE_COMMAND = "goal-restore";
 
 /** One control line, in either direction. */
 interface ControlMessage {
-	op: "hello" | "changed" | "status" | "shutdown" | "draft" | "notify";
+	op:
+		| "hello"
+		| "changed"
+		| "status"
+		| "shutdown"
+		| "draft"
+		| "notify"
+		| "fence"
+		| "fenced"
+		| "unfence"
+		| "arm"
+		| "resumed"
+		| "confirm"
+		| "quietShutdown"
+		| "shutdownAnswer";
 	seq?: number;
 	gen?: number;
 	sessionFile?: string;
 	sessionId?: string;
 	pending?: boolean;
 	compacting?: boolean;
+	idle?: boolean;
+	jobs?: number;
 	goal?: string;
+	goalId?: string;
 	draft?: string;
 	text?: string;
 	notice?: string;
+	ok?: boolean;
+	reason?: string;
+	pauseEntryId?: string;
+	/** arm: the one-use intent; resumed/confirm: its token. */
+	intent?: GoalRestoreIntent;
+	token?: string;
+	/** draft: hold the text until the first goal continuation started. */
+	afterContinuation?: boolean;
+}
+
+/** The launcher's one-use authorization for one C4 resume (agent/cmd/omp-hosted/goalrestore.go). */
+interface GoalRestoreIntent {
+	token: string;
+	sessionFile: string;
+	sessionId: string;
+	goalId: string;
+}
+
+/** A journal entry as the session manager returns it; only the fields this extension reads. */
+interface JournalEntry {
+	type: string;
+	id: string;
+	mode?: string;
+	data?: { goal?: { id?: string; status?: string } };
+}
+
+/** The part of stock's async job snapshot this extension reads (session/agent-session-types.ts). */
+interface JobSnapshot {
+	running: unknown[];
+	delivery: { queued: number; delivering: boolean; pendingJobIds: string[] };
 }
 
 /** The part of stock's ExtensionContext this extension reads (extensibility/extensions/types.ts). */
 interface HostedContext {
-	sessionManager: { getSessionFile(): string | undefined; getSessionId(): string };
+	sessionManager: {
+		getSessionFile(): string | undefined;
+		getSessionId(): string;
+		getBranch(): JournalEntry[];
+	};
 	hasPendingMessages(): boolean;
+	isIdle(): boolean;
+	getAsyncJobSnapshot(): JobSnapshot | null;
 	shutdown(): void;
 	hasUI: boolean;
 	ui: {
@@ -41,12 +112,44 @@ interface HostedContext {
 		setEditorText(text: string): void;
 		notify(message: string, type?: "info" | "warning" | "error"): void;
 	};
-	sessionModes?: { getState(): { goal: { status: string } } };
+	sessionModes?: {
+		getState(): { goal: { status: string } };
+		set(request: { mode: "goal"; action: "pause" | "resume" }): Promise<{ ok: boolean }>;
+	};
+}
+
+/** The command context adds waiting for the session to settle. */
+interface HostedCommandContext extends HostedContext {
+	waitForIdle(): Promise<void>;
 }
 
 /** The part of stock's ExtensionAPI this extension uses. */
 interface HostedAPI {
 	on(event: string, handler: (event: unknown, ctx: HostedContext) => void): void;
+	registerFlag(name: string, options: { description?: string; type: "boolean" }): void;
+	registerCommand(
+		name: string,
+		options: { description?: string; handler: (args: string, ctx: HostedCommandContext) => Promise<void> },
+	): void;
+	getFlag(name: string): boolean | string | undefined;
+}
+
+/** The newest goal mode record on the session's branch: the native goal identity and its persisted status. */
+function latestGoalRecord(c: HostedContext): JournalEntry | undefined {
+	const branch = c.sessionManager.getBranch();
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry.type === "mode_change" && entry.mode !== undefined && GOAL_MODES[entry.mode]) return entry;
+	}
+	return undefined;
+}
+
+/** Work that would be cut by a stop now: running async jobs and results still owed to the session; -1 unknown. */
+function liveJobs(c: HostedContext): number {
+	const snapshot = c.getAsyncJobSnapshot();
+	if (!snapshot) return -1;
+	const delivery = snapshot.delivery;
+	return snapshot.running.length + delivery.queued + delivery.pendingJobIds.length + (delivery.delivering ? 1 : 0);
 }
 
 /** Registers the reporting hooks when the launcher started this generation. */
@@ -57,6 +160,15 @@ export default function ompHosted(pi: HostedAPI): void {
 	let compacting = false;
 	let socket: net.Socket | undefined;
 	let pendingLine = "";
+	/** The pause record this generation's fence wrote, so only that pause is ever undone. */
+	let maintenancePause: { goalId: string; entryId: string } | undefined;
+	/** The armed C4 intent, consumed by its single use; resolves the command's wait for it. */
+	let armed: GoalRestoreIntent | undefined;
+	let consumed = false;
+	let onArm: ((intent: GoalRestoreIntent) => void) | undefined;
+	let onConfirm: ((ok: boolean) => void) | undefined;
+	/** A draft held until the first goal continuation started, so it cannot block the startup tick. */
+	let heldDraft: string | undefined;
 
 	/** Writes m, tagged with this generation, to the launcher. */
 	const send = (m: ControlMessage): void => {
@@ -69,33 +181,105 @@ export default function ompHosted(pi: HostedAPI): void {
 		sessionId: c.sessionManager.getSessionId(),
 	});
 
-	/** Answers a status request with a fresh sample of everything a seal decision reads. */
-	const status = (c: HostedContext, seq: number): void => {
-		send({
-			op: "status",
-			seq,
-			...identity(c),
-			pending: c.hasPendingMessages(),
-			compacting,
-			goal: c.sessionModes?.getState().goal.status ?? "unknown",
-			draft: c.hasUI ? c.ui.getEditorText() : "",
-		});
+	/** A fresh sample of everything a seal decision reads. */
+	const sample = (c: HostedContext): ControlMessage => ({
+		op: "status",
+		...identity(c),
+		pending: c.hasPendingMessages(),
+		compacting,
+		idle: c.isIdle(),
+		jobs: liveJobs(c),
+		goal: c.sessionModes?.getState().goal.status ?? "unknown",
+		goalId: latestGoalRecord(c)?.data?.goal?.id,
+		draft: c.hasUI ? c.ui.getEditorText() : "",
+	});
+
+	/** Whether s shows nothing that a stop now would cut. */
+	const quiet = (s: ControlMessage): boolean => !s.pending && !s.compacting && s.idle === true && s.jobs === 0;
+
+	/**
+	 * Fences the active goal goalId at a quiet point: stock's own pause (refused while busy) cancels the next
+	 * autonomous tick; the fence holds only when the pause record is this goal's newest and the session is still
+	 * quiet afterwards. A fence that does not hold undoes exactly its own pause.
+	 */
+	const fence = async (c: HostedContext, seq: number, goalId: string): Promise<void> => {
+		const before = sample(c);
+		if (!quiet(before) || before.goal !== "active" || before.goalId !== goalId || !c.sessionModes) {
+			send({ op: "fenced", seq, ok: false, reason: "not quiet or not the active goal" });
+			return;
+		}
+		const result = await c.sessionModes.set({ mode: "goal", action: "pause" });
+		const record = latestGoalRecord(c);
+		if (!result.ok || record?.mode !== GOAL_PAUSED_MODE || record.data?.goal?.id !== goalId) {
+			send({ op: "fenced", seq, ok: false, reason: "stock refused the pause" });
+			return;
+		}
+		maintenancePause = { goalId, entryId: record.id };
+		if (!quiet(sample(c))) {
+			await unfence(c);
+			send({ op: "fenced", seq, ok: false, reason: "work was admitted during the fence" });
+			return;
+		}
+		send({ op: "fenced", seq, ok: true, pauseEntryId: record.id });
+	};
+
+	/** Resumes the goal only when its newest record is still this generation's own maintenance pause. */
+	const unfence = async (c: HostedContext): Promise<void> => {
+		const pause = maintenancePause;
+		maintenancePause = undefined;
+		const record = latestGoalRecord(c);
+		if (!pause || !c.sessionModes || record?.id !== pause.entryId) {
+			if (pause) c.ui.notify("omp-hosted: the goal's pause is no longer the maintenance pause; left as is", "warning");
+			return;
+		}
+		await c.sessionModes.set({ mode: "goal", action: "resume" });
 	};
 
 	/** Acts on one launcher request; the socket opens only after the first session event set ctx. */
-	const handle = (m: ControlMessage): void => {
+	const handle = async (m: ControlMessage): Promise<void> => {
 		const c = ctx;
 		if (!c) return;
 		switch (m.op) {
 			case "status":
-				status(c, m.seq ?? 0);
+				send({ ...sample(c), seq: m.seq ?? 0 });
+				return;
+			case "fence":
+				await fence(c, m.seq ?? 0, m.goalId ?? "");
+				return;
+			case "unfence":
+				await unfence(c);
 				return;
 			case "shutdown":
 				c.shutdown();
 				return;
+			case "quietShutdown": {
+				// The last check before stock's own close, which latches and rechecks admission itself: a refusal
+				// here leaves the session running; after shutdown() the close is committed and not undone.
+				const now = sample(c);
+				if (!quiet(now)) {
+					send({ op: "shutdownAnswer", seq: m.seq ?? 0, ok: false, reason: "work was admitted" });
+					return;
+				}
+				send({ op: "shutdownAnswer", seq: m.seq ?? 0, ok: true });
+				c.shutdown();
+				return;
+			}
 			case "draft":
-				if (m.text && c.ui.getEditorText() === "") c.ui.setEditorText(m.text);
+				if (m.afterContinuation) {
+					heldDraft = m.text;
+				} else if (m.text && c.ui.getEditorText() === "") {
+					c.ui.setEditorText(m.text);
+				}
 				if (m.notice) c.ui.notify(m.notice, "warning");
+				return;
+			case "arm":
+				if (m.intent && !armed && !consumed) {
+					armed = m.intent;
+					onArm?.(m.intent);
+				}
+				return;
+			case "confirm":
+				if (armed && m.token === armed.token) onConfirm?.(m.ok === true);
 				return;
 			case "notify":
 				if (m.notice) c.ui.notify(m.notice, "warning");
@@ -103,20 +287,21 @@ export default function ompHosted(pi: HostedAPI): void {
 		}
 	};
 
-	/** Connects to the launcher and dispatches its lines. */
+	/** Connects to the launcher and dispatches its lines in order. */
 	const connect = (): void => {
 		socket = net.createConnection(controlPath);
 		socket.setEncoding("utf8");
+		let chain = Promise.resolve();
 		socket.on("data", (chunk: string) => {
 			pendingLine += chunk;
 			for (let end = pendingLine.indexOf("\n"); end >= 0; end = pendingLine.indexOf("\n")) {
-				const line = pendingLine.slice(0, end);
+				const message = JSON.parse(pendingLine.slice(0, end)) as ControlMessage;
 				pendingLine = pendingLine.slice(end + 1);
-				handle(JSON.parse(line) as ControlMessage);
+				chain = chain.then(() => handle(message));
 			}
 		});
 		socket.on("error", (error: Error) => {
-			ctx?.ui?.notify(`omp-hosted control channel: ${error.message}`, "error");
+			ctx?.ui.notify(`omp-hosted control channel: ${error.message}`, "error");
 		});
 	};
 
@@ -134,10 +319,66 @@ export default function ompHosted(pi: HostedAPI): void {
 	};
 
 	/** Records whether a compaction, which holds its own input queue, is running. */
-	const compaction = (running: boolean) => (_event: unknown, c: HostedContext): void => {
-		compacting = running;
-		changed(_event, c);
+	const compaction =
+		(running: boolean) =>
+		(event: unknown, c: HostedContext): void => {
+			compacting = running;
+			changed(event, c);
+		};
+
+	/**
+	 * Resumes the armed goal once: the intent must match this session's journal, ID and newest paused goal record,
+	 * and it is consumed whatever happens. After stock's resume the command waits for the launcher to confirm the
+	 * durable record in the exact journal; without that confirmation it shuts the generation down instead of letting
+	 * an unconfirmed activation run.
+	 */
+	const goalRestore = async (_args: string, c: HostedCommandContext): Promise<void> => {
+		ctx = c;
+		if (pi.getFlag(GOAL_RESTORE_FLAG) !== true || consumed) {
+			c.ui.notify("omp-hosted: /goal-restore only runs once, in a launcher handoff", "error");
+			return;
+		}
+		const arm = Promise.withResolvers<GoalRestoreIntent>();
+		onArm = arm.resolve;
+		const intent = armed ?? (await arm.promise);
+		consumed = true;
+		await c.waitForIdle();
+		const record = latestGoalRecord(c);
+		const matches =
+			intent.sessionFile === c.sessionManager.getSessionFile() &&
+			intent.sessionId === c.sessionManager.getSessionId() &&
+			record?.mode === GOAL_PAUSED_MODE &&
+			record.data?.goal?.id === intent.goalId &&
+			c.sessionModes !== undefined;
+		if (!matches || !c.sessionModes) {
+			send({ op: "resumed", token: intent.token, ok: false, reason: "intent does not match the paused goal" });
+			c.shutdown();
+			return;
+		}
+		const confirmation = Promise.withResolvers<boolean>();
+		onConfirm = confirmation.resolve;
+		const confirmed = confirmation.promise;
+		const result = await c.sessionModes.set({ mode: "goal", action: "resume" });
+		send({ op: "resumed", token: intent.token, ok: result.ok, goal: c.sessionModes.getState().goal.status });
+		if (!result.ok || !(await confirmed)) {
+			c.ui.notify("omp-hosted: the goal resume was not confirmed in the journal; stopping", "error");
+			c.shutdown();
+		}
 	};
+
+	/** Restores a held draft once the first goal continuation started, unless the user typed meanwhile. */
+	const releaseDraft = (_event: unknown, c: HostedContext): void => {
+		const text = heldDraft;
+		heldDraft = undefined;
+		if (text && c.ui.getEditorText() === "") c.ui.setEditorText(text);
+	};
+
+	pi.registerFlag(GOAL_RESTORE_FLAG, { description: "allow /goal-restore in an omp-hosted handoff", type: "boolean" });
+	pi.registerCommand(GOAL_RESTORE_COMMAND, {
+		description: "omp-hosted: resume the goal a launcher handoff paused (internal)",
+		handler: goalRestore,
+	});
+	pi.on("agent_start", releaseDraft);
 
 	pi.on("session_start", hello);
 	pi.on("session_switch", hello);

@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -35,6 +37,16 @@ const (
 	//
 	// Example: OMP_HOSTED_GENERATION=2.
 	generationEnv = "OMP_HOSTED_GENERATION"
+
+	// procRoot is the procfs mount read for process groups.
+	//
+	// Example: "/proc/<pid>/stat".
+	procRoot = "/proc"
+
+	// procZombie is the /proc state of an exited, unreaped process.
+	//
+	// Example: "Z".
+	procZombie = "Z"
 )
 
 // Generation is one running stock omp family on its own pty.
@@ -193,17 +205,59 @@ func (g *Generation) waitSettled(
 // Example: err := g.groupGone().
 func (g *Generation) groupGone() error {
 	pgid := g.cmd.Process.Pid
-	err := unix.Kill(-pgid, 0)
-	switch {
-	case errors.Is(err, unix.ESRCH):
-		return nil
-	case err != nil:
+	alive, err := liveGroupMembers(pgid)
+	if err != nil || alive == 0 {
 		return err
 	}
 	if err := unix.Kill(-pgid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
 		return err
 	}
 	return FamilyNotSettledError{PGID: pgid}
+}
+
+// liveGroupMembers counts the processes of group pgid that can still run, from /proc: a killed member that its new
+// parent has not reaped yet is a zombie, holds no files and writes nothing, so it does not count; kill(-pgid, 0)
+// would still report it.
+//
+// Example: n, err := liveGroupMembers(4242).
+func liveGroupMembers(pgid int) (int, error) {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return 0, err
+	}
+	alive := 0
+	for _, e := range entries {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		stat, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "stat"))
+		if err != nil {
+			// The process ended between the listing and the read.
+			continue
+		}
+		state, group, ok := procStateAndGroup(string(stat))
+		if ok && group == pgid && state != procZombie {
+			alive++
+		}
+	}
+	return alive, nil
+}
+
+// procStateAndGroup reads the state and process group from a /proc/<pid>/stat line, whose command field may hold
+// spaces and parentheses: the fields after the last ')' are state, ppid, pgrp.
+//
+// Example: procStateAndGroup("42 (sh) S 1 42 ...") is ("S", 42, true).
+func procStateAndGroup(stat string) (string, int, bool) {
+	end := strings.LastIndexByte(stat, ')')
+	if end < 0 {
+		return "", 0, false
+	}
+	fields := strings.Fields(stat[end+1:])
+	if len(fields) < 3 {
+		return "", 0, false
+	}
+	group, err := strconv.Atoi(fields[2])
+	return fields[0], group, err == nil
 }
 
 // Close releases the pty master; call it after the generation settled.

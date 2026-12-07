@@ -83,6 +83,38 @@ const (
 	//
 	// Example: {"op":"notify","notice":"journal bound unmet"}.
 	OpNotify Op = "notify"
+	// OpFence asks for the quiet-point fence of the active goal GoalID; OpFenced answers it.
+	//
+	// Example: {"op":"fence","seq":4,"goalId":"G"}.
+	OpFence Op = "fence"
+	// OpFenced reports whether the fence holds.
+	//
+	// Example: {"op":"fenced","seq":4,"ok":true,"pauseEntryId":"e1"}.
+	OpFenced Op = "fenced"
+	// OpUnfence undoes a fence's own pause, if it is still the goal's newest record.
+	//
+	// Example: {"op":"unfence"}.
+	OpUnfence Op = "unfence"
+	// OpArm gives a C4 successor its one-use intent.
+	//
+	// Example: {"op":"arm","intent":{...}}.
+	OpArm Op = "arm"
+	// OpResumed is the successor's report that it resumed (or refused) the intent's goal.
+	//
+	// Example: {"op":"resumed","token":"ab12","ok":true,"goal":"active"}.
+	OpResumed Op = "resumed"
+	// OpConfirm tells the successor whether its resume is durable in the journal.
+	//
+	// Example: {"op":"confirm","token":"ab12","ok":true}.
+	OpConfirm Op = "confirm"
+	// OpQuietShutdown asks the extension to recheck the quiet point and request stock's settled shutdown.
+	//
+	// Example: {"op":"quietShutdown","seq":5}.
+	OpQuietShutdown Op = "quietShutdown"
+	// OpShutdownAnswer reports whether stock accepted the quiet shutdown (ok) or it was refused before that point.
+	//
+	// Example: {"op":"shutdownAnswer","seq":5,"ok":true}.
+	OpShutdownAnswer Op = "shutdownAnswer"
 )
 
 // ControlMessage is one control line in either direction; fields not used by an op are empty.
@@ -96,10 +128,19 @@ type ControlMessage struct {
 	SessionID   string `json:"sessionId,omitempty"`
 	Pending     bool   `json:"pending,omitempty"`
 	Compacting  bool   `json:"compacting,omitempty"`
-	Goal        string `json:"goal,omitempty"`
-	Draft       string `json:"draft,omitempty"`
-	Text        string `json:"text,omitempty"`
-	Notice      string `json:"notice,omitempty"`
+	Idle        bool   `json:"idle,omitempty"`
+	// Jobs is always sent by the extension, so a missing field never reads as zero live jobs.
+	Jobs              *int               `json:"jobs,omitempty"`
+	Goal              string             `json:"goal,omitempty"`
+	GoalID            string             `json:"goalId,omitempty"`
+	Draft             string             `json:"draft,omitempty"`
+	Text              string             `json:"text,omitempty"`
+	Notice            string             `json:"notice,omitempty"`
+	OK                bool               `json:"ok,omitempty"`
+	Reason            string             `json:"reason,omitempty"`
+	Token             string             `json:"token,omitempty"`
+	Intent            *GoalRestoreIntent `json:"intent,omitempty"`
+	AfterContinuation bool               `json:"afterContinuation,omitempty"`
 }
 
 // Control is the host's end of the control channel: at most one live connection, the current generation's.

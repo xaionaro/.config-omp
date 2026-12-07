@@ -19,6 +19,22 @@ const (
 	// Example: -e /run/user/1000/omp-hosted-1234/omp-hosted.ts.
 	extensionFlag = "-e"
 
+	// configFlag is stock omp's flag loading a config overlay for this run.
+	//
+	// Example: --config /run/user/1000/omp-hosted-1234/overlay.yml.
+	configFlag = "--config"
+
+	// overlayFileName is the enrolled generations' overlay in the runtime dir.
+	//
+	// Example: "/run/user/1000/omp-hosted-1234/overlay.yml".
+	overlayFileName = "overlay.yml"
+
+	// modeControlOverlay lets the host extension pause and resume the goal through stock's mode API, for hosted
+	// generations only; the user's own config is never edited.
+	//
+	// Example: written to overlay.yml.
+	modeControlOverlay = "extensionHandlers:\n  modeControl: true\n"
+
 	// privateDirPerm is the mode of the host's runtime dir holding its extension file and control socket.
 	//
 	// Example: 0o700.
@@ -64,6 +80,14 @@ func (h Host) Run(ctx context.Context) (_ int, _err error) {
 	if err := os.WriteFile(extension, extensionSource, privateFilePerm); err != nil {
 		return 1, err
 	}
+	overlay := filepath.Join(runtime, overlayFileName)
+	if err := os.WriteFile(overlay, []byte(modeControlOverlay), privateFilePerm); err != nil {
+		return 1, err
+	}
+	unmetDir, err := UnmetDir()
+	if err != nil {
+		return 1, err
+	}
 	control, err := ListenControl(ctx, filepath.Join(runtime, controlSocketName))
 	if err != nil {
 		return 1, err
@@ -78,17 +102,19 @@ func (h Host) Run(ctx context.Context) (_ int, _err error) {
 	observability.Go(ctx, t.PumpInput)
 	observability.Go(ctx, t.RelayResize)
 
-	m := Maintainer{Host: h, Term: t, Control: control, Extension: extension}
+	m := Maintainer{Host: h, Term: t, Control: control, Extension: extension, Overlay: overlay, UnmetDir: unmetDir}
 	return m.Run(ctx)
 }
 
-// generationArgs returns the stock arguments of a generation: its own arguments, then the hosted store and the
-// host's extension, which no user argument may displace.
+// generationArgs returns the stock arguments of a generation: its own arguments, then the hosted store, the host's
+// extension and the enrolled-only config overlay, which no user argument may displace.
 //
-// Example: h.generationArgs(ext, []string{"--restore", path}).
+// Example: h.generationArgs(ext, overlay, []string{"--restore", path}).
 func (h Host) generationArgs(
 	extension string,
+	overlay string,
 	args []string,
 ) []string {
-	return append(append([]string(nil), args...), sessionDirFlag, h.SessionDir, extensionFlag, extension)
+	return append(append([]string(nil), args...),
+		sessionDirFlag, h.SessionDir, extensionFlag, extension, configFlag, overlay)
 }
