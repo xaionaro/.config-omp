@@ -51,6 +51,8 @@ type Generation struct {
 	err    error
 	// released closes when the pty master read EIO or EOF: every family member closed the pty.
 	released chan struct{}
+	// outputErr is an output copy failure other than the pty's normal release; valid once released closes.
+	outputErr error
 	// leaf is the generation's own cgroup, which the generation owns.
 	leaf *Leaf
 	// retireGrace is how long Retire waits before it kills the leaf.
@@ -120,7 +122,11 @@ func (g *Generation) reap(context.Context) {
 // Example: g.pumpOutput(os.Stdout).
 func (g *Generation) pumpOutput(out io.Writer) {
 	defer close(g.released)
-	_, _ = io.Copy(out, g.PTY)
+	_, err := io.Copy(out, g.PTY)
+	// EIO is the family releasing the pty and a closed master is Close: both are the normal end.
+	if err != nil && !errors.Is(err, syscall.EIO) && !errors.Is(err, os.ErrClosed) {
+		g.outputErr = err
+	}
 }
 
 // Exited is closed once the main process exited.
@@ -218,11 +224,18 @@ func (g *Generation) settled(
 	return nil
 }
 
-// Close releases the pty master and removes the generation's leaf; call it after the generation settled.
+// Close releases the pty master and removes the generation's leaf, reporting an output copy failure too; call it
+// after the generation settled.
 //
 // Example: defer g.Close().
 func (g *Generation) Close() error {
-	return errors.Join(g.PTY.Close(), g.leaf.Close())
+	var outputErr error
+	select {
+	case <-g.released:
+		outputErr = g.outputErr
+	default:
+	}
+	return errors.Join(outputErr, g.PTY.Close(), g.leaf.Close())
 }
 
 // GenerationStartError is a failure to start the stock binary on a pty.

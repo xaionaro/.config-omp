@@ -278,7 +278,7 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 			}
 			m.evaluate(ctx, s)
 		case <-ctx.Done():
-			return 1, ctx.Err()
+			return 1, m.terminated(ctx, s)
 		}
 	}
 }
@@ -1129,4 +1129,18 @@ func statusDeadline(s *session) <-chan time.Time {
 		return nil
 	}
 	return time.After(time.Until(s.seqDeadline))
+}
+
+// terminated ends hosting after an external termination: the generation is retired once, by its own bounded
+// retirement on a context the termination does not cancel, and nothing is placed or restarted.
+//
+// Example: return 1, m.terminated(ctx, s).
+func (m Maintainer) terminated(
+	ctx context.Context,
+	s *session,
+) error {
+	m.Term.Seal()
+	retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), retireGrace+2*settleGrace)
+	defer cancel()
+	return errors.Join(ctx.Err(), s.gen.Retire(retireCtx), s.gen.Close())
 }

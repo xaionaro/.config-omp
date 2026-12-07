@@ -5,10 +5,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/creack/pty"
+	"github.com/facebookincubator/go-belt/tool/logger"
 	"golang.org/x/term"
 )
 
@@ -16,6 +19,11 @@ import (
 // keystrokes to the current generation's pty only while ingress is open, and relays window size changes. While
 // ingress is sealed, typed bytes are read and discarded, never buffered for later, so nothing typed during a handoff
 // can reach a successor as input.
+
+// inputWriteGrace bounds one keystroke write to the pty, and so how long Seal can wait for it.
+//
+// Example: a pasted block the session does not read within 200 ms is dropped.
+const inputWriteGrace = 200 * time.Millisecond
 
 // Terminal is the outer terminal the launcher owns.
 //
@@ -26,6 +34,9 @@ type Terminal struct {
 	saved *term.State
 	// target is the pty keystrokes go to; nil while ingress is sealed.
 	target atomic.Pointer[os.File]
+	// writing is held while a keystroke write to target is in flight and by Open and Seal, so a returned Seal means
+	// no further byte reaches the sealed pty.
+	writing sync.Mutex
 }
 
 // OwnTerminal puts in (a terminal) into raw mode; Restore undoes it.
@@ -64,14 +75,19 @@ func (t *Terminal) Size() *pty.Winsize {
 //
 // Example: t.Open(g.PTY) once the successor is ready.
 func (t *Terminal) Open(ptmx *os.File) {
+	t.writing.Lock()
+	defer t.writing.Unlock()
 	_ = pty.InheritSize(t.in, ptmx)
 	t.target.Store(ptmx)
 }
 
-// Seal stops routing keystrokes; bytes typed from now on are discarded.
+// Seal stops routing keystrokes and waits for an admitted write to finish, at most inputWriteGrace; bytes typed
+// from now on, and the unsent rest of a write that timed out, are discarded.
 //
 // Example: t.Seal() before sampling the goal state for a handoff.
 func (t *Terminal) Seal() {
+	t.writing.Lock()
+	defer t.writing.Unlock()
 	t.target.Store(nil)
 }
 
@@ -86,7 +102,9 @@ func (t *Terminal) Output() io.Writer {
 //
 // Example: t.Notice("omp-hosted: journal compacted to 4 MiB; restoring the session").
 func (t *Terminal) Notice(text string) {
-	_, _ = io.WriteString(t.out, "\r\n["+text+"]\r\n")
+	if _, err := io.WriteString(t.out, "\r\n["+text+"]\r\n"); err != nil {
+		logger.Warnf(context.Background(), "omp-hosted: writing a notice: %v; it was: %s", err, text)
+	}
 }
 
 // PumpInput copies keystrokes to the open pty until ctx ends or the terminal closes; while sealed it discards
@@ -97,12 +115,31 @@ func (t *Terminal) PumpInput(ctx context.Context) {
 	buf := make([]byte, 4096)
 	for ctx.Err() == nil {
 		n, err := t.in.Read(buf)
-		if target := t.target.Load(); target != nil && n > 0 {
-			_, _ = target.Write(buf[:n])
+		if n > 0 {
+			t.deliver(buf[:n])
 		}
 		if err != nil {
 			return
 		}
+	}
+}
+
+// deliver writes keystrokes to the open pty within inputWriteGrace; a write the pty does not take in time is dropped,
+// never kept for later.
+//
+// Example: t.deliver(buf[:n]).
+func (t *Terminal) deliver(p []byte) {
+	t.writing.Lock()
+	defer t.writing.Unlock()
+	target := t.target.Load()
+	if target == nil {
+		return
+	}
+	if err := target.SetWriteDeadline(time.Now().Add(inputWriteGrace)); err != nil {
+		logger.Warnf(context.Background(), "omp-hosted: keystroke write deadline: %v", err)
+	}
+	if _, err := target.Write(p); err != nil {
+		logger.Warnf(context.Background(), "omp-hosted: keystrokes not delivered: %v", err)
 	}
 }
 

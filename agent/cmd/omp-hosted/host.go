@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/xaionaro-go/observability"
 )
@@ -51,7 +54,8 @@ type Host struct {
 //
 // Example: code, err := h.Run(ctx).
 func (h Host) Run(ctx context.Context) (_ int, _err error) {
-	ctx, cancel := context.WithCancel(ctx)
+	// An external termination of the hosted launcher ends maintenance through Run's own retirement of the generation.
+	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 	if err := os.MkdirAll(h.SessionDir, privateDirPerm); err != nil {
 		return 1, err
@@ -83,7 +87,11 @@ func (h Host) Run(ctx context.Context) (_ int, _err error) {
 	if err != nil {
 		return 1, err
 	}
-	defer t.Restore()
+	defer func() {
+		if err := t.Restore(); err != nil {
+			_err = errors.Join(_err, err)
+		}
+	}()
 	observability.Go(ctx, t.PumpInput)
 	observability.Go(ctx, t.RelayResize)
 
