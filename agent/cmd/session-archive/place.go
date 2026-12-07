@@ -158,18 +158,10 @@ func (a Archiver) Place(
 	if !expect.matches(v) {
 		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: reasonChanged}, nil
 	}
-	// The file must be the stopped session itself before anything is backed up or compacted.
-	h, err := readTranscriptHeader(path)
-	if err != nil {
-		return PlaceResult{}, err
-	}
-	if h.ID != sessionID {
-		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: reasonOtherSession}, nil
-	}
 	if v.Size <= a.BigLimit {
 		return PlaceResult{}, NotOversizedError{Path: path, Size: v.Size, Limit: a.BigLimit}
 	}
-	t, why, err := a.placeTarget(ctx, groupEntry{Path: path, Version: v})
+	t, why, err := a.placeTarget(ctx, groupEntry{Path: path, Version: v}, sessionID)
 	if err != nil || why != "" {
 		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: why}, err
 	}
@@ -195,20 +187,26 @@ func canonical(path string) bool {
 }
 
 // placeTarget classifies the observed hosted journal e and checks that nothing holds it: a reason when it changed,
-// is no transcript, or is live.
+// is no transcript, is another session's transcript than sessionID, or is live.
 //
-// Example: t, why, err := a.placeTarget(ctx, groupEntry{Path: p, Version: v}).
+// Example: t, why, err := a.placeTarget(ctx, groupEntry{Path: p, Version: v}, "01a2").
 func (a Archiver) placeTarget(
 	ctx context.Context,
 	e groupEntry,
+	sessionID SessionID,
 ) (bigTarget, Reason, error) {
 	class, err := classifyEntry(e)
 	if why, err := asChanged(err); err != nil || why != "" {
 		return bigTarget{}, why, err
 	}
 	t := bigTarget{Entry: e, Class: class}
-	if _, transcript := class.Transcript(); !transcript {
+	h, transcript := class.Transcript()
+	switch {
+	case !transcript:
 		return t, reasonNotTranscript, nil
+	case h.ID != sessionID:
+		// The file must be the stopped session itself before anything is backed up or compacted.
+		return t, reasonOtherSession, nil
 	}
 	why, err := a.bigLive(ctx, t, true)
 	return t, why, err
