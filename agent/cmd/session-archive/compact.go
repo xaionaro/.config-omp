@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 )
 
@@ -300,16 +301,30 @@ func (c *evalCalls) UnmarshalJSON(data []byte) error {
 	if len(data) == 0 || data[0] != '[' {
 		return nil
 	}
-	var blocks []contentBlock
-	if json.Unmarshal(data, &blocks) != nil {
+	// Each element is projected in place, from the decoder's own bytes, to one bit; a wrongly shaped element fails
+	// the whole array, as decoding into blocks would, so it is no witness even after a matching one.
+	var seen []evalProbe
+	if json.Unmarshal(data, &seen) != nil {
 		return nil
 	}
-	for _, b := range blocks {
-		if b.Type == contentToolCall && b.Name == evalToolName {
-			*c = true
-			return nil
-		}
+	*c = evalCalls(slices.Contains(seen, evalProbe(true)))
+	return nil
+}
+
+// evalProbe is one content block reduced to whether it is an eval tool call.
+//
+// Example: {"type":"toolCall","name":"eval"} decodes to true.
+type evalProbe bool
+
+// UnmarshalJSON projects one content block through contentBlock's own field rules and keeps one bit.
+//
+// Example: json.Unmarshal(array, &[]evalProbe{}) calls it once per element.
+func (p *evalProbe) UnmarshalJSON(data []byte) error {
+	var b contentBlock
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
 	}
+	*p = evalProbe(b.Type == contentToolCall && b.Name == evalToolName)
 	return nil
 }
 

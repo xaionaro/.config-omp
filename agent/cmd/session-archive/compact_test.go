@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"strings"
@@ -186,4 +187,24 @@ func scanAllocs(
 	runtime.ReadMemStats(&after)
 	require.NoError(t, err)
 	return after.TotalAlloc - before.TotalAlloc
+}
+
+func TestEvalCallsKeepsTheArrayShapeRules(t *testing.T) {
+	t.Parallel()
+	for content, want := range map[string]bool{
+		`[{"type":"text","text":"x"},{"type":"toolCall","name":"eval"}]`: true,
+		`[{"type":"toolCall","name":"read"}]`:                            false,
+		`[null,{"type":"toolCall","name":"eval"}]`:                       true,
+		`[{"type":"toolCall","name":"eval"},7]`:                          false,
+		`[{"type":"toolCall","name":"eval"},{"name":3}]`:                 false,
+		`"text"`: false,
+	} {
+		var c evalCalls
+		if err := json.Unmarshal([]byte(content), &c); err != nil {
+			t.Fatal(err)
+		}
+		if bool(c) != want {
+			t.Errorf("%s: got %v, want %v", content, c, want)
+		}
+	}
 }
