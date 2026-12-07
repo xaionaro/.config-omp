@@ -185,7 +185,8 @@ func EnterUnmetBound(
 	id.Journal = canonicalJournal(id.Journal)
 	u := &UnmetBound{Record: unmetrecord.Record{
 		Identity: id, State: UnmetOutstanding, Since: since, EntrySize: size, CurrentSize: size,
-		Reason: reason, Archive: PlaceFailed.String(),
+		Episode: unmetrecord.NewEpisode(),
+		Reason:  reason, Archive: PlaceFailed.String(),
 	}}
 	return u, u.write(dir)
 }

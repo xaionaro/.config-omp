@@ -6,12 +6,15 @@
 package unmetrecord
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -138,6 +141,9 @@ type Record struct {
 	// Location is where the archive outcome left the original, when known.
 	Location     string `json:"location,omitempty"`
 	Continuation string `json:"continuation,omitempty"`
+	// Episode tells this record's episode from an earlier or later one for the same journal and version; a random
+	// nonce set when the episode began.
+	Episode string `json:"episode"`
 }
 
 // Dir returns the records' directory: $XDG_STATE_HOME/omp-hosted/unmet, else ~/.local/state/omp-hosted/unmet.
@@ -154,40 +160,73 @@ func Dir() (string, error) {
 	return filepath.Join(home, ".local", "state", dirInState), nil
 }
 
-// Path returns journal's record file in dir, named after the journal's whole path, so equal base names in different
-// project stores never share a record.
+// Path returns journal's record file in dir, named by the SHA-256 of the journal's whole path: a fixed length
+// however long the path, and equal base names in different project stores never share a record. The record
+// itself names the full path, which every read checks.
 //
 // Example: path := Path(dir, "/h/p/x.jsonl").
 func Path(
 	dir string,
 	journal string,
 ) string {
-	return filepath.Join(dir, strings.ReplaceAll(strings.TrimPrefix(journal, "/"), "/", "%")+recordSuffix)
+	sum := sha256.Sum256([]byte(journal))
+	return filepath.Join(dir, hex.EncodeToString(sum[:])+recordSuffix)
+}
+
+// NewEpisode returns a fresh episode nonce.
+//
+// Example: r.Episode = NewEpisode().
+func NewEpisode() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:]) // crypto/rand.Read never fails on Linux.
+	return hex.EncodeToString(b[:])
 }
 
 // Update runs change on journal's current record (nil when there is none) while holding dir's lock and writes the
-// record it returns atomically; a nil result writes nothing.
+// record it returns atomically; a nil result writes nothing. The lock is tried once: a held lock is a
+// ContentionError, never a wait.
 //
 // Example: err := Update(dir, journal, func(cur *Record) *Record { ... }).
 func Update(
 	dir string,
 	journal string,
 	change func(cur *Record) *Record,
-) (_err error) {
+) error {
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return err
 	}
+	return update(dir, journal, change)
+}
+
+// update is Update in an existing dir.
+//
+// Example: err := update(dir, journal, change).
+func update(
+	dir string,
+	journal string,
+	change func(cur *Record) *Record,
+) (_err error) {
+	// A child forked while the lock descriptor is open would hold the lock until its exec closes it, and the
+	// nonblocking attempt below would see that as contention: no fork in this process while it is open.
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	lock, err := os.OpenFile(filepath.Join(dir, lockName), os.O_RDWR|os.O_CREATE, filePerm)
 	if err != nil {
 		return err
 	}
 	defer func() { _err = errors.Join(_err, lock.Close()) }()
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return ContentionError{Dir: dir}
+		}
 		return err
 	}
 	cur, err := read(Path(dir, journal))
 	if err != nil {
 		return err
+	}
+	if cur != nil && cur.Identity.Journal != journal {
+		return ForeignRecordError{Journal: journal, Recorded: cur.Identity.Journal}
 	}
 	next := change(cur)
 	if next == nil {
@@ -256,10 +295,13 @@ type ColdOutcome struct {
 	Location string
 	// Size is the journal's size at its path afterwards; zero when it moved away.
 	Size int64
+	// Episode, when set, is the record episode captured before the archival's final guard.
+	Episode string
 }
 
 // Reconcile records a committed cold archival on the matching episode only: the record must exist, still be
-// outstanding or retired, and name the same journal, session ID and journal version; it resolves when the journal
+// outstanding or retired, and name the same journal, session ID, journal version and, when o names one, episode;
+// without a record it creates nothing, not even the directory or its lock; it resolves when the journal
 // moved away or its replacement is within limit. Anything else leaves the record untouched. It reports whether it
 // changed the record.
 //
@@ -269,10 +311,14 @@ func Reconcile(
 	o ColdOutcome,
 	limit int64,
 ) (bool, error) {
+	if _, err := os.Stat(Path(dir, o.Journal)); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
 	changed := false
-	err := Update(dir, o.Journal, func(cur *Record) *Record {
+	err := update(dir, o.Journal, func(cur *Record) *Record {
 		if cur == nil || cur.State == Resolved || cur.Identity.Journal != o.Journal ||
-			cur.Identity.SessionID != o.SessionID || cur.Identity.Version != o.Version {
+			cur.Identity.SessionID != o.SessionID || cur.Identity.Version != o.Version ||
+			(o.Episode != "" && cur.Episode != o.Episode) {
 			return nil
 		}
 		next := *cur
@@ -284,4 +330,33 @@ func Reconcile(
 		return &next
 	})
 	return changed, err
+}
+
+// ContentionError is a record update that found dir's lock held: the update did not happen and can be retried.
+//
+// Example: ContentionError{Dir: "/s/omp-hosted/unmet"}.
+type ContentionError struct {
+	Dir string
+}
+
+// Error names the directory.
+//
+// Example: `unmet records in "/s/u" are being updated by another process`.
+func (e ContentionError) Error() string {
+	return "unmet records in " + strconv.Quote(e.Dir) + " are being updated by another process"
+}
+
+// ForeignRecordError is a record file that names another journal than the one it was read for.
+//
+// Example: ForeignRecordError{Journal: "/h/p/x.jsonl", Recorded: "/h/q/x.jsonl"}.
+type ForeignRecordError struct {
+	Journal  string
+	Recorded string
+}
+
+// Error names both journals.
+//
+// Example: `the record for "/h/p/x.jsonl" names "/h/q/x.jsonl"`.
+func (e ForeignRecordError) Error() string {
+	return "the record for " + strconv.Quote(e.Journal) + " names " + strconv.Quote(e.Recorded)
 }
