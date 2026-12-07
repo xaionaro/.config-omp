@@ -11,7 +11,8 @@
 //	            resumes it identically; every other file is moved
 //	all         unused, then big, under one run lock (what the timer runs)
 //	place       bound one stopped hosted journal (-path) in place for omp-hosted; prints a JSON PlaceResult and exits
-//	            0 placed, 3 not compactable (original kept), 4 conflict, 1 failure
+//	            0 placed, 3 not compactable (original kept), 4 conflict, 1 failure (its line says whether the
+//	            original was already replaced)
 //	hosted-dir  print the private session dir omp-hosted gives omp for project dir -cwd
 //
 // Backup layout: a session path <agent-dir>/<root>/<rel> (root sessions or hosted-sessions) goes to

@@ -62,8 +62,6 @@ const (
 //
 // Example: scope, err := AcquireScope(ctx).
 type Scope struct {
-	// Unit is the systemd user scope's name.
-	Unit string
 	// Path is the scope's absolute directory below cgroupRoot.
 	Path string
 	// leaves numbers the leaves made, so names never repeat within the scope.
@@ -162,7 +160,7 @@ func startScope(ctx context.Context) (*Scope, error) {
 	if self != group {
 		return nil, fmt.Errorf("this process is in %s, not in scope %s", self, unit)
 	}
-	return &Scope{Unit: unit, Path: filepath.Join(cgroupRoot, group)}, nil
+	return &Scope{Path: filepath.Join(cgroupRoot, group)}, nil
 }
 
 // selfCgroup reads this process's unified cgroup path.

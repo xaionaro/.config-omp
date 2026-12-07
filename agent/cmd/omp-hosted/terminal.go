@@ -74,7 +74,9 @@ func (t *Terminal) Size() *pty.Winsize {
 func (t *Terminal) Open(ptmx *os.File) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	_ = pty.InheritSize(t.in, ptmx)
+	if err := pty.InheritSize(t.in, ptmx); err != nil {
+		logger.Warnf(context.Background(), "omp-hosted: sizing the session's terminal: %v", err)
+	}
 	// A Seal may have cut a write on this same pty short; writes block normally again.
 	if err := ptmx.SetWriteDeadline(time.Time{}); err != nil {
 		logger.Warnf(context.Background(), "omp-hosted: clearing the keystroke write deadline: %v", err)
@@ -179,7 +181,9 @@ func (t *Terminal) RelayResize(ctx context.Context) {
 			return
 		case <-winch:
 			if target := t.target.Load(); target != nil {
-				_ = pty.InheritSize(t.in, target)
+				if err := pty.InheritSize(t.in, target); err != nil {
+					logger.Warnf(ctx, "omp-hosted: resizing the session's terminal: %v", err)
+				}
 			}
 		}
 	}

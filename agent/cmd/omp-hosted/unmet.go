@@ -34,11 +34,6 @@ const (
 // Example: JournalIdentity{Generation: 2, Journal: "/h/p/x.jsonl", SessionID: "S", GoalID: "G"}.
 type JournalIdentity = unmetrecord.Identity
 
-// UnmetState is where an unmet-bound record stands.
-//
-// Example: UnmetOutstanding.
-type UnmetState = unmetrecord.State
-
 // ResolutionKind names how a wait ended.
 //
 // Example: ResolvedQuiet.

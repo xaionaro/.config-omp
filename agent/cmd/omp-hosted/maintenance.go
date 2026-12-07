@@ -37,10 +37,10 @@ const (
 	// Example: --restore /h/p/x.jsonl.
 	restoreFlag = "--restore"
 
-	// placeExitNotCompactable and placeExitConflict are session-archive place's exit statuses for its non-placed
-	// outcomes (0 is placed; anything else is a failure).
+	// placeExitNotCompactable is the exit status of a placement that found no verified candidate and kept the
+	// original (0 is placed, 4 a conflict, anything else a failure).
 	//
-	// Example: exit status 3 means the original was kept.
+	// Example: exit status 3.
 	placeExitNotCompactable = 3
 	// placeExitConflict is the exit status of a placement that found the journal held, open or changed.
 	//
@@ -356,7 +356,11 @@ func (m Maintainer) attach(
 		return
 	}
 	if s.journal != "" {
-		_ = watcher.Remove(filepath.Dir(s.journal))
+		// A directory that is gone, or a watch that is no longer there, is the normal end of the old watch.
+		if err := watcher.Remove(filepath.Dir(s.journal)); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) &&
+			!errors.Is(err, os.ErrNotExist) {
+			logger.Warnf(ctx, "omp-hosted: unwatching %q: %v", s.journal, err)
+		}
 	}
 	if s.record != nil {
 		if err := s.record.Retire(m.UnmetDir, "session switched to "+hello.SessionFile); err != nil {
@@ -1046,17 +1050,14 @@ func (e StoppedTargetError) Error() string {
 	return strconv.Quote(e.Journal) + " is no longer the file its session wrote"
 }
 
-// joinClose closes g and returns err, or the close failure when err is nil.
+// joinClose closes g and returns err joined with the close failure, so neither is lost.
 //
 // Example: return code, joinClose(err, g).
 func joinClose(
 	err error,
 	g *Generation,
 ) error {
-	if closeErr := g.Close(); err == nil {
-		return closeErr
-	}
-	return err
+	return errors.Join(err, g.Close())
 }
 
 // HandoffError is a handoff step that failed with the journal in a known place.
