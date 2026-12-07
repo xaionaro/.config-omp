@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -215,8 +216,11 @@ func tree(t *testing.T, dir string) []string {
 }
 
 func header(id string) string {
-	return fmt.Sprintf(`{"type":"title","v":1,"title":"t"}`+"\n"+`{"type":"session","version":3,"id":%q,"cwd":"/x"}`+"\n", id)
+	return fmt.Sprintf(titleSlot+"\n"+`{"type":"session","version":3,"id":%q,"cwd":"/x"}`+"\n", id)
 }
+
+// titleSlot is a native omp title slot line, which the header reader skips.
+const titleSlot = `{"type":"title","v":1,"title":"t","updatedAt":"2026-12-06T12:00:00Z","pad":""}`
 
 // group writes project p's session x: main transcript, nested subagent transcript and a lock dotfile.
 func (e *testEnv) group(t *testing.T, stem string, mtime time.Time, nestedExtra string) {
@@ -1240,25 +1244,47 @@ func TestReadTranscriptIDClassifies(t *testing.T) {
 	}
 	title := `{"type":"title"}` + "\n"
 	for name, tc := range map[string]struct {
-		content string
-		id      SessionID
+		content   string
+		id        SessionID
+		uncertain bool
 	}{
-		"not JSON":            {"not json\n", ""},
-		"binary":              {"\x00\xff\xfe binary", ""},
-		"numeric id":          {`{"type":"session","id":5}` + "\n", ""},
-		"session header":      {header("H"), "H"},
-		"newline-less":        {"{" + strings.Repeat("a", headerScanLimit+10), ""},
-		"full window":         {windowHeader("") + "\n", "H"},
-		"clipped header":      {windowHeader("") + "!\n", ""},
-		"clipped after title": {windowHeader(title) + "!\n", ""},
-		"malformed parent":    {`{"type":"session","id":"H","parentSession":5}` + "\n", "H"},
+		"not JSON":                       {"not json\n", "", false},
+		"binary":                         {"\x00\xff\xfe binary", "", false},
+		"numeric id":                     {`{"type":"session","id":5}` + "\n", "", false},
+		"session header":                 {header("H"), "H", false},
+		"newline-less":                   {"{" + strings.Repeat("a", headerScanLimit+10), "", false},
+		"full window":                    {windowHeader("") + "\n", "H", false},
+		"clipped header":                 {windowHeader("") + "!\n", "", true},
+		"clipped after title":            {windowHeader(title) + "!\n", "", false},
+		"malformed parent":               {`{"type":"session","id":"H","parentSession":5}` + "\n", "H", false},
+		"blank lines before a header":    {"\n \n" + `{"type":"session","id":"H"}` + "\n", "", true},
+		"malformed line before a header": {"{oops\n" + `{"type":"session","id":"H"}` + "\n", "", true},
+		"ordinary first value, then a header lookalike": {`{"type":"message"}` + "\n" +
+			`{"type":"session","id":"H"}` + "\n", "", false},
+		"incomplete title slot, then a header lookalike": {`{"type":"title","v":1,"title":"t"}` + "\n" +
+			`{"type":"session","id":"H"}` + "\n", "", false},
+		"empty id": {`{"type":"session","id":""}` + "\n", "", true},
 	} {
-		path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
-		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
-		h, err := readTranscriptHeader(path)
-		require.NoError(t, err, name)
-		assert.Equal(t, tc.id, h.ID, name)
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+			h, err := readTranscriptHeader(path)
+			if tc.uncertain {
+				require.ErrorAs(t, err, &HeaderUncertainError{})
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.id, h.ID)
+		})
 	}
+	t.Run("exact parentSession key", func(t *testing.T) {
+		collision := filepath.Join(dir, "parent-key-collision")
+		require.NoError(t, os.WriteFile(collision, []byte(`{"type":"session","id":"C","parentSession":"/s/p/a.jsonl",`+
+			`"ParentSession":"/s/p/b.jsonl"}`+"\n"), 0o600))
+		h, err := readTranscriptHeader(collision)
+		require.NoError(t, err)
+		assert.Equal(t, ParentRef{kind: parentByPath, value: "/s/p/a.jsonl"}, h.Parent, "only the exact key names the parent")
+	})
 	for name, tc := range map[string]struct {
 		parent string
 		want   ParentRef
@@ -1556,8 +1582,8 @@ func TestBigKeepsLiveAncestor(t *testing.T) {
 func TestHeaderWindowEdges(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	title := `{"type":"title","pad":"`
-	title += strings.Repeat("x", headerScanLimit-len(title)-2) + `"}`
+	title := titleSlot[:len(titleSlot)-2]
+	title += strings.Repeat(" ", headerScanLimit-len(title)-2) + `"}`
 	for name, tc := range map[string]struct {
 		content string
 		id      SessionID
@@ -1590,11 +1616,12 @@ func readTranscriptHeader(path string) (transcriptHeader, error) {
 	if err != nil {
 		return transcriptHeader{}, err
 	}
-	h, err := readHeader(f, v, path)
-	if h == nil {
+	c, err := readHeader(f, v, path)
+	if c == nil {
 		return transcriptHeader{}, err
 	}
-	return *h, err
+	h, _ := c.Transcript()
+	return h, err
 }
 
 // overCap is a first record longer than the header window that names no session.
@@ -1615,6 +1642,35 @@ func (r *eioAfter) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// eioWithBytes returns the one read that reaches At together with EIO: bytes and a failure from the same Read.
+// Later reads succeed, so only that read's error can fail the caller.
+type eioWithBytes struct {
+	*os.File
+	At     int
+	read   int
+	failed bool
+}
+
+func (r *eioWithBytes) Read(p []byte) (int, error) {
+	n, err := r.File.Read(p)
+	r.read += n
+	if n > 0 && r.read >= r.At && !r.failed {
+		r.failed = true
+		return n, syscall.EIO
+	}
+	return n, err
+}
+
+// dataEOF reads like its file but reports EOF together with the last bytes.
+type dataEOF struct {
+	*os.File
+	r io.Reader
+}
+
+func (d dataEOF) Read(p []byte) (int, error) {
+	return d.r.Read(p)
+}
+
 func TestHeaderBeyondTheCap(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -1626,46 +1682,93 @@ func TestHeaderBeyondTheCap(t *testing.T) {
 	}{
 		"no session spelling, second record ends at LF":  {overCap + "\n" + `{"k":1}` + "\n", false},
 		"no session spelling, second record at true EOF": {overCap + "\n" + `{"k":1}`, false},
-		"spelling only after the two-record window":      {overCap + "\n{}\n" + `{"type":"session","id":"Z"}` + "\n", false},
+		"literal spelling after two physical lines":      {overCap + "\n{}\n" + `{"type":"session","id":"Z"}` + "\n", true},
 		"escaped mixed-case spelling in the first record": {`{"pad":"` + strings.Repeat("x", headerMaxPrefix) +
 			`","type":"se\u0073sio\u006E","id":"M"}` + "\n", true},
 		"literal spelling in the second record": {overCap + "\n" + `{"type":"session","id":"Z"}` + "\n", true},
 		"spelling split across read chunks":     {split, true},
 	} {
-		path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
-		require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
-		h, err := readTranscriptHeader(path)
-		if tc.uncertain {
-			require.ErrorAs(t, err, &HeaderUncertainError{}, name)
-			continue
-		}
-		require.NoError(t, err, name)
-		assert.Empty(t, h.ID, name)
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+			h, err := readTranscriptHeader(path)
+			if tc.uncertain {
+				require.ErrorAs(t, err, &HeaderUncertainError{})
+				return
+			}
+			require.NoError(t, err)
+			assert.Empty(t, h.ID)
+		})
 	}
+	// observed opens path and returns it with its version now, for a reader-level case.
+	observed := func(t *testing.T, name string, content string) (*os.File, fileVersion) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		v, err := statVersion(path)
+		require.NoError(t, err)
+		f, err := os.Open(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = f.Close() })
+		return f, v
+	}
+	t.Run("growth past the observed size", func(t *testing.T) {
+		f, v := observed(t, "grown", overCap+"\n"+`{"k":"`)
+		w, err := os.OpenFile(f.Name(), os.O_WRONLY|os.O_APPEND, 0)
+		require.NoError(t, err)
+		_, err = w.WriteString(strings.Repeat("y", 100))
+		require.NoError(t, errors.Join(err, w.Close()))
+		_, err = readHeader(f, v, f.Name())
+		require.ErrorAs(t, err, &HeaderUncertainError{}, "a record still growing past the observed size proves nothing")
+	})
+	t.Run("read error mid proof", func(t *testing.T) {
+		f, v := observed(t, "failing", overCap+"\n"+`{"k":1}`+"\n")
+		_, err := readHeader(&eioAfter{File: f, N: headerMaxPrefix + 5}, v, f.Name())
+		require.ErrorIs(t, err, syscall.EIO, "a read error is no negative proof")
+	})
+	t.Run("error on the read that shows a spelling", func(t *testing.T) {
+		content := `{"pad":"` + strings.Repeat("x", headerMaxPrefix) + `","t":"session"}`
+		f, v := observed(t, "hit-with-eio", content)
+		_, err := readHeader(&eioWithBytes{File: f, At: len(content)}, v, f.Name())
+		require.ErrorIs(t, err, syscall.EIO, "a failure on the read that shows a spelling is still a failure")
+	})
+	t.Run("error on the read that fills the window", func(t *testing.T) {
+		f, v := observed(t, "fill-with-eio", overCap+"\n")
+		_, err := readHeader(&eioWithBytes{File: f, At: headerScanLimit + 1}, v, f.Name())
+		require.ErrorIs(t, err, syscall.EIO, "a failure on the read that fills the window is not dropped")
+	})
+	for name, source := range map[string]func(*os.File) headerSource{
+		"byte past the extent, nil then EOF":   func(f *os.File) headerSource { return f },
+		"byte past the extent, EOF with bytes": func(f *os.File) headerSource { return dataEOF{File: f, r: iotest.DataErrReader(f)} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, v := observed(t, strings.ReplaceAll(name, " ", "-"), overCap+"\n"+`{"k":1}`+"\n")
+			v.Size--
+			_, err := readHeader(source(f), v, f.Name())
+			require.ErrorAs(t, err, &HeaderUncertainError{}, "a byte past the observed extent certifies nothing")
+		})
+	}
+}
 
-	grown := filepath.Join(dir, "grown")
-	require.NoError(t, os.WriteFile(grown, []byte(overCap+"\n"+`{"k":"`), 0o600))
-	v, err := statVersion(grown)
-	require.NoError(t, err)
-	f, err := os.Open(grown)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = f.Close() })
-	w, err := os.OpenFile(grown, os.O_WRONLY|os.O_APPEND, 0)
-	require.NoError(t, err)
-	_, err = w.WriteString(strings.Repeat("y", 100))
-	require.NoError(t, errors.Join(err, w.Close()))
-	_, err = readHeader(f, v, grown)
-	require.ErrorAs(t, err, &HeaderUncertainError{}, "a record still growing past the observed size proves nothing")
+func TestUnusedKeepsAncestorOfRecoverableSpillHeader(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	root := e.write(t, "r/r.jsonl", header("R"), old)
+	rootSum := fileSum(t, root)
+	e.write(t, "q/m/local/4.log", strings.Repeat(" ", headerMaxPrefix+100)+"\n\n"+childHeader("M", root), old)
+	e.write(t, "d/d.jsonl", childHeader("D", "M"), old)
+	control := e.write(t, "o/notes.txt", "notes", old)
+	controlSum := fileSum(t, control)
 
-	failing := filepath.Join(dir, "failing")
-	require.NoError(t, os.WriteFile(failing, []byte(overCap+"\n"+`{"k":1}`+"\n"), 0o600))
-	v, err = statVersion(failing)
-	require.NoError(t, err)
-	r, err := os.Open(failing)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = r.Close() })
-	_, err = readHeader(&eioAfter{File: r, N: headerMaxPrefix + 5}, v, failing)
-	require.ErrorIs(t, err, syscall.EIO, "a read error is no negative proof")
+	err := e.archiver(t, fakeLeases{Held: map[SessionID]bool{"D": true}}, nil, false).Unused(e.ctx())
+
+	if err != nil {
+		require.ErrorAs(t, err, &HeaderUncertainError{}, "only a typed uncertainty may stop the run")
+	}
+	assert.Equal(t, rootSum, fileSum(t, root), "held D reaches R through M, whose header follows blank lines")
+	assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "r/r.jsonl"))
+	assert.Equal(t, controlSum, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "o/notes.txt")),
+		"an unrelated ordinary item moves byte for byte")
 }
 
 func TestAllArchivesBesideOverCapSpill(t *testing.T) {

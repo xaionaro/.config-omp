@@ -64,8 +64,9 @@ type ancestryCollector struct {
 	headers map[string]transcriptHeader
 }
 
-// visit records path's header when path is a transcript. An entry proven gone (fs.ErrNotExist) is skipped; any
-// other walk or header failure is an AncestryError that ends the observation.
+// visit records path's header when path is a transcript. An entry proven gone before it was opened (the walk's own
+// fs.ErrNotExist, or the open's bare not-exist path error) is skipped; any other walk or header failure, a composite
+// holding a not-exist included, is an AncestryError that ends the observation.
 //
 // Example: filepath.WalkDir(s.Sessions, c.visit).
 func (c *ancestryCollector) visit(
@@ -86,7 +87,7 @@ func (c *ancestryCollector) visit(
 	class, err := classifyVertex(path)
 	switch {
 	case err == nil:
-	case errors.Is(err, fs.ErrNotExist):
+	case isVanishedOpen(err):
 		return nil
 	default:
 		return AncestryError{Step: ancestryHeaderStep, Path: path, Err: err}
@@ -95,6 +96,15 @@ func (c *ancestryCollector) visit(
 		c.headers[path] = h
 	}
 	return nil
+}
+
+// isVanishedOpen reports whether err is exactly the open's not-exist path error: the file was gone before it could
+// be read. A composite error is a real failure even when it holds one.
+//
+// Example: if isVanishedOpen(err) { return nil }.
+func isVanishedOpen(err error) bool {
+	pathErr, ok := err.(*fs.PathError)
+	return ok && errors.Is(pathErr.Err, fs.ErrNotExist)
 }
 
 // realDir returns dir with every symlink resolved in filesystem order (a component before a following ".."), or ""

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -29,7 +28,8 @@ const (
 	// Example: a one-line header of 20 KiB is read in full; one still incomplete at 1 MiB is an uncertainty error.
 	headerMaxPrefix = 1 << 20
 
-	// headerRecordLimit is how many leading records may hold the session header (an optional title slot comes first).
+	// headerRecordLimit is how many leading records compaction treats as the place of the session header (an
+	// optional title slot comes first); the archiver's own header classification does not count lines.
 	//
 	// Example: line 1 title slot, line 2 session header.
 	headerRecordLimit = 2
@@ -616,165 +616,84 @@ func (r headerRecord) isSessionHeader() bool {
 // Example: an *os.File from openEntry.
 type headerSource interface {
 	io.Reader
+
+	// Stat returns the file info of the same descriptor the bytes come from.
+	//
+	// Example: info, err := src.Stat(); v, err := versionOf(path, info).
 	Stat() (fs.FileInfo, error)
 }
 
-// readHeader returns the session header of src, the opened file path at version opened, or nil if none of its first
-// headerRecordLimit complete records is a session header. A record is complete at its LF or at true EOF. The read
-// starts at headerScanLimit and grows, continuing the same read, to headerMaxPrefix only while undecided: a leading
-// record is still a possible JSON object at the end of what was read, or fewer than headerRecordLimit records were
-// read and the file may go on. A JSON syntax or type error in a complete record, or a leading record that can no
-// longer be a JSON object, is a normal non-transcript result. Still undecided at headerMaxPrefix, only a negative
-// proof on the same descriptor can decide (proveNoHeader); otherwise the result is a HeaderUncertainError. Any other
-// error is returned. Production code reaches it only through classifyOpened.
+// readHeader classifies src, the opened file path at version opened: a transcriptClass when its first parsed value,
+// after an optional title slot, is a session header, roleOrdinary when the leading bytes establish another first
+// value (decideLeadingValue) or when no session spelling occurs anywhere in the observed file (proveNoHeader). The
+// read starts at headerScanLimit and grows, continuing the same read, to headerMaxPrefix while the leading value is
+// not established. Otherwise the result is a HeaderUncertainError, a VersionChangedError or the read error; a nil
+// error always comes with a class. Production code reaches it only through classifyOpened.
 //
-// Example: h, err := readHeader(f, v, ".../x.jsonl"); h == nil means not a transcript.
+// Example: c, err := readHeader(f, v, ".../x.jsonl"); h, ok := c.Transcript().
 func readHeader(
 	src headerSource,
 	opened fileVersion,
 	path string,
-) (*transcriptHeader, error) {
+) (fileClass, error) {
 	var head []byte
-	var tail *headerTail
 	for _, limit := range []int{headerScanLimit, headerMaxPrefix} {
-		// One byte of lookahead distinguishes a newline at the boundary from a record that continues past it.
+		// One byte of lookahead distinguishes a newline at the boundary from a line that continues past it.
 		var eof bool
 		var err error
 		if head, eof, err = readPrefix(src, head, limit+1); err != nil {
 			return nil, err
 		}
-		var h *transcriptHeader
-		if h, tail, err = scanHeaderRecords(head, eof); err != nil || tail == nil {
-			return h, err
+		c, err := decideLeadingValue(head, eof)
+		if c != nil || err != nil {
+			return c, err
 		}
 	}
-	return nil, proveNoHeader(src, opened, path, len(head), *tail)
+	if err := proveNoHeader(src, opened, path, head); err != nil {
+		return nil, err
+	}
+	return roleOrdinary, nil
 }
 
-// readPrefix continues reading r into head until head holds n bytes or r ends; eof reports that r ended.
+// readPrefix continues reading r into head until head holds n bytes or r reports EOF; eof reports that EOF. Any
+// other error is returned, also when its read delivered bytes; io.ReadFull would drop such an error on an exact fill,
+// and io.ErrUnexpectedEOF from r is an error, not EOF.
 //
 // Example: head, eof, err := readPrefix(f, head, headerScanLimit+1).
 func readPrefix(
 	r io.Reader,
 	head []byte,
 	n int,
-) (_ []byte, eof bool, _ error) {
+) ([]byte, bool, error) {
 	head = slices.Grow(head, n-len(head))
-	read, err := io.ReadFull(r, head[len(head):n])
-	head = head[:len(head)+read]
-	switch {
-	case err == nil:
-		return head, false, nil
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return head, true, nil
-	default:
-		return head, false, err
-	}
-}
-
-// scanHeaderRecords decides from the bytes read so far whether they hold a session header: the header, or nil for a
-// decided negative. The tail is non-nil when more bytes could change the answer: a leading record continues past
-// them and may still be a JSON object, or they end exactly after a complete record while fewer than
-// headerRecordLimit records were read and EOF is unproved.
-//
-// Example: h, tail, err := scanHeaderRecords(head, eof).
-func scanHeaderRecords(
-	head []byte,
-	eof bool,
-) (*transcriptHeader, *headerTail, error) {
-	// The head is already bounded and in memory, so it is split into records directly; a line scanner would apply
-	// the bound a second time and add an error of its own.
-	rest := head
-	for i := range headerRecordLimit {
-		if len(rest) == 0 {
-			if eof {
-				return nil, nil, nil
-			}
-			return nil, &headerTail{Records: headerRecordLimit - i}, nil
-		}
-		line, next, terminated := bytes.Cut(rest, []byte{'\n'})
-		if !terminated && !eof {
-			may, err := jsonObjectMayContinue(line)
-			if err != nil || !may {
-				return nil, nil, err
-			}
-			return nil, &headerTail{Bytes: rest, Records: headerRecordLimit - i}, nil
-		}
-		rest = next
-		var rec headerRecord
-		switch err := json.Unmarshal(line, &rec); {
-		case err == nil:
-		case errors.As(err, new(*json.SyntaxError)), errors.As(err, new(*json.UnmarshalTypeError)):
-			return nil, nil, nil
-		default:
-			return nil, nil, err
-		}
-		if !rec.isSessionHeader() {
-			continue
-		}
-		parent, err := parseParentRef(rec.ParentSession)
-		if err != nil {
-			return nil, nil, err
-		}
-		return &transcriptHeader{ID: rec.ID, Parent: parent}, nil, nil
-	}
-	return nil, nil, nil
-}
-
-// jsonObjectMayContinue reports whether prefix can still be the start of exactly one JSON object followed only by
-// whitespace: its first non-whitespace byte is "{" (or it is all whitespace), and decoding it, numbers kept as
-// literals, meets no syntax error or second value before its end. A decoder failure other than a syntax error or
-// the prefix's end is returned.
-//
-// Example: jsonObjectMayContinue([]byte(`{"type":"sess`)) is true; jsonObjectMayContinue([]byte(`"long`)) is false.
-func jsonObjectMayContinue(prefix []byte) (bool, error) {
-	trimmed := bytes.TrimLeft(prefix, jsonWhitespace)
-	if len(trimmed) == 0 {
-		return true, nil
-	}
-	if trimmed[0] != '{' {
-		return false, nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	depth := 0
-	for first := true; ; first = false {
-		tok, err := dec.Token()
+	for len(head) < n {
+		read, err := r.Read(head[len(head):n])
+		head = head[:len(head)+read]
 		switch {
 		case err == nil:
-		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-			// The prefix ended inside or right after the object: more bytes may complete the record.
-			return true, nil
-		case errors.As(err, new(*json.SyntaxError)):
-			return false, nil
+		case errors.Is(err, io.EOF):
+			return head, true, nil
 		default:
-			return false, err
-		}
-		switch {
-		case !first && depth == 0:
-			return false, nil
-		case tok == json.Delim('{'), tok == json.Delim('['):
-			depth++
-		case tok == json.Delim('}'), tok == json.Delim(']'):
-			depth--
+			return head, false, err
 		}
 	}
+	return head, false, nil
 }
 
-// HeaderUncertainError is a file whose leading records are still possibly a valid session header at headerMaxPrefix
-// and that the negative proof could not rule out: whether it is a transcript, and what it names as its parent, is
-// unknown.
+// HeaderUncertainError is a file whose leading value the bounded read could not establish and that the negative
+// proof could not rule out as a session header (a session spelling occurs, or the file grew or shrank while read):
+// whether it is a transcript, and what it names as its parent, is unknown.
 //
 // Example: HeaderUncertainError{Path: "/s/p/x.jsonl"}.
 type HeaderUncertainError struct {
 	Path string
 }
 
-// Error names the path and the limit.
+// Error names the path.
 //
-// Example: `"/s/p/x.jsonl": leading record still incomplete at 1048576 bytes`.
+// Example: `"/s/p/x.jsonl": possible session header not decidable from its observed bytes`.
 func (e HeaderUncertainError) Error() string {
-	return strconv.Quote(e.Path) + ": leading record still incomplete at " + strconv.Itoa(headerMaxPrefix) + " bytes"
+	return strconv.Quote(e.Path) + ": possible session header not decidable from its observed bytes"
 }
 
 // RootKind names a root the store resolves.

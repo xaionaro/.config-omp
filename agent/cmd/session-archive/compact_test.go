@@ -12,7 +12,7 @@ import (
 // journal is a synthetic v3 transcript: state entries, old messages, two compactions (the newer one naming its
 // retained start through providerReplayThroughEntryId) and a tail.
 var journal = []string{
-	`{"type":"title","v":1,"title":"t","pad":"   "}`,
+	`{"type":"title","v":1,"title":"t","updatedAt":"2026-12-06T12:00:00Z","pad":"   "}`,
 	`{"type":"session","version":3,"id":"S","cwd":"/x"}`,
 	`{"type":"model_change","id":"a","parentId":null,"model":"m1"}`,
 	`{"type":"thinking_level_change","id":"b","parentId":"a","thinkingLevel":"low"}`,

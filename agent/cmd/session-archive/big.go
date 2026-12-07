@@ -73,7 +73,7 @@ const (
 // bigTarget is one oversized file found by `big`: the observed entry and its classification (classifyEntry) as
 // that version.
 //
-// Example: bigTarget{Entry: groupEntry{Path: "/s/p/x.jsonl", Version: v}, Class: h}.
+// Example: bigTarget{Entry: e, Class: c}, with c, err := classifyEntry(e).
 type bigTarget struct {
 	Entry groupEntry
 	Class fileClass
@@ -171,7 +171,7 @@ func (f *bigTargetFinder) visit(
 // that omp reads a compaction as the original, and the commit tool rebuilds the change journal's agent attribution
 // from every record against the git working tree.
 //
-// Example: err := a.archiveBig(ctx, bigTarget{Entry: e, Class: h}).
+// Example: err := a.archiveBig(ctx, bigTarget{Entry: e, Class: c}), with c from classifyEntry(e).
 func (a Archiver) archiveBig(
 	ctx context.Context,
 	t bigTarget,

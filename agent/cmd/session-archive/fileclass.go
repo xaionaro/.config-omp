@@ -77,7 +77,8 @@ const (
 	shrinkBackupSuffix = ".bak"
 )
 
-// fileRole is what a store file without a session header is to this tool.
+// fileRole is a non-transcript classification for this tool: what it does with a file it will not treat as a
+// transcript, decided by type and name for the reserved roles and by content for roleOrdinary.
 //
 // Example: roleShrinkBackup for "x.jsonl.shrink-1.bak".
 type fileRole int
@@ -191,25 +192,28 @@ func classifyVertex(path string) (fileClass, error) {
 	return classifyOpened(f, v, path)
 }
 
-// classifyOpened classifies the opened regular file path, at version opened, by its header (readHeader) and closes
-// it: a transcriptClass when the header names a session, roleOrdinary for a decided negative. Uncertain reads, a
-// change detected while proving a negative, and I/O errors are errors, never an ordinary file.
+// classifyOpened classifies the opened regular file path, at version opened (readHeader), and closes it exactly
+// once. A change detected while reading is returned bare when the Close succeeds and as the Close failure when it
+// fails, like openEntry; any other failure is joined with a Close failure, and a Close failure after a successful
+// classification is returned. Uncertain reads and I/O errors are errors, never an ordinary file.
 //
 // Example: c, err := classifyOpened(f, v, "/s/q/m.txt").
 func classifyOpened(
 	f *os.File,
 	opened fileVersion,
 	path string,
-) (_ fileClass, _err error) {
-	defer closeJoin(&_err, f)
-	h, err := readHeader(f, opened, path)
+) (fileClass, error) {
+	c, err := readHeader(f, opened, path)
+	closeErr := f.Close()
+	// Only a bare change is the caller's normal skip, so its type is asserted exactly, not matched in a chain.
+	_, changed := err.(VersionChangedError)
 	switch {
-	case err != nil:
-		return nil, err
-	case h == nil:
-		return roleOrdinary, nil
+	case closeErr == nil:
+		return c, err
+	case changed:
+		return nil, closeErr
 	default:
-		return transcriptClass{header: *h}, nil
+		return nil, errors.Join(err, closeErr)
 	}
 }
 
@@ -337,12 +341,12 @@ func (e VersionChangedError) Error() string {
 	return strconv.Quote(e.Path) + " changed since it was observed"
 }
 
-// asChanged turns a VersionChangedError into reasonChanged, the skip of a file that changed under a decision; any
-// other error is returned as is.
+// asChanged turns a bare VersionChangedError into reasonChanged, the skip of a file that changed under a decision;
+// any other error, a composite holding a change included, is returned as is, since it reports a real failure too.
 //
 // Example: why, err := asChanged(err).
 func asChanged(err error) (Reason, error) {
-	if errors.As(err, &VersionChangedError{}) {
+	if _, changed := err.(VersionChangedError); changed {
 		return reasonChanged, nil
 	}
 	return "", err
