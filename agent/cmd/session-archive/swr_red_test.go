@@ -171,3 +171,35 @@ func TestSWRRow6ANestedHostedFileIsNoStockFile(t *testing.T) {
 	_, ok = s.rootOf(filepath.Join(e.Sessions, "proj", "b.jsonl"))
 	assert.True(t, ok, "an unaffected stock file still does")
 }
+
+func TestSWRRow7ProjectionKeepsStdlibFieldRules(t *testing.T) {
+	t.Parallel()
+	for _, content := range []string{
+		`[{"type":"toolCall","name":"eval"}]`,
+		`[null,{"type":"toolCall","name":"eval"}]`,
+		`[{"TYPE":"toolCall","Name":"eval"}]`,
+		`[{"type":"text","type":"toolCall","name":"eval"}]`,
+		`[{"type":"toolCall","name":"eval","name":null}]`,
+		`[{"type":"toolCall","name":"\u0065val"}]`,
+		`[{"typ\u0065":"toolCall","name":"eval"}]`,
+		`[{"type":"toolCall","name":"eval"},{"type":1}]`,
+		`[{"type":"toolCall","name":"eval"},"x"]`,
+		`[{"type":"toolCall","name":"eval"},[]]`,
+		`[{"type":"toolCall","name":"Eval"}]`,
+		`[{"type":"toolCall"}]`,
+	} {
+		var blocks []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		}
+		want := false
+		if json.Unmarshal([]byte(content), &blocks) == nil {
+			for _, b := range blocks {
+				want = want || (b.Type == contentToolCall && b.Name == evalToolName)
+			}
+		}
+		var got evalCalls
+		require.NoError(t, json.Unmarshal([]byte(content), &got))
+		assert.Equal(t, want, bool(got), "%s decodes as the standard library would", content)
+	}
+}

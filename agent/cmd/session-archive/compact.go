@@ -7,8 +7,9 @@ import (
 	"errors"
 	"io"
 	"os"
-	"slices"
 	"strconv"
+
+	"github.com/buger/jsonparser"
 )
 
 // Tail-keep compaction replaced per-string truncation: truncation rewrote compaction summaries, ids and provider
@@ -301,35 +302,122 @@ func (c *evalCalls) UnmarshalJSON(data []byte) error {
 	if len(data) == 0 || data[0] != '[' {
 		return nil
 	}
-	// Each element is projected in place, from the decoder's own bytes, to one bit; a wrongly shaped element fails
-	// the whole array, as decoding into blocks would, so it is no witness even after a matching one.
-	var seen []evalProbe
-	if json.Unmarshal(data, &seen) != nil {
-		return nil
-	}
-	*c = evalCalls(slices.Contains(seen, evalProbe(true)))
+	// Each element is projected in place, over borrowed spans of the decoder's own bytes, through one reusable
+	// projection. Traversal always completes: a wrongly shaped element fails the whole array, as decoding into blocks
+	// would, so it is no witness even after a matching one.
+	var p blockProjection
+	found := false
+	var failed error
+	_, err := jsonparser.ArrayEach(data, func(value []byte, kind jsonparser.ValueType, _ int, err error) {
+		if failed != nil {
+			return
+		}
+		if err != nil {
+			failed = err
+			return
+		}
+		switch kind {
+		case jsonparser.Null:
+			// null decodes into a block as nothing: neutral.
+		case jsonparser.Object:
+			if failed = p.project(value); failed == nil && p.typeOK && p.nameOK {
+				found = true
+			}
+		default:
+			failed = BlockShapeError{Kind: kind.String()}
+		}
+	})
+	*c = evalCalls(err == nil && failed == nil && found)
 	return nil
 }
 
-// evalProbe is one content block reduced to whether it is an eval tool call.
+// blockProjection is one content block reduced to whether its type and name are the eval tool call's; one value is
+// reset and reused for every block.
 //
-// Example: {"type":"toolCall","name":"eval"} decodes to true.
-type evalProbe bool
+// Example: var p blockProjection; err := p.project([]byte(`{"type":"toolCall","name":"eval"}`)).
+type blockProjection struct {
+	typeOK bool
+	nameOK bool
+	// scratch holds an escaped field's unescaped bytes; it is reused.
+	scratch [64]byte
+}
 
-// UnmarshalJSON projects one content block by its type and name fields and keeps one bit.
+// project reads block, an object, with encoding/json's field rules for a struct with string fields type and name:
+// keys match case-insensitively, the last duplicate wins, null leaves a field as it was, and any other value
+// type fails the block.
 //
-// Example: json.Unmarshal(array, &[]evalProbe{}) calls it once per element.
-func (p *evalProbe) UnmarshalJSON(data []byte) error {
-	// The fields are compared in the decoder's own bytes; no string is allocated per block.
-	var b struct {
-		Type fieldIs[toolCallWord] `json:"type"`
-		Name fieldIs[evalWord]     `json:"name"`
+// Example: err := p.project(block).
+func (p *blockProjection) project(block []byte) error {
+	p.typeOK, p.nameOK = false, false
+	escapedKey := false
+	err := jsonparser.ObjectEach(block, func(key []byte, value []byte, kind jsonparser.ValueType, _ int) error {
+		if bytes.IndexByte(key, '\\') >= 0 {
+			// An escaped key is rare: this block is decoded the standard way instead.
+			escapedKey = true
+			return errEscapedKey
+		}
+		var field *bool
+		var want string
+		switch {
+		case bytes.EqualFold(key, []byte("type")):
+			field, want = &p.typeOK, contentToolCall
+		case bytes.EqualFold(key, []byte("name")):
+			field, want = &p.nameOK, evalToolName
+		default:
+			return nil
+		}
+		switch kind {
+		case jsonparser.Null:
+			return nil
+		case jsonparser.String:
+			text, err := jsonparser.Unescape(value, p.scratch[:])
+			if err != nil {
+				return err
+			}
+			*field = string(text) == want
+			return nil
+		default:
+			return BlockShapeError{Kind: kind.String()}
+		}
+	})
+	if escapedKey {
+		return p.projectStd(block)
 	}
-	if err := json.Unmarshal(data, &b); err != nil {
+	return err
+}
+
+// errEscapedKey stops a borrowed object walk at an escaped key.
+//
+// Example: return errEscapedKey.
+var errEscapedKey = errors.New("escaped key")
+
+// projectStd decodes block with encoding/json itself, for the keys the borrowed path does not read.
+//
+// Example: err := p.projectStd(block).
+func (p *blockProjection) projectStd(block []byte) error {
+	var b struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(block, &b); err != nil {
 		return err
 	}
-	*p = evalProbe(b.Type.ok && b.Name.ok)
+	p.typeOK, p.nameOK = b.Type == contentToolCall, b.Name == evalToolName
 	return nil
+}
+
+// BlockShapeError is a content element or block field of a type a block cannot decode from.
+//
+// Example: BlockShapeError{Kind: "number"}.
+type BlockShapeError struct {
+	Kind string
+}
+
+// Error names the JSON type.
+//
+// Example: "a content block cannot be a number".
+func (e BlockShapeError) Error() string {
+	return "a content block cannot be a " + e.Kind
 }
 
 // UnmarshalJSON reads data, a message value the decoder already validated, in place: role and tool name first,
@@ -792,56 +880,4 @@ func writeCandidate(
 		return err
 	}
 	return plan.Write(src, dst, limit)
-}
-
-// fieldIs decodes a JSON string field to whether it equals W's word, comparing the encoded bytes in place; only an
-// escaped string is decoded. A non-string value fails as decoding into a string would.
-//
-// Example: var f fieldIs[evalWord]; json.Unmarshal([]byte(`"eval"`), &f) sets f.ok.
-type fieldIs[W word] struct {
-	ok bool
-}
-
-// word names the literal a fieldIs compares with.
-//
-// Example: evalWord{}.text() is "eval".
-type word interface {
-	text() string
-}
-
-// toolCallWord is contentToolCall as a word.
-//
-// Example: fieldIs[toolCallWord].
-type toolCallWord struct{}
-
-// text returns contentToolCall.
-//
-// Example: "toolCall".
-func (toolCallWord) text() string { return contentToolCall }
-
-// evalWord is evalToolName as a word.
-//
-// Example: fieldIs[evalWord].
-type evalWord struct{}
-
-// text returns evalToolName.
-//
-// Example: "eval".
-func (evalWord) text() string { return evalToolName }
-
-// UnmarshalJSON compares data, an encoded string, with W's word.
-//
-// Example: json.Unmarshal([]byte(`"toolCall"`), &f).
-func (f *fieldIs[W]) UnmarshalJSON(data []byte) error {
-	var w W
-	if len(data) >= 2 && data[0] == '"' && !slices.Contains(data, '\\') {
-		f.ok = string(data[1:len(data)-1]) == w.text()
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
-	}
-	f.ok = s == w.text()
-	return nil
 }

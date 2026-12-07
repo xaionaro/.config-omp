@@ -244,7 +244,7 @@ func (u *UnmetBound) Resolve(
 		if r.Archive == PlacePlaced {
 			rec.CurrentSize = r.Size
 		}
-		rec.State, rec.Kind = UnmetOutstanding, ""
+		rec.State, rec.Kind = UnmetOutstanding, unmetrecord.KindNone
 		// A resolution kind is a claim: only proof earns it; the archive and continuation facts stay beside it.
 		if r.proves() {
 			rec.State, rec.Kind = UnmetResolved, r.Kind

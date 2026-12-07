@@ -49,48 +49,55 @@ const (
 	filePerm = 0o600
 )
 
-// State is where a record stands.
+// State is where a record stands: a closed set, written as its JSON name.
 //
 // Example: Outstanding.
-type State string
+type State uint8
 
 const (
+	// The zero State is no state; it is never written.
+	_ State = iota
 	// Outstanding is a bound not met yet.
 	//
 	// Example: a busy active goal at 150 MiB.
-	Outstanding State = "outstanding"
+	Outstanding
 	// Resolved is a bound met by a proven outcome.
 	//
 	// Example: placed at 4 MiB.
-	Resolved State = "resolved"
+	Resolved
 	// Retired is a watch that ended without a claim about the bound (a session switch).
 	//
 	// Example: the user switched to another session.
-	Retired State = "retired"
+	Retired
 )
 
-// Kind names how an episode ended or was last attempted.
+// Kind names how an episode ended or was last attempted: a closed set, written as its JSON name; the zero Kind is
+// none and is omitted.
 //
 // Example: KindRestart.
-type Kind string
+type Kind uint8
 
 const (
+	// KindNone is no resolution kind.
+	//
+	// Example: an outstanding record.
+	KindNone Kind = iota
 	// KindQuiet is a cut at a quiet point.
 	//
 	// Example: "resolved:quiet".
-	KindQuiet Kind = "resolved:quiet"
+	KindQuiet
 	// KindCeiling is the forced cut at the ceiling.
 	//
 	// Example: "resolved:ceiling".
-	KindCeiling Kind = "resolved:ceiling"
+	KindCeiling
 	// KindRestart is a generation that exited, after which the stopped journal was archived (by the host or cold).
 	//
 	// Example: "resolved:restart".
-	KindRestart Kind = "resolved:restart"
+	KindRestart
 	// KindGoalLeft is a goal that left, after which the base route bounded the journal.
 	//
 	// Example: "resolved:goal-left".
-	KindGoalLeft Kind = "resolved:goal-left"
+	KindGoalLeft
 )
 
 // Version is a file version: device, inode, size and modification time.
@@ -423,4 +430,94 @@ type VersionTextError struct {
 // Example: `not a file version: "12:"`.
 func (e VersionTextError) Error() string {
 	return "not a file version: " + strconv.Quote(e.Text)
+}
+
+// stateNames are the states' JSON names.
+//
+// Example: stateNames[Outstanding] is "outstanding".
+var stateNames = map[State]string{Outstanding: "outstanding", Resolved: "resolved", Retired: "retired"}
+
+// kindNames are the kinds' JSON names.
+//
+// Example: kindNames[KindRestart] is "resolved:restart".
+var kindNames = map[Kind]string{
+	KindNone: "", KindQuiet: "resolved:quiet", KindCeiling: "resolved:ceiling", KindRestart: "resolved:restart",
+	KindGoalLeft: "resolved:goal-left",
+}
+
+// String returns s's JSON name.
+//
+// Example: Outstanding.String() is "outstanding".
+func (s State) String() string {
+	return stateNames[s]
+}
+
+// MarshalText writes s's JSON name; a state outside the set is an UnknownValueError.
+//
+// Example: json.Marshal(Retired) is `"retired"`.
+func (s State) MarshalText() ([]byte, error) {
+	name, ok := stateNames[s]
+	if !ok {
+		return nil, UnknownValueError{Kind: "state", Value: strconv.Itoa(int(s))}
+	}
+	return []byte(name), nil
+}
+
+// UnmarshalText reads a state's JSON name; any other is an UnknownValueError.
+//
+// Example: json.Unmarshal([]byte(`"retired"`), &s) sets Retired.
+func (s *State) UnmarshalText(text []byte) error {
+	for state, name := range stateNames {
+		if name == string(text) {
+			*s = state
+			return nil
+		}
+	}
+	return UnknownValueError{Kind: "state", Value: string(text)}
+}
+
+// String returns k's JSON name; KindNone is "".
+//
+// Example: KindRestart.String() is "resolved:restart".
+func (k Kind) String() string {
+	return kindNames[k]
+}
+
+// MarshalText writes k's JSON name; a kind outside the set is an UnknownValueError.
+//
+// Example: json.Marshal(KindQuiet) is `"resolved:quiet"`.
+func (k Kind) MarshalText() ([]byte, error) {
+	name, ok := kindNames[k]
+	if !ok {
+		return nil, UnknownValueError{Kind: "kind", Value: strconv.Itoa(int(k))}
+	}
+	return []byte(name), nil
+}
+
+// UnmarshalText reads a kind's JSON name; any other is an UnknownValueError.
+//
+// Example: json.Unmarshal([]byte(`"resolved:quiet"`), &k) sets KindQuiet.
+func (k *Kind) UnmarshalText(text []byte) error {
+	for kind, name := range kindNames {
+		if name == string(text) {
+			*k = kind
+			return nil
+		}
+	}
+	return UnknownValueError{Kind: "kind", Value: string(text)}
+}
+
+// UnknownValueError is a record value outside its closed set.
+//
+// Example: UnknownValueError{Kind: "state", Value: "bogus"}.
+type UnknownValueError struct {
+	Kind  string
+	Value string
+}
+
+// Error names the set and the value.
+//
+// Example: `unknown state "bogus"`.
+func (e UnknownValueError) Error() string {
+	return "unknown " + e.Kind + " " + strconv.Quote(e.Value)
 }
