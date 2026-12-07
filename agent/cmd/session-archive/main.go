@@ -429,7 +429,12 @@ func (a Archiver) Run(
 	if !a.DryRun {
 		sweepErr = a.SweepStale(ctx)
 	}
-	return errors.Join(sweepErr, a.runDuty(ctx, cmd))
+	unsupported := make([]error, 0, len(a.Store.Unsupported))
+	for _, e := range a.Store.Unsupported {
+		unsupported = append(unsupported, e)
+	}
+	// The duty still runs for the supported roots; an unsupported one is reported, never counted as kept bounded.
+	return errors.Join(sweepErr, a.runDuty(ctx, cmd), errors.Join(unsupported...))
 }
 
 // runDuty runs the subcommand's duty.

@@ -744,11 +744,14 @@ func TestGateVerdict(t *testing.T) {
 	assert.Empty(t, rejection)
 }
 
-func TestBackupOnAnotherFilesystemRefused(t *testing.T) {
+func TestAnExistingRootOnAnotherFilesystemIsReportedAndNotMoved(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	_, err := NewStore(e.AgentDir, "/proc/session-archive-test/backup")
-	require.Error(t, err)
+	s, err := NewStore(e.AgentDir, "/proc/session-archive-test/backup")
+	require.NoError(t, err)
+	require.Len(t, s.Unsupported, 1)
+	assert.Equal(t, s.Sessions, s.Unsupported[0].Sessions, "the existing sessions root is named")
+	assert.Empty(t, s.roots(), "no duty walks a root whose moves would not be atomic renames")
 }
 
 func assertContent(t *testing.T, path string, want string) {

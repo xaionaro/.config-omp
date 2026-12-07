@@ -99,6 +99,11 @@ type Store struct {
 	Blobs string
 	// Backup is the absolute backup root.
 	Backup string
+	// Unsupported are existing session roots on another filesystem than Backup: no duty moves anything in them, and
+	// every duty reports them.
+	Unsupported []RootFilesystemError
+	// excluded are the session roots the duties skip: absent ones (nothing to keep bounded) and Unsupported ones.
+	excluded []string
 }
 
 // sessionRoot is one session store the archiver keeps bounded: its resolved directory, laid out as omp's sessions
@@ -110,14 +115,16 @@ type sessionRoot struct {
 	Namespace string
 }
 
-// roots returns every session store of s: omp's sessions root, then the hosted sessions root.
+// roots returns every session store of s: omp's sessions root, then the hosted sessions root that exist and can be kept bounded:
+// omp's sessions root, then the hosted sessions root.
 //
 // Example: for _, r := range s.roots() { filepath.WalkDir(r.Dir, visit) }.
 func (s Store) roots() []sessionRoot {
-	return []sessionRoot{
+	all := []sessionRoot{
 		{Dir: s.Sessions, Namespace: sessionsDirName},
 		{Dir: s.Hosted, Namespace: hostedSessionsDirName},
 	}
+	return slices.DeleteFunc(all, func(r sessionRoot) bool { return slices.Contains(s.excluded, r.Dir) })
 }
 
 // rootOf returns the session root path lies strictly below, or false when it lies below none.
@@ -145,7 +152,7 @@ func NewStore(
 	if s.AgentDir, err = resolveExisting(agentDir); err != nil {
 		return Store{}, RootError{Root: rootAgentDir, Path: agentDir, Err: err}
 	}
-	if s.Sessions, err = resolveExisting(filepath.Join(agentDir, sessionsDirName)); err != nil {
+	if s.Sessions, err = resolveMaybeMissing(filepath.Join(agentDir, sessionsDirName)); err != nil {
 		return Store{}, RootError{Root: rootSessions, Err: err}
 	}
 	if s.Hosted, err = resolveMaybeMissing(filepath.Join(agentDir, hostedSessionsDirName)); err != nil {
@@ -162,16 +169,45 @@ func NewStore(
 			return Store{}, RootOverlapError{Backup: s.Backup, Dir: dir}
 		}
 	}
+	// Each existing session root must share the backup's filesystem, so its moves stay atomic renames; an absent root
+	// has nothing to move and no device to require.
 	for _, dir := range []string{s.Sessions, s.Hosted} {
+		present, err := existingDir(dir)
+		if err != nil {
+			return Store{}, err
+		}
+		if !present {
+			s.excluded = append(s.excluded, dir)
+			continue
+		}
 		same, err := sameFilesystem(dir, s.Backup)
 		if err != nil {
 			return Store{}, err
 		}
 		if !same {
-			return Store{}, RootFilesystemError{Backup: s.Backup, Sessions: dir}
+			s.Unsupported = append(s.Unsupported, RootFilesystemError{Backup: s.Backup, Sessions: dir})
+			s.excluded = append(s.excluded, dir)
 		}
 	}
 	return s, nil
+}
+
+// existingDir reports whether path exists as a directory; an absent path is false, while one that exists but cannot
+// be read or is no directory is an error, never treated as absent.
+//
+// Example: present, err := existingDir(s.Hosted).
+func existingDir(path string) (bool, error) {
+	info, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, err
+	case !info.IsDir():
+		return false, &fs.PathError{Op: "stat", Path: path, Err: unix.ENOTDIR}
+	default:
+		return true, nil
+	}
 }
 
 // sameFilesystem reports whether a and b, each judged by its longest existing prefix (a root that does not exist
