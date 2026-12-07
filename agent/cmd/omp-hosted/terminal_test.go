@@ -105,3 +105,32 @@ func TestNormalDeliveryWaitsForASlowReader(t *testing.T) {
 
 	assert.Equal(t, len(paste), len(<-got), "every byte reaches a session that reads late")
 }
+
+func TestSealCutsABlockedWriteToARealSessionPty(t *testing.T) {
+	t.Parallel()
+	g := startShell(t, `exec sleep 30`) // never reads its input
+	defer func() { _ = g.Retire(context.Background()) }()
+	term := &Terminal{in: os.Stdin}
+	term.target.Store(g.PTY)
+	done := make(chan struct{})
+	go func() {
+		term.deliver(bytes.Repeat([]byte("p"), 1<<20)) // fills the pty and blocks
+		close(done)
+	}()
+	require.Eventually(t, func() bool {
+		term.mu.Lock()
+		defer term.mu.Unlock()
+		return term.inflight != nil
+	}, 5*time.Second, time.Millisecond)
+
+	sealed := make(chan error, 1)
+	go func() { sealed <- term.Seal() }()
+
+	select {
+	case err := <-sealed:
+		require.NoError(t, err, "the shipped master takes a deadline")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Seal hung on a blocked write to the session's pty")
+	}
+	<-done
+}

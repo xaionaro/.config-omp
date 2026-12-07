@@ -274,7 +274,7 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 		}
 		select {
 		case <-s.gen.Exited():
-			m.Term.Seal()
+			m.sealOrLog(ctx)
 			m.drainAfterExit(ctx, s, watcher)
 			err := s.gen.Settle(ctx, settleGrace)
 			m.placeAfterExit(ctx, s, err)
@@ -533,7 +533,11 @@ func (m Maintainer) sealAndConfirm(
 	cut SealDecision,
 	before ControlMessage,
 ) (ControlMessage, bool) {
-	m.Term.Seal()
+	if err := m.Term.Seal(); err != nil {
+		logger.Warnf(ctx, "omp-hosted: %v; no cut", err)
+		m.Term.Open(s.gen.PTY)
+		return ControlMessage{}, false
+	}
 	sealed, err := m.sample(ctx, s)
 	if err != nil || !sameCut(cut, before, sealed, s) {
 		m.Term.Open(s.gen.PTY)
@@ -996,7 +1000,7 @@ func (m Maintainer) abandon(
 	s *session,
 	err error,
 ) (int, error) {
-	m.Term.Seal()
+	m.sealOrLog(ctx)
 	settleErr := s.gen.Settle(ctx, retireGrace)
 	return 1, errors.Join(err, settleErr, s.gen.Close())
 }
@@ -1243,7 +1247,7 @@ func (m Maintainer) terminated(
 	ctx context.Context,
 	s *session,
 ) error {
-	m.Term.Seal()
+	m.sealOrLog(ctx)
 	retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), retireGrace+2*settleGrace)
 	defer cancel()
 	return errors.Join(ctx.Err(), s.gen.Retire(retireCtx), s.gen.Close())
@@ -1355,4 +1359,14 @@ func (m Maintainer) applyRebase(
 		}
 	}
 	s.rebase = nil
+}
+
+// sealOrLog seals terminal input where nothing more is authorized by the seal (an exit or the end of hosting); a
+// fence failure is only logged.
+//
+// Example: m.sealOrLog(ctx).
+func (m Maintainer) sealOrLog(ctx context.Context) {
+	if err := m.Term.Seal(); err != nil {
+		logger.Warnf(ctx, "omp-hosted: %v", err)
+	}
 }

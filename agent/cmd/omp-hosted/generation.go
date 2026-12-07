@@ -12,6 +12,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/xaionaro-go/observability"
+	"golang.org/x/sys/unix"
 	"omp.local/stockbuild"
 )
 
@@ -95,6 +96,11 @@ func StartGeneration(
 	if err != nil {
 		return nil, GenerationStartError{Binary: spec.Stock.Path, Err: err}
 	}
+	// pty sized the master through File.Fd, which leaves it blocking: take a pollable descriptor, so a keystroke
+	// write can be cut short by a deadline.
+	if ptmx, err = pollable(ptmx); err != nil {
+		return nil, errors.Join(GenerationStartError{Binary: spec.Stock.Path, Err: err}, cmd.Process.Kill())
+	}
 	g := &Generation{Number: spec.Number, PTY: ptmx, cmd: cmd, exited: make(chan struct{}), released: make(chan struct{}),
 		leaf: spec.Leaf, retireGrace: retireGrace}
 	if spec.RetireGrace != 0 {
@@ -122,10 +128,25 @@ func (g *Generation) reap(context.Context) {
 // Example: g.pumpOutput(os.Stdout).
 func (g *Generation) pumpOutput(out io.Writer) {
 	defer close(g.released)
-	_, err := io.Copy(out, g.PTY)
-	// EIO is the family releasing the pty and a closed master is Close: both are the normal end.
-	if err != nil && !errors.Is(err, syscall.EIO) && !errors.Is(err, os.ErrClosed) {
-		g.outputErr = err
+	buf := make([]byte, 32<<10)
+	for {
+		n, readErr := g.PTY.Read(buf)
+		if n > 0 {
+			if _, err := out.Write(buf[:n]); err != nil {
+				// The outer terminal failed; the master is still drained so the family never blocks on output.
+				g.outputErr = errors.Join(g.outputErr, OutputError{Err: err})
+				out = io.Discard
+			}
+		}
+		switch {
+		case readErr == nil:
+		case errors.Is(readErr, syscall.EIO), errors.Is(readErr, os.ErrClosed), errors.Is(readErr, io.EOF):
+			// The family released the pty, or Close closed the master: the normal end.
+			return
+		default:
+			g.outputErr = errors.Join(g.outputErr, readErr)
+			return
+		}
 	}
 }
 
@@ -280,5 +301,44 @@ func (e FamilyNotSettledError) Error() string {
 //
 // Example: errors.Is(err, context.DeadlineExceeded).
 func (e FamilyNotSettledError) Unwrap() error {
+	return e.Err
+}
+
+// pollable returns a nonblocking, runtime-polled duplicate of f and closes f.
+//
+// Example: ptmx, err = pollable(ptmx).
+func pollable(f *os.File) (*os.File, error) {
+	fd, err := unix.Dup(int(f.Fd()))
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return nil, errors.Join(err, unix.Close(fd), f.Close())
+	}
+	dup := os.NewFile(uintptr(fd), f.Name())
+	if err := f.Close(); err != nil {
+		return nil, errors.Join(err, dup.Close())
+	}
+	return dup, nil
+}
+
+// OutputError is a failure writing a generation's output to the outer terminal, as opposed to the pty's release.
+//
+// Example: OutputError{Err: syscall.EPIPE}.
+type OutputError struct {
+	Err error
+}
+
+// Error names the cause.
+//
+// Example: "writing session output: broken pipe".
+func (e OutputError) Error() string {
+	return "writing session output: " + e.Err.Error()
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.Is(err, syscall.EPIPE).
+func (e OutputError) Unwrap() error {
 	return e.Err
 }

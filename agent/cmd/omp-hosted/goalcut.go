@@ -123,6 +123,7 @@ func (m Maintainer) continueGoal(
 	if err != nil {
 		return ContinuationFailed
 	}
+	intent.StoppedLeaf = stoppedLeaf
 	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpArm, Intent: &intent}); err != nil {
 		return ContinuationFailed
 	}
@@ -187,24 +188,25 @@ func (m Maintainer) awaitAdmission(
 	resumeID string,
 	token string,
 ) bool {
-	journaled, started := false, false
+	// The run report names its message; the journal must hold exactly that tagged message on the resumed branch.
+	message := ""
 	for {
-		if !journaled {
-			ok, err := ContinuationWitnessed(s.journal, offset, resumeID)
+		if message != "" {
+			ok, err := ContinuationWitnessed(s.journal, offset, resumeID, message)
 			if err != nil {
 				return false
 			}
-			journaled = ok
-		}
-		if journaled && started {
-			return true
+			if ok {
+				return true
+			}
 		}
 		select {
 		case <-watcherEvents(watcher):
 		case <-watcherErrors(watcher):
 		case msg := <-m.Control.Events():
-			if msg.Generation == s.gen.Number && msg.Op == OpContinuationStarted && msg.Token == token {
-				started = true
+			if msg.Generation == s.gen.Number && msg.Conn == s.conn && msg.Op == OpContinuationStarted &&
+				msg.Token == token && msg.EntryID != "" {
+				message = msg.EntryID
 			}
 		case <-s.gen.Exited():
 			return false

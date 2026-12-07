@@ -141,13 +141,15 @@ func (r *cutRig) fake(
 			send(ControlMessage{Op: OpResumed, Generation: 1, Token: m.Intent.Token, OK: true, Goal: "active", EntryID: "r"})
 		case OpConfirm:
 			switch state.c4 {
-			case "admitted":
+			case "admitted", "mismatched":
 				r.appendJournal(`{"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation"}`)
 			case "untagged":
 				r.appendJournal(`{"type":"message","id":"u","parentId":"r","message":{"role":"user"}}`)
 			}
 			if state.c4 != "gated" {
-				send(ControlMessage{Op: OpContinuationStarted, Generation: 1, Token: m.Token})
+				// The run report names the message it carries; "mismatched" names another than the journaled one.
+				entry := map[string]string{"admitted": "c", "untagged": "u", "mismatched": "x"}[state.c4]
+				send(ControlMessage{Op: OpContinuationStarted, Generation: 1, Token: m.Token, EntryID: entry})
 			}
 		}
 	}
@@ -281,6 +283,7 @@ func TestGoalContinuationNeedsTheTaggedNativeTurn(t *testing.T) {
 	}{
 		"admitted":                {fakeState{c4: "admitted"}, ContinuationAdmitted},
 		"untagged":                {fakeState{c4: "untagged"}, ContinuationFailed},
+		"another run's message":   {fakeState{c4: "mismatched"}, ContinuationFailed},
 		"budget gate":             {fakeState{c4: "gated"}, ContinuationGated},
 		"interactive mode is off": {fakeState{c4: "untagged", continuationModes: `["rpc"]`}, ContinuationGated},
 	} {

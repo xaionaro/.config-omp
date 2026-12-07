@@ -68,12 +68,16 @@ interface GoalRestoreIntent {
 	sessionFile: string;
 	sessionId: string;
 	goalId: string;
+	/** The branch leaf the predecessor stopped at. */
+	stoppedLeaf: string;
 }
 
 /** A journal entry as the session manager returns it; only the fields this extension reads. */
 interface JournalEntry {
 	type: string;
 	id: string;
+	parentId?: string;
+	customType?: string;
 	mode?: string;
 	data?: unknown;
 }
@@ -297,6 +301,7 @@ export default function ompHosted(pi: HostedAPI): void {
 		const matches =
 			intent.sessionFile === c.sessionManager.getSessionFile() &&
 			intent.sessionId === c.sessionManager.getSessionId() &&
+			c.sessionManager.getBranch().some((e) => e.id === intent.stoppedLeaf) &&
 			record?.mode === GOAL_PAUSED_MODE &&
 			goalIdOf(record) === intent.goalId &&
 			c.sessionModes !== undefined;
@@ -336,7 +341,11 @@ export default function ompHosted(pi: HostedAPI): void {
 	 */
 	const admit = (w: { token: string }): void => {
 		watching = undefined;
-		send({ op: "continuationStarted", token: w.token });
+		// The message this run carries: the newest tagged goal-continuation entry on the current branch.
+		const tagged = ctx?.sessionManager
+			.getBranch()
+			.findLast((e) => e.type === "custom_message" && e.customType === GOAL_CONTINUATION_TYPE);
+		send({ op: "continuationStarted", token: w.token, entryId: tagged?.id });
 	};
 	const runStarted = (): void => {
 		const w = watching;

@@ -13,6 +13,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/facebookincubator/go-belt/tool/logger"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -74,7 +75,7 @@ func (t *Terminal) Size() *pty.Winsize {
 func (t *Terminal) Open(ptmx *os.File) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if err := pty.InheritSize(t.in, ptmx); err != nil {
+	if err := inheritSize(t.in, ptmx); err != nil {
 		logger.Warnf(context.Background(), "omp-hosted: sizing the session's terminal: %v", err)
 	}
 	// A Seal may have cut a write on this same pty short; writes block normally again.
@@ -89,19 +90,42 @@ func (t *Terminal) Open(ptmx *os.File) {
 // bytes in flight at that moment, and bytes typed while sealed, are discarded.
 //
 // Example: t.Seal() before sampling the goal state for a handoff.
-func (t *Terminal) Seal() {
+func (t *Terminal) Seal() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.target.Store(nil)
 	if t.inflight == nil {
-		return
+		return nil
 	}
+	// Without a deadline the write cannot be cut short: the fence does not hold, and Seal does not wait on it.
 	if err := t.inflight.SetWriteDeadline(time.Unix(1, 0)); err != nil {
-		logger.Warnf(context.Background(), "omp-hosted: cutting the keystroke write short: %v", err)
+		return SealError{Err: err}
 	}
 	for t.inflight != nil {
 		t.cond().Wait()
 	}
+	return nil
+}
+
+// SealError is a seal that could not fence a keystroke write in flight; no cut may rely on it.
+//
+// Example: SealError{Err: os.ErrNoDeadline}.
+type SealError struct {
+	Err error
+}
+
+// Error names the cause.
+//
+// Example: "sealing terminal input: file type does not support deadline".
+func (e SealError) Error() string {
+	return "sealing terminal input: " + e.Err.Error()
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.Is(err, os.ErrNoDeadline).
+func (e SealError) Unwrap() error {
+	return e.Err
 }
 
 // Output is the writer generations print to.
@@ -181,7 +205,7 @@ func (t *Terminal) RelayResize(ctx context.Context) {
 			return
 		case <-winch:
 			if target := t.target.Load(); target != nil {
-				if err := pty.InheritSize(t.in, target); err != nil {
+				if err := inheritSize(t.in, target); err != nil {
 					logger.Warnf(ctx, "omp-hosted: resizing the session's terminal: %v", err)
 				}
 			}
@@ -218,4 +242,30 @@ func (e TerminalModeError) Error() string {
 // Example: errors.Is(err, syscall.ENOTTY).
 func (e TerminalModeError) Unwrap() error {
 	return e.Err
+}
+
+// inheritSize gives ptmx the outer terminal's size through its raw descriptor, leaving the master in the
+// nonblocking, deadline-capable mode File.Fd would switch off.
+//
+// Example: err := inheritSize(t.in, ptmx).
+func inheritSize(
+	in *os.File,
+	ptmx *os.File,
+) error {
+	size, err := pty.GetsizeFull(in)
+	if err != nil {
+		return err
+	}
+	raw, err := ptmx.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ioctlErr error
+	if err := raw.Control(func(fd uintptr) {
+		ioctlErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ,
+			&unix.Winsize{Row: size.Rows, Col: size.Cols, Xpixel: size.X, Ypixel: size.Y})
+	}); err != nil {
+		return err
+	}
+	return ioctlErr
 }

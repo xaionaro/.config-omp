@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creack/pty"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"omp.local/stockbuild"
@@ -58,7 +59,7 @@ func startShell(t *testing.T, script string) *Generation {
 	sh, err := exec.LookPath("sh")
 	require.NoError(t, err)
 	g, err := StartGeneration(context.Background(), GenerationSpec{Number: 1, Stock: bindStock(t, sh), Args: []string{"-c", script}, Leaf: testLeaf(t),
-		RetireGrace: testRetireGrace}, io.Discard)
+		RetireGrace: testRetireGrace, Size: &pty.Winsize{Rows: 24, Cols: 80}}, io.Discard)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = g.Close() })
 	return g

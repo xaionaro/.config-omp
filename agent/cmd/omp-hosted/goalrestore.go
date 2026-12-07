@@ -122,6 +122,8 @@ type GoalRestoreIntent struct {
 	SessionID   string       `json:"sessionId"`
 	GoalID      string       `json:"goalId"`
 	Cut         SealDecision `json:"cut"`
+	// StoppedLeaf is the branch leaf the predecessor stopped at; the successor resumes only on that branch.
+	StoppedLeaf string `json:"stoppedLeaf"`
 }
 
 // NewGoalRestoreIntent makes an intent with a fresh random token.
@@ -261,15 +263,16 @@ func (e JournalReplacedError) Error() string {
 	return strconv.Quote(e.Journal) + " was replaced after placement"
 }
 
-// ContinuationWitnessed reports whether journal holds, after offset, stock's native goal-continuation message on
-// the branch that grows from the resume entry resumeID: a custom_message tagged goal-continuation whose parent chain
-// reaches resumeID.
+// ContinuationWitnessed reports whether journal holds, after offset, the native goal-continuation message messageID
+// on the branch that grows from the resume entry resumeID: that custom_message, tagged goal-continuation, whose
+// parent chain reaches resumeID.
 //
-// Example: ok, err := ContinuationWitnessed(journal, sizeAtStart, resumeID).
+// Example: ok, err := ContinuationWitnessed(journal, sizeAtStart, resumeID, started.EntryID).
 func ContinuationWitnessed(
 	journal string,
 	offset int64,
 	resumeID string,
+	messageID string,
 ) (bool, error) {
 	branch := map[string]struct{}{}
 	return scanAfter(journal, offset, func(e journalEntry) bool {
@@ -282,7 +285,7 @@ func ContinuationWitnessed(
 			return false
 		}
 		branch[e.ID] = struct{}{}
-		return e.Type == customMessageEntry && e.CustomType == goalContinuationType
+		return e.ID == messageID && e.Type == customMessageEntry && e.CustomType == goalContinuationType
 	})
 }
 

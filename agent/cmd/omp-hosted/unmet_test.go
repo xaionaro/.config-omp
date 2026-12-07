@@ -133,8 +133,10 @@ func TestContinuationWitnessNeedsTheTaggedTurnOnTheResumedBranch(t *testing.T) {
 			`{"type":"custom_message","id":"c","parentId":"p","customType":"goal-continuation"}`}, false},
 		"tagged message before the resume": {[]string{
 			`{"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation"}`, resume}, false},
+		"a historical tagged message, not this run's": {[]string{resume,
+			`{"type":"custom_message","id":"old","parentId":"r","customType":"goal-continuation"}`}, false},
 	} {
-		ok, err := ContinuationWitnessed(journalWith(t, tc.lines...), 0, "r")
+		ok, err := ContinuationWitnessed(journalWith(t, tc.lines...), 0, "r", "c")
 		require.NoError(t, err, name)
 		assert.Equal(t, tc.witness, ok, name)
 	}
