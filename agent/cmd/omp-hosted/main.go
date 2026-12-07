@@ -12,9 +12,10 @@
 //	omp-hosted run [omp arguments...]
 //	omp-hosted -h
 //
-// Build (rebuild after any change in this directory):
+// Build (rebuild after any change here or in the sibling modules ../go.work lists; GOFLAGS is cleared because
+// workspace mode refuses -mod=mod):
 //
-//	cd ~/.omp/agent/cmd/omp-hosted && go build -o ~/.local/bin/omp-hosted .
+//	cd ~/.omp/agent/cmd/omp-hosted && GOFLAGS= go build -o ~/.local/bin/omp-hosted .
 //
 // Enroll (opt-in, per shell):
 //

@@ -34,14 +34,7 @@ require (
 	lukechampine.com/blake3 v1.3.0 // indirect
 )
 
-require omp.local/unmetrecord v0.0.0
-
-replace omp.local/unmetrecord => ../unmetrecord
-
 require (
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/godbus/dbus/v5 v5.1.0
-	omp.local/stockbuild v0.0.0
 )
-
-replace omp.local/stockbuild => ../stockbuild

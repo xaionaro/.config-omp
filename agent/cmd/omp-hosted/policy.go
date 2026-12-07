@@ -1,15 +1,16 @@
 package main
 
+import "omp.local/archivepolicy"
+
 // Seal policy: above maintenanceSize every session, goal or not, is cut only at a positively quiet point between
 // turns; a busy session waits, its bound reported unmet, however long that takes. Only a journal at or above
 // ceilingSize may be cut while busy. No elapsed time authorizes a busy cut, so the policy reads no clock.
 
 const (
-	// maintenanceSize is the journal size above which maintenance begins; it equals session-archive's bigLimit, the
-	// bound the user set.
+	// maintenanceSize is the journal size above which maintenance begins: the shared archive bound.
 	//
 	// Example: a 100 MiB journal is in bound, one byte more is not.
-	maintenanceSize = 100 << 20
+	maintenanceSize = archivepolicy.MaxJournalSize
 
 	// ceilingSize is the journal size at which a busy session may be cut: the only mid-turn cut.
 	//

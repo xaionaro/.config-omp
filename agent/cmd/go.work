@@ -1,0 +1,9 @@
+go 1.26.5
+
+use (
+	./archivepolicy
+	./omp-hosted
+	./session-archive
+	./stockbuild
+	./unmetrecord
+)

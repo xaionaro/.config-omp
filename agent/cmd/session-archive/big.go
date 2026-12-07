@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
+	"omp.local/archivepolicy"
 	"omp.local/unmetrecord"
 )
 
@@ -17,7 +18,7 @@ const (
 	// bigLimit is the size above which `big` archives a session file.
 	//
 	// Example: a 150 MiB transcript exceeds bigLimit.
-	bigLimit = 100 << 20
+	bigLimit = archivepolicy.MaxJournalSize
 
 	// activeWindow skips files modified this recently; it matches omp gc's own active-session window.
 	//
