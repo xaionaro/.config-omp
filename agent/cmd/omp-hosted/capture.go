@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/xaionaro-go/observability"
@@ -94,11 +95,15 @@ func (c *capture) finish() error {
 	return errors.Join(c.err, err)
 }
 
-// Bytes returns what was kept; valid after finish.
+// Text returns what was kept as text for display, marked when the stream was cut off at its limit.
 //
-// Example: log(err.Bytes()).
-func (c *capture) Bytes() []byte {
-	return c.data
+// Example: PlaceCommandError{Err: err, Stderr: stderr.Text()}.
+func (c *capture) Text() string {
+	text := strings.TrimSpace(string(c.data))
+	if c.truncated {
+		text += " [truncated]"
+	}
+	return text
 }
 
 // Report returns the stream as one whole report, valid after finish: a stream cut off at the limit is none.

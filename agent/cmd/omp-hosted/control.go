@@ -317,24 +317,11 @@ func (c *Control) read(
 	if err := scanner.Err(); err != nil && !errors.Is(err, net.ErrClosed) {
 		logger.Warnf(ctx, "omp-hosted: control channel: %v", err)
 	}
-	c.mu.Lock()
-	if c.epoch == epoch {
-		c.conn = nil
-	}
-	c.mu.Unlock()
+	c.forget(epoch)
 	select {
 	case c.events <- ControlMessage{Op: OpClosed, Conn: epoch}:
 	case <-ctx.Done():
 	}
-}
-
-// Epoch returns the current connection's epoch; 0 before the first connection.
-//
-// Example: pending.Conn = c.Epoch().
-func (c *Control) Epoch() uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.epoch
 }
 
 // Events delivers the extension's messages.
@@ -398,4 +385,15 @@ type NotConnectedError struct {
 // Example: `no extension connected for "shutdown"`.
 func (e NotConnectedError) Error() string {
 	return "no extension connected for " + strconv.Quote(e.Op.String())
+}
+
+// forget drops the current connection if it is still the one with epoch.
+//
+// Example: c.forget(epoch) once its reader ends.
+func (c *Control) forget(epoch uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch == epoch {
+		c.conn = nil
+	}
 }

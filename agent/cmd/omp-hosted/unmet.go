@@ -3,6 +3,7 @@ package main
 import (
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"omp.local/unmetrecord"
@@ -217,8 +218,13 @@ func (u *UnmetBound) Grow(
 	dir string,
 	v unmetrecord.Version,
 ) error {
-	u.CurrentSize, u.Identity.Version = v.Size, v
-	return u.write(dir)
+	return u.edit(dir, func(r *unmetrecord.Record) {
+		// A committed cold result is its own fact about the file; the host's growth never overwrites it.
+		if strings.HasPrefix(r.Archive, unmetrecord.ColdArchivePrefix) {
+			return
+		}
+		r.CurrentSize, r.Identity.Version = v.Size, v
+	})
 }
 
 // Resolve records an attempt's outcomes; the record resolves only when r proves the bound, and otherwise stays
@@ -229,19 +235,21 @@ func (u *UnmetBound) Resolve(
 	dir string,
 	r Resolution,
 ) error {
-	u.Archive, u.Continuation = r.Archive.String(), string(r.Continuation)
-	if r.Location != "" {
-		u.Location = r.Location
-	}
-	if r.Archive == PlacePlaced {
-		u.CurrentSize = r.Size
-	}
-	u.State, u.Kind = UnmetOutstanding, ""
-	// A resolution kind is a claim: only proof earns it; the archive and continuation facts stay beside it.
-	if r.proves() {
-		u.State, u.Kind = UnmetResolved, r.Kind
-	}
-	return u.write(dir)
+	return u.edit(dir, func(rec *unmetrecord.Record) {
+		// Only this attempt's own facts: its archive and continuation results, and a location or size it observed.
+		rec.Archive, rec.Continuation = r.Archive.String(), string(r.Continuation)
+		if r.Location != "" {
+			rec.Location = r.Location
+		}
+		if r.Archive == PlacePlaced {
+			rec.CurrentSize = r.Size
+		}
+		rec.State, rec.Kind = UnmetOutstanding, ""
+		// A resolution kind is a claim: only proof earns it; the archive and continuation facts stay beside it.
+		if r.proves() {
+			rec.State, rec.Kind = UnmetResolved, r.Kind
+		}
+	})
 }
 
 // SetReason records a changed reason on the same episode; an unchanged one writes nothing.
@@ -254,8 +262,7 @@ func (u *UnmetBound) SetReason(
 	if u.Reason == reason {
 		return false, nil
 	}
-	u.Reason = reason
-	return true, u.write(dir)
+	return true, u.edit(dir, func(r *unmetrecord.Record) { r.Reason = reason })
 }
 
 // Retire ends the watch without a claim about the bound.
@@ -265,15 +272,18 @@ func (u *UnmetBound) Retire(
 	dir string,
 	reason string,
 ) error {
-	u.State, u.Reason = UnmetRetired, reason
-	return u.write(dir)
+	return u.edit(dir, func(r *unmetrecord.Record) { r.State, r.Reason = UnmetRetired, reason })
 }
 
-// write replaces the record under the shared lock, unless the file already holds a newer episode or one the cold
-// owner resolved: the host never overwrites either.
+// edit applies change to the freshly loaded record of this exact episode under the shared lock, and refreshes the
+// handle from it: an operation writes only its own fields, so facts others recorded (a cold result, a location)
+// survive. A replaced or vanished episode is a StaleEpisodeError; a resolved record is never rewritten.
 //
-// Example: err := u.write(dir).
-func (u *UnmetBound) write(dir string) error {
+// Example: err := u.edit(dir, func(r *unmetrecord.Record) { r.Reason = reason }).
+func (u *UnmetBound) edit(
+	dir string,
+	change func(*unmetrecord.Record),
+) error {
 	stale := false
 	err := unmetrecord.Update(dir, u.Identity.Journal, func(cur *unmetrecord.Record) *unmetrecord.Record {
 		switch {
@@ -285,10 +295,9 @@ func (u *UnmetBound) write(dir string) error {
 			// Resolved, by the host or by a committed cold archival: never reopened or rewritten.
 			return nil
 		}
-		next := u.Record
-		if next.Location == "" {
-			next.Location = cur.Location
-		}
+		next := *cur
+		change(&next)
+		u.Record = next
 		return &next
 	})
 	if err == nil && stale {

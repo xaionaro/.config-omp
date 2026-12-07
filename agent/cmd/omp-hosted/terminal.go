@@ -166,18 +166,12 @@ func (t *Terminal) PumpInput(ctx context.Context) {
 //
 // Example: t.deliver(buf[:n]).
 func (t *Terminal) deliver(p []byte) {
-	t.mu.Lock()
-	target := t.target.Load()
-	t.inflight = target
-	t.mu.Unlock()
+	target := t.claim()
 	if target == nil {
 		return
 	}
 	_, err := target.Write(p)
-	t.mu.Lock()
-	t.inflight = nil
-	t.cond().Broadcast()
-	t.mu.Unlock()
+	t.release()
 	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 		logger.Warnf(context.Background(), "omp-hosted: keystrokes not delivered: %v", err)
 	}
@@ -269,4 +263,25 @@ func inheritSize(
 		return err
 	}
 	return ioctlErr
+}
+
+// claim marks the routed pty, if any, as the one a keystroke write is in flight on and returns it.
+//
+// Example: target := t.claim().
+func (t *Terminal) claim() *os.File {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	target := t.target.Load()
+	t.inflight = target
+	return target
+}
+
+// release ends the in-flight keystroke write and wakes a Seal waiting on it.
+//
+// Example: t.release() after the write returns.
+func (t *Terminal) release() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.inflight = nil
+	t.cond().Broadcast()
 }

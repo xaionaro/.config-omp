@@ -5,12 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -111,6 +109,10 @@ type PlaceReport struct {
 	Unchanged bool `json:"unchanged"`
 	// Result is the placed journal's dev:ino:size:mtime-ns.
 	Result string `json:"result"`
+	// Checked is the stopped version the archiver checked, dev:ino:size:mtime-ns; it must be the one asked about.
+	Checked string `json:"checked"`
+	// Outcome is the outcome the report body claims; it must agree with the exit status.
+	Outcome string `json:"outcome"`
 	// Known says a report was read at all: without one nothing is known about the journal.
 	Known bool `json:"-"`
 }
@@ -142,7 +144,8 @@ func ParsePlaceResult(
 		}
 		return PlaceFailed, PlaceReport{}, PlaceReportError{ExitCode: exitCode, Err: err}
 	}
-	report.Known = true
+	// A body that claims another outcome than the exit status is no receipt; what it observed is still shown.
+	report.Known = report.Outcome == outcome.String()
 	return outcome, report, nil
 }
 
@@ -762,7 +765,7 @@ func (m Maintainer) finishHandoff(
 	if !proven && outcome != PlaceConflict {
 		// Nothing positively says where the journal stands: no automatic start on it.
 		m.closeBinding(ctx, sel)
-		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone})
+		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone, Location: report.Backup})
 		m.Term.Notice(manualRecoveryNotice(s.journal, report))
 		return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceUnprovenError{
 			Journal: s.journal, Backup: report.Backup, Cause: placeFailureText(report, err)}}
@@ -771,7 +774,7 @@ func (m Maintainer) finishHandoff(
 	case PlacePlaced:
 	case PlaceConflict:
 		m.closeBinding(ctx, sel)
-		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone})
+		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone, Location: report.Backup})
 		return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceConflictError{Reason: report.Reason}}
 	case PlaceNotCompactable:
 		s.unmet = true
@@ -957,7 +960,7 @@ func (m Maintainer) place(
 	case errors.As(err, &exitErr):
 		outcome, report, parseErr := ParsePlaceResult(stdout.Report(), exitErr.ExitCode())
 		if outcome == PlaceFailed && parseErr == nil {
-			parseErr = PlaceCommandError{Err: err, Stderr: strings.TrimSpace(string(stderr.Bytes()))}
+			parseErr = PlaceCommandError{Err: err, Stderr: stderr.Text()}
 		}
 		return outcome, report, parseErr
 	default:
@@ -983,11 +986,13 @@ func (m Maintainer) restore(
 	sealed ControlMessage,
 	notice string,
 	sel *stockbuild.Binding,
-	anchor fileIdentity,
+	anchor unmetrecord.Version,
 ) (ContinuationOutcome, error) {
 	successor := SuccessorFor(cut)
+	// The full receipted version, checked right before launch; afterwards only the file identity carries on, since
+	// the successor appends.
 	info, err := os.Stat(s.journal)
-	if err == nil && identityOf(info) != anchor {
+	if err == nil && unmetrecord.VersionOf(info) != anchor {
 		err = JournalReplacedError{Journal: s.journal}
 	}
 	if err != nil {
@@ -1428,16 +1433,21 @@ func placementReceipt(
 	journal string,
 	sessionID string,
 	stopped unmetrecord.Version,
-) (fileIdentity, bool) {
+) (unmetrecord.Version, bool) {
 	if !report.Known || report.Path != journal || report.Session != sessionID {
-		return fileIdentity{}, false
+		return unmetrecord.Version{}, false
+	}
+	if checked, err := unmetrecord.ParseVersion(report.Checked); err != nil || checked != stopped {
+		return unmetrecord.Version{}, false
 	}
 	if outcome == PlacePlaced {
-		var dev, ino uint64
-		if _, err := fmt.Sscanf(report.Result, "%d:%d:", &dev, &ino); err != nil || !report.Published {
-			return fileIdentity{}, false
+		// The receipted result must be the file at the path now, exactly.
+		result, err := unmetrecord.ParseVersion(report.Result)
+		if err != nil || !report.Published {
+			return unmetrecord.Version{}, false
 		}
-		return fileIdentity{Dev: dev, Ino: ino}, true
+		info, err := os.Stat(journal)
+		return result, err == nil && unmetrecord.VersionOf(info) == result
 	}
-	return fileIdentity{Dev: stopped.Dev, Ino: stopped.Ino}, report.Unchanged && !report.Published
+	return stopped, report.Unchanged && !report.Published
 }

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -282,6 +283,11 @@ func write(
 	return os.Rename(tmp.Name(), path)
 }
 
+// ColdArchivePrefix begins the archive name of every cold outcome ("cold-moved", "cold-replaced").
+//
+// Example: strings.HasPrefix(r.Archive, ColdArchivePrefix).
+const ColdArchivePrefix = "cold-"
+
 // ColdOutcome is a guarded cold archival that committed for one exact journal version.
 //
 // Example: ColdOutcome{Journal: p, SessionID: "S", Version: v, Archive: "cold-moved", Location: dst, Size: 0}.
@@ -377,4 +383,44 @@ func EpisodeOf(
 		return "", false, ForeignRecordError{Journal: journal, Recorded: r.Identity.Journal}
 	}
 	return r.Episode, true, nil
+}
+
+// String writes v as dev:ino:size:mtime-ns, the form placement receipts carry.
+//
+// Example: Version{Dev: 2049, Ino: 12, Size: 4, ModNs: 5}.String() is "2049:12:4:5".
+func (v Version) String() string {
+	return strconv.FormatUint(v.Dev, 10) + ":" + strconv.FormatUint(v.Ino, 10) + ":" +
+		strconv.FormatInt(v.Size, 10) + ":" + strconv.FormatInt(v.ModNs, 10)
+}
+
+// ParseVersion reads a Version written by String; anything else is a VersionTextError.
+//
+// Example: v, err := ParseVersion("2049:12:4:5").
+func ParseVersion(text string) (Version, error) {
+	parts := strings.Split(text, ":")
+	if len(parts) != 4 {
+		return Version{}, VersionTextError{Text: text}
+	}
+	dev, errDev := strconv.ParseUint(parts[0], 10, 64)
+	ino, errIno := strconv.ParseUint(parts[1], 10, 64)
+	size, errSize := strconv.ParseInt(parts[2], 10, 64)
+	mod, errMod := strconv.ParseInt(parts[3], 10, 64)
+	if errors.Join(errDev, errIno, errSize, errMod) != nil || ino == 0 {
+		return Version{}, VersionTextError{Text: text}
+	}
+	return Version{Dev: dev, Ino: ino, Size: size, ModNs: mod}, nil
+}
+
+// VersionTextError is text that is no dev:ino:size:mtime-ns version.
+//
+// Example: VersionTextError{Text: "12:"}.
+type VersionTextError struct {
+	Text string
+}
+
+// Error quotes the text.
+//
+// Example: `not a file version: "12:"`.
+func (e VersionTextError) Error() string {
+	return "not a file version: " + strconv.Quote(e.Text)
 }

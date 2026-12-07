@@ -89,7 +89,7 @@ func TestRestoreRetiresASuccessorThatNeverReports(t *testing.T) {
 	info, err := os.Stat(r.journal)
 	require.NoError(t, err)
 	_, err = r.m.restore(ctx, r.s, nil, SealNormal, ControlMessage{Draft: "half"}, "", bindStock(t, r.m.Host.Stock),
-		identityOf(info))
+		unmetrecord.VersionOf(info))
 
 	require.Error(t, err)
 	assert.NotSame(t, first, r.s.gen)

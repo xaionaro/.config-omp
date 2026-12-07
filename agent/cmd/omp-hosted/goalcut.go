@@ -276,7 +276,11 @@ func (m Maintainer) recordOutcome(
 	}
 	r.Goal = SuccessorFor(cut) == SuccessorGoalRestore
 	record := s.record
-	if record != nil && (record.Identity.Journal != canonicalJournal(id.Journal) || record.Identity.SessionID != id.SessionID) {
+	// The handle is this episode's only if it names the same predecessor generation, journal and session, and, for a
+	// goal cut, the same goal.
+	if record != nil && (record.Identity.Generation != id.Generation ||
+		record.Identity.Journal != canonicalJournal(id.Journal) || record.Identity.SessionID != id.SessionID ||
+		(r.Goal && record.Identity.GoalID != id.GoalID)) {
 		record = nil
 	}
 	if !r.Goal && record != nil && record.Identity.GoalID != "" {
@@ -340,7 +344,7 @@ func (m Maintainer) placeAfterExit(
 	if err != nil {
 		logger.Warnf(ctx, "omp-hosted: placing %s after exit: %v", s.journal, err)
 	}
-	r := Resolution{Kind: ResolvedRestart, Archive: outcome, Size: report.Size}
+	r := Resolution{Kind: ResolvedRestart, Archive: outcome, Size: report.Size, Location: report.Backup}
 	if s.record == nil {
 		if r.proves() {
 			return
@@ -353,8 +357,6 @@ func (m Maintainer) placeAfterExit(
 			return
 		}
 		s.record = record
-	} else {
-		s.record.Identity.Version = unmetrecord.VersionOf(info)
 	}
 	if err := s.record.Resolve(m.UnmetDir, r); err != nil {
 		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
