@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/signal"
@@ -20,11 +21,6 @@ import (
 // ingress is sealed, typed bytes are read and discarded, never buffered for later, so nothing typed during a handoff
 // can reach a successor as input.
 
-// inputWriteGrace bounds one keystroke write to the pty, and so how long Seal can wait for it.
-//
-// Example: a pasted block the session does not read within 200 ms is dropped.
-const inputWriteGrace = 200 * time.Millisecond
-
 // Terminal is the outer terminal the launcher owns.
 //
 // Example: t, err := OwnTerminal(os.Stdin, os.Stdout); defer t.Restore().
@@ -34,9 +30,10 @@ type Terminal struct {
 	saved *term.State
 	// target is the pty keystrokes go to; nil while ingress is sealed.
 	target atomic.Pointer[os.File]
-	// writing is held while a keystroke write to target is in flight and by Open and Seal, so a returned Seal means
-	// no further byte reaches the sealed pty.
-	writing sync.Mutex
+	// mu guards inflight, the pty a keystroke write is in progress on; Seal waits on done for it to end.
+	mu       sync.Mutex
+	done     *sync.Cond
+	inflight *os.File
 }
 
 // OwnTerminal puts in (a terminal) into raw mode; Restore undoes it.
@@ -75,20 +72,34 @@ func (t *Terminal) Size() *pty.Winsize {
 //
 // Example: t.Open(g.PTY) once the successor is ready.
 func (t *Terminal) Open(ptmx *os.File) {
-	t.writing.Lock()
-	defer t.writing.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	_ = pty.InheritSize(t.in, ptmx)
+	// A Seal may have cut a write on this same pty short; writes block normally again.
+	if err := ptmx.SetWriteDeadline(time.Time{}); err != nil {
+		logger.Warnf(context.Background(), "omp-hosted: clearing the keystroke write deadline: %v", err)
+	}
 	t.target.Store(ptmx)
 }
 
-// Seal stops routing keystrokes and waits for an admitted write to finish, at most inputWriteGrace; bytes typed
-// from now on, and the unsent rest of a write that timed out, are discarded.
+// Seal stops routing keystrokes. A keystroke write still in progress is cut short (its pty gets a past write
+// deadline) and Seal returns once that writer has returned, so no further byte reaches the sealed pty; only the
+// bytes in flight at that moment, and bytes typed while sealed, are discarded.
 //
 // Example: t.Seal() before sampling the goal state for a handoff.
 func (t *Terminal) Seal() {
-	t.writing.Lock()
-	defer t.writing.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.target.Store(nil)
+	if t.inflight == nil {
+		return
+	}
+	if err := t.inflight.SetWriteDeadline(time.Unix(1, 0)); err != nil {
+		logger.Warnf(context.Background(), "omp-hosted: cutting the keystroke write short: %v", err)
+	}
+	for t.inflight != nil {
+		t.cond().Wait()
+	}
 }
 
 // Output is the writer generations print to.
@@ -124,23 +135,35 @@ func (t *Terminal) PumpInput(ctx context.Context) {
 	}
 }
 
-// deliver writes keystrokes to the open pty within inputWriteGrace; a write the pty does not take in time is dropped,
-// never kept for later.
+// deliver writes keystrokes to the open pty, blocking as long as the pty takes to accept them; only Seal cuts it.
 //
 // Example: t.deliver(buf[:n]).
 func (t *Terminal) deliver(p []byte) {
-	t.writing.Lock()
-	defer t.writing.Unlock()
+	t.mu.Lock()
 	target := t.target.Load()
+	t.inflight = target
+	t.mu.Unlock()
 	if target == nil {
 		return
 	}
-	if err := target.SetWriteDeadline(time.Now().Add(inputWriteGrace)); err != nil {
-		logger.Warnf(context.Background(), "omp-hosted: keystroke write deadline: %v", err)
-	}
-	if _, err := target.Write(p); err != nil {
+	_, err := target.Write(p)
+	t.mu.Lock()
+	t.inflight = nil
+	t.cond().Broadcast()
+	t.mu.Unlock()
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 		logger.Warnf(context.Background(), "omp-hosted: keystrokes not delivered: %v", err)
 	}
+}
+
+// cond returns the condition Seal waits on for the in-flight write; call it with mu held.
+//
+// Example: t.cond().Broadcast().
+func (t *Terminal) cond() *sync.Cond {
+	if t.done == nil {
+		t.done = sync.NewCond(&t.mu)
+	}
+	return t.done
 }
 
 // RelayResize forwards every SIGWINCH to the open pty until ctx ends.

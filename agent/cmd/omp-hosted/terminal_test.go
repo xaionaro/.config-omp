@@ -32,7 +32,7 @@ func TestSealFencesAnAdmittedWriteWithoutWaitingOnIt(t *testing.T) {
 	start := time.Now()
 	term.Seal()
 
-	assert.Less(t, time.Since(start), 2*inputWriteGrace, "Seal waits for an admitted write only up to its grace")
+	assert.Less(t, time.Since(start), time.Second, "Seal cuts the admitted write short instead of waiting on it")
 	<-done
 	require.NoError(t, r.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
 	buffered := make([]byte, 2<<20)
@@ -75,4 +75,33 @@ func TestATerminatedHostRetiresItsGenerationOnce(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled, "the termination is reported")
 	assert.True(t, r.termed(), "the generation was retired by its own SIGTERM")
 	assert.Nil(t, r.m.Term.target.Load(), "ingress is sealed")
+}
+
+func TestNormalDeliveryWaitsForASlowReader(t *testing.T) {
+	t.Parallel()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	defer r.Close()
+	defer w.Close()
+	term := &Terminal{}
+	term.target.Store(w)
+	paste := bytes.Repeat([]byte("p"), 1<<20)
+	got := make(chan []byte)
+	go func() {
+		time.Sleep(500 * time.Millisecond) // a busy session that reads nothing for half a second
+		var all []byte
+		buf := make([]byte, 64<<10)
+		for len(all) < len(paste) {
+			n, err := r.Read(buf)
+			all = append(all, buf[:n]...)
+			if err != nil {
+				break
+			}
+		}
+		got <- all
+	}()
+
+	term.deliver(paste)
+
+	assert.Equal(t, len(paste), len(<-got), "every byte reaches a session that reads late")
 }
