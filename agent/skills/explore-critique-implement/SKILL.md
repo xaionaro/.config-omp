@@ -209,7 +209,7 @@ Every ECI role that finds another agent violating an applicable ECI duty, or tak
 Before step 1, complete the first-spawn rule in [Spawn skill routing](#spawn-skill-routing).
 
 1. Explorer ranks tagged, evidence-backed options and required PoC/coding-policy source proposal.
-2. For each iteration that runs Step 2, the current Job owner runs the [selection vote](references/critique.md#selection-vote) or returns bounded re-exploration, and sends material evidence for a live ballot to both voting critics. It sends evidence against the selected design, Fast reports included, at once to one finding critic: an eligible running one, or a fresh one.
+2. For each iteration that runs Step 2, the current Job owner follows the [selection vote](references/critique.md#selection-vote), including its live-evidence rule, or returns bounded re-exploration. It sends evidence against the selected design, Fast reports included, at once to one finding critic: an eligible running one, or a fresh one.
 3. The assigned Implementer Producer applies only the winner and `treatment: now` corrections with causal/proof evidence, then hands off with its checked work committed and its ranges reported.
 Reviewers receive the [iteration's review scope and explicit exclusions](references/review.md). Excluded baseline and later ambient changes stay outside review scope.
 4. The current Job owner dispatches fresh A/B/C critics in parallel for every iteration, with each brief naming its lane as [review](references/review.md) defines it (Critic A coding requirements, Critic B correctness and fidelity, Critic C long-term health), and fresh independent E2E when required; E2E follows [E2E cadence, scope, and timing](#e2e-cadence-scope-and-timing).
