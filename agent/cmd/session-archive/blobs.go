@@ -94,8 +94,9 @@ func blobNameHash(name string) (BlobHash, bool) {
 	return BlobHash(m[1]), true
 }
 
-// blobRefs returns every blob hash referenced by the regular files among entries, each read only while it is still
-// its observed version (openEntry) and streamed in fixed-size chunks. A changed file is a VersionChangedError.
+// blobRefs returns every blob hash referenced by the regular files among entries, each opened only if it is still its
+// observed version at the open (openEntry; the content is not locked, the caller's final comparison catches a later
+// replacement) and streamed in fixed-size chunks. A file changed by the open is a VersionChangedError.
 //
 // Example: refs, err := blobRefs(entries).
 func blobRefs(entries []groupEntry) (map[BlobHash]struct{}, error) {

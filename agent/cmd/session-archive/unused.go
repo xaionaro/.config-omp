@@ -60,14 +60,20 @@ func (a Archiver) archiveUnusedGroup(
 		return nil
 	}
 	n, err := a.preserveBlobs(ctx, entries)
-	if why, err := asChanged(err); err != nil || why != "" {
-		logSkip(ctx, fmt.Sprint(g.Members), why)
+	switch why, err := asChanged(err); {
+	case err != nil:
 		return err
+	case why != "":
+		logSkip(ctx, fmt.Sprint(g.Members), why)
+		return nil
 	}
 	why, err := a.groupBlocker(ctx, g, entries)
-	if err != nil || why != "" {
-		logSkip(ctx, fmt.Sprint(g.Members), why)
+	switch {
+	case err != nil:
 		return err
+	case why != "":
+		logSkip(ctx, fmt.Sprint(g.Members), why)
+		return nil
 	}
 	if a.DryRun {
 		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", g.Members, a.Store.Backup, n)

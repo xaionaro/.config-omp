@@ -32,16 +32,6 @@ const (
 	//
 	// Example: ".x.jsonl.session-archive-123.tmp".
 	candidateSuffix = ".tmp"
-
-	// shrinkBackupMarker is in every omp-shrinker backup name `<transcript>.shrink-<n>.bak`; omp never opens those.
-	//
-	// Example: "x.jsonl.shrink-1764000000.bak".
-	shrinkBackupMarker = ".shrink-"
-
-	// shrinkBackupSuffix ends every omp-shrinker backup name.
-	//
-	// Example: "x.jsonl.shrink-1764000000.bak".
-	shrinkBackupSuffix = ".bak"
 )
 
 // candidatePattern is the one owner of candidate temp names: os.CreateTemp pattern for transcript base, and the
@@ -327,14 +317,14 @@ func (a Archiver) bigLive(
 	t bigTarget,
 	includeAncestry bool,
 ) (Reason, error) {
-	switch class := t.Class.(type) {
-	case transcriptHeader:
+	if _, transcript := t.Class.Transcript(); transcript {
 		return a.groupLive(ctx, t.Entry.Path, includeAncestry)
-	case fileRole:
-		return a.roleLive(ctx, t.Entry.Path, class, includeAncestry)
-	default:
+	}
+	role, ok := t.Class.(fileRole)
+	if !ok {
 		return "", UnknownClassError{Path: t.Entry.Path}
 	}
+	return a.roleLive(ctx, t.Entry.Path, role, includeAncestry)
 }
 
 // roleLive is bigLive for a target without a session header: open descriptors only for a shrink backup, the whole
@@ -418,10 +408,10 @@ func (a Archiver) targetBlocker(
 
 // buildCandidate writes the tail-keep compaction of the observed transcript e into a new temp file beside it, with
 // the original's permission bits, fsynced; it keeps its creation mtime until publish so the stale sweep's age test
-// protects it. The transcript is read only while it is still its observed version (openEntry), else a
-// VersionChangedError. A structure that cannot be cut is a rejection value, never an error; every I/O failure, a
-// failed close or temp removal included, is an error. On any rejection or error the temp file is removed and ""
-// returned.
+// protects it. The transcript is opened only if it is still its observed version at the open (openEntry), else a
+// VersionChangedError; the content is not locked, and publish compares the version again before placement. A
+// structure that cannot be cut is a rejection value, never an error; every I/O failure, a failed close or temp
+// removal included, is an error. On any rejection or error the temp file is removed and "" returned.
 //
 // Example: candidate, rejection, err := buildCandidate(t.Entry).
 func buildCandidate(e groupEntry) (string, Reason, error) {
