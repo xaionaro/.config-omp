@@ -47,7 +47,7 @@ Achieve all applicable goals; this order governs conflicts, scheduling, and incr
 - Simplify through understanding, never by dropping behavior, contracts, or handled cases just to look simpler.
 - When redesigning, choose the better behavior over existing behavior. Keep existing behavior only for a concrete current reason you state, such as a requirement or the contract of a consumer we do not own. That it exists, or that our own code or data uses it, is not a reason.
 - Delete code whose only reason is history, such as compatibility branches, aliases, old-format readers, version shims, or paths kept for old callers, and add none. Break the old form instead: in the same change, migrate every caller, doc, and test we own. Read only the current format and reject any other with an error.
-- Convert persisted data only with a separate migration tool. It may live in the same repository. Main code never imports, runs, or detects it. Run it once in the window that deploys the new format, verify the result, then delete it.
+- Convert persisted data only with a migration tool. Main code never imports, runs, or detects it. Run it once in the window that deploys the new format, verify the result, then delete it.
 
 ### Organization and names
 

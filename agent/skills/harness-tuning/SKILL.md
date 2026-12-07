@@ -54,7 +54,7 @@ Bad → good:
 
 ## Targets
 
-No fixed word budget. The target is marginal value per word: every rule, every example, every sentence must change reader behavior. A 3000-word skill that eliminates repeated failures earns its length; a 200-word skill with filler does not.
+No fixed word budget. The target is marginal value per word: every rule, every example, every sentence must change reader behavior. Omit text that only restates an established reader default, including defaults restored by removing a rule. Keep such a restatement only when evidence shows readers miss the default in that context. A 3000-word skill that eliminates repeated failures earns its length; a 200-word skill with filler does not.
 
 Test: 20%+ word reduction with same rules = better version.
 
