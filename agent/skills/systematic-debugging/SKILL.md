@@ -7,11 +7,7 @@ description: Use when encountering any bug, test failure, or unexpected behavior
 
 ## Overview
 
-Random fixes waste time and create new bugs. Quick patches mask underlying issues.
-
 **Core principle:** ALWAYS find root cause before attempting fixes. Symptom fixes are failure.
-
-**Violating the letter of this process is violating the spirit of debugging.**
 
 ## The Iron Law
 
@@ -19,7 +15,7 @@ Random fixes waste time and create new bugs. Quick patches mask underlying issue
 NO FIXES WITHOUT ROOT CAUSE INVESTIGATION FIRST
 ```
 
-If you haven't completed Phase 1, you cannot propose fixes.
+If you haven't completed Phase 1, you cannot propose fixes. Established local defect with clear cause and repair: use debugging-discipline's direct-fix path.
 
 ## When to Use
 
@@ -37,11 +33,6 @@ Use for ANY technical issue:
 - You've already tried multiple fixes
 - Previous fix didn't work
 - You don't fully understand the issue
-
-**Don't skip when:**
-- Issue seems simple (simple bugs have root causes too)
-- You're in a hurry (rushing guarantees rework)
-- Manager wants it fixed NOW (systematic is faster than thrashing)
 
 ## The Four Phases
 
@@ -164,7 +155,7 @@ You MUST complete each phase before proceeding to the next.
 4. **When You Don't Know**
    - Say "I don't understand X"
    - Don't pretend to know
-   - Ask for help
+   - Route to your owner
    - Research more
 
 ### Phase 4: Implementation
@@ -177,12 +168,7 @@ Batch the fixes for several diagnosed bugs under test-driven-development's [Batc
 
 **Other work:**
 
-1. **Create Failing Test Case**
-   - Simplest possible reproduction
-   - Automated test if possible
-   - One-off test script if no framework
-   - MUST have before fixing
-   - Use the `test-driven-development` skill for writing proper failing tests
+1. **Create a failing repro before fixing:** automated test, one-off script, or direct before/after run (testing-discipline Discriminating proof)
 
 2. **Implement Single Fix**
    - Address the root cause identified
@@ -216,7 +202,7 @@ Batch the fixes for several diagnosed bugs under test-driven-development's [Batc
    - Are we "sticking with it through sheer inertia"?
    - Should we refactor architecture vs. continue fixing symptoms?
 
-   **Discuss with your human partner before attempting more fixes**
+   **Route to your owner before attempting more fixes**
 
    This is NOT a failed hypothesis - this is a wrong architecture.
 
@@ -237,7 +223,7 @@ If you catch yourself thinking:
 
 **ALL of these mean: STOP. Return to Phase 1.** Under Phase 4's ECI entry, missing faithful evidence triggers this, not evidence gathered by hand.
 
-**If 3+ fixes failed:** Question the architecture (see Phase 4.5)
+**If 3+ fixes failed:** Question the architecture (Phase 4, step 5)
 
 ## your human partner's Signals You're Doing It Wrong
 
@@ -257,7 +243,7 @@ If you catch yourself thinking:
 | "Issue is simple, don't need process" | Simple issues have root causes too. Process is fast for simple bugs. |
 | "Emergency, no time for process" | Systematic debugging is FASTER than guess-and-check thrashing. |
 | "Just try this first, then investigate" | First fix sets the pattern. Do it right from the start. |
-| "I'll write test after confirming fix works" | Untested fixes don't stick. Test first proves it. Under Phase 4's ECI entry, a faithful direct before/after repro proves it too. |
+| "I'll write test after confirming fix works" | Untested fixes don't stick. Test first proves it. A faithful direct before/after repro proves it too. |
 | "Multiple fixes at once saves time" | Bundling guesses makes their effects hard to isolate. Under [ECI Phase 4](#phase-4-implementation), batch independently diagnosed fixes and keep each fix’s causal evidence attributable. |
 | "Reference too long, I'll adapt the pattern" | Partial understanding guarantees bugs. Read it completely. |
 | "I see the problem, let me fix it" | Seeing symptoms ≠ understanding root cause. |
@@ -281,8 +267,6 @@ If systematic investigation reveals issue is truly environmental, timing-depende
 3. Implement appropriate handling (retry, timeout, error message)
 4. Add monitoring/logging for future investigation
 
-**But:** 95% of "no root cause" cases are incomplete investigation.
-
 ## Supporting Techniques
 
 These techniques are part of systematic debugging and available in this directory:
@@ -294,11 +278,3 @@ These techniques are part of systematic debugging and available in this director
 **Related skills:**
 - **test-driven-development** - For creating failing test case (Phase 4, Step 1)
 - **verification-before-completion** - Verify fix worked before claiming success
-
-## Real-World Impact
-
-From debugging sessions:
-- Systematic approach: 15-30 minutes to fix
-- Random fixes approach: 2-3 hours of thrashing
-- First-time fix rate: 95% vs 40%
-- New bugs introduced: Near zero vs common

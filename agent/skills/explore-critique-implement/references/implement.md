@@ -6,7 +6,6 @@ Follow the [shared-tree priority](fast-path.md#shared-tree-and-eci-priority) and
 
 Apply [main ECI quality responsibility](fast-path.md#main-eci-quality-responsibility): bring retained Fast code to the selected winner's quality standard; retain qualifying code and revise or replace deficient parts within that winner.
 
-Follow the normative [post-Fast completion sequence](fast-path.md#post-fast-completion).
 For post-Fast completion, validate retained code and make justified repairs under the new winner. An unchanged winner needs checks, not a redundant edit or empty commit.
 
 Read the Step 2 critic's full output as the authoritative winner, disposition, and treatment; a summary does not replace it. After a Step 4 round without a finding critic, read each CONDITIONAL routed to you in its reviewer's full report; [Step 4](../SKILL.md#step-handoffs) gives it `treatment: now`. When a fix direction changes a rule, apply that change at every site that states the rule. Implement only findings routed as `treatment: now`: fix each routed finding and implement routed `revise`/`replace` changes. Provide evidence, not implementation, for other dispositions. Also apply the TODO rule in [Main ECI quality responsibility](fast-path.md#main-eci-quality-responsibility) to each already-discovered, unfixed lower-priority code issue in this assignment. For an unadmitted separate-outcome issue, keep it post-ECI; make only the TODO change that rule permits, and do not investigate or repair it. Include any TODO change in ordinary current-diff review. Do not otherwise implement an unadmitted separate-outcome concern, deadline-driven cleanup, or `ignored-contradictory` directive. Report a material scope or coding-policy conflict before the next affected write; keep unaffected bounded work moving.
@@ -43,4 +42,4 @@ Once a batch passes, hand off each of its assignments' committed scope and focus
 
 For debugging, debugging-discipline governs repro/hypothesis/RCA; do not claim root cause merely because a patch reduces frequency. Continue E2E under [Prod-code focus](../../../eci-binding-contract.md#prod-code-focus); do not substitute proxy evidence for a required real path.
 
-Do not declare the outcome accepted/complete, publish a manifest, or tear down ECI. The current Job owner assigns independent Step 4 review; the Supervisor retains acceptance.
+Leave acceptance, manifests, and ECI teardown to the Supervisor; the current Job owner assigns independent Step 4 review.

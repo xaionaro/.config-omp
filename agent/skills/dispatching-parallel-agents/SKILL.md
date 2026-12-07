@@ -95,45 +95,7 @@ References
 """,
 )
 
-batch_completion = task(
-    agent="task",
-    task="""Role label: batch-completion
-
-Fix the failures in src/agents/batch-completion-behavior.test.ts [Ref 1].
-
-Scope: follow [Ref 2].
-
-Stop-hook boundary: follow [Ref 3].
-
-Return: follow [Ref 4].
-
-References
-1. User request (this session): "[the user's words asking for these fixes]"
-2. Delegator decision, recorded here: "- Read only the batch completion test and implementation paths needed for this failure." / "- Keep changes focused on batch completion behavior." / "- Do not modify abort or tool approval race tests." Granted by ~/.omp/agent/skills/dispatching-parallel-agents/SKILL.md ### 2. Create Focused Agent Tasks: "- **Specific scope:** One test file or subsystem" / "- **Constraints:** Don't change other code"
-3. ~/.omp/agent/skills/dispatching-parallel-agents/SKILL.md ### 2. Create Focused Agent Tasks: "- **Stop-hook handling:** Follow any Stop-hook prompt in that session, including required proof/checklist files. Resolve what keeps work stuck within assigned scope. Report to the orchestrator only when recovery needs out-of-scope changes, unrelated user work, credentials, or approval. Include in that report the proof the Stuck work rule in `~/.omp/agent/RULES.md` requires for any stuck claim."
-4. Delegator decision, recorded here: "Return: root cause, changed files, verification run, and remaining risk." Granted by ~/.omp/agent/skills/dispatching-parallel-agents/SKILL.md ### 2. Create Focused Agent Tasks: "- **Expected output:** Summary of what you found and fixed"
-""",
-)
-
-tool_approval_races = task(
-    agent="task",
-    task="""Role label: tool-approval-races
-
-Fix the failures in src/agents/tool-approval-race-conditions.test.ts [Ref 1].
-
-Scope: follow [Ref 2].
-
-Stop-hook boundary: follow [Ref 3].
-
-Return: follow [Ref 4].
-
-References
-1. User request (this session): "[the user's words asking for these fixes]"
-2. Delegator decision, recorded here: "- Read only the tool approval race test and implementation paths needed for this failure." / "- Keep changes focused on approval timing behavior." / "- Do not modify abort or batch completion tests." Granted by ~/.omp/agent/skills/dispatching-parallel-agents/SKILL.md ### 2. Create Focused Agent Tasks: "- **Specific scope:** One test file or subsystem" / "- **Constraints:** Don't change other code"
-3. ~/.omp/agent/skills/dispatching-parallel-agents/SKILL.md ### 2. Create Focused Agent Tasks: "- **Stop-hook handling:** Follow any Stop-hook prompt in that session, including required proof/checklist files. Resolve what keeps work stuck within assigned scope. Report to the orchestrator only when recovery needs out-of-scope changes, unrelated user work, credentials, or approval. Include in that report the proof the Stuck work rule in `~/.omp/agent/RULES.md` requires for any stuck claim."
-4. Delegator decision, recorded here: "Return: root cause, changed files, verification run, and remaining risk." Granted by ~/.omp/agent/skills/dispatching-parallel-agents/SKILL.md ### 2. Create Focused Agent Tasks: "- **Expected output:** Summary of what you found and fixed"
-""",
-)
+# Repeat for batch-completion and tool-approval-races, each with its own scope entry.
 
 # Print the roster immediately after spawn using the returned runtime names:
 # agent-tool-abort: <runtime name> [worker]
@@ -149,7 +111,7 @@ When agents return:
 - Read each summary
 - Review every changed line before accepting it
 - Verify fixes don't conflict
-- Run full test suite
+- Run the testing-discipline checks that cover all changed code
 - Integrate all changes only after review
 
 ## Agent Prompt Structure
@@ -200,13 +162,6 @@ References
 **❌ Vague output:** "Fix it" - you don't know what changed
 **✅ Specific:** "Return summary of root cause and changes"
 
-## When NOT to Use
-
-**Related failures:** Fixing one might fix others - investigate together first
-**Need full context:** Understanding requires seeing entire system
-**Exploratory debugging:** You don't know what's broken yet
-**Shared state:** Agents would interfere (editing same files, using same resources)
-
 ## Real Example from Session
 
 **Scenario:** 6 test failures across 3 files after major refactoring
@@ -239,30 +194,14 @@ wait
 - Agent 2: Fixed event structure bug (threadId in wrong place)
 - Agent 3: Added wait for async tool execution to complete
 
-**Integration:** All fixes independent, no conflicts, full suite green
+**Integration:** All fixes independent, no conflicts, checks green
 
 **Time saved:** 3 problems solved in parallel vs sequentially
-
-## Key Benefits
-
-1. **Parallelization** - Multiple investigations happen simultaneously
-2. **Focus** - Each agent has narrow scope, less context to track
-3. **Independence** - Agents don't interfere with each other
-4. **Speed** - 3 problems solved in time of 1
 
 ## Verification
 
 After agents return:
 1. **Review each summary** - Understand what changed
 2. **Check for conflicts** - Did agents edit same code?
-3. **Run full suite** - Verify all fixes work together
+3. **Run the checks** - testing-discipline checks covering all changed code, together
 4. **Spot check** - Agents can make systematic errors
-
-## Real-World Impact
-
-From debugging session (2025-10-03):
-- 6 failures across 3 files
-- 3 agents dispatched in parallel
-- All investigations completed concurrently
-- All fixes integrated successfully
-- Zero conflicts between agent changes

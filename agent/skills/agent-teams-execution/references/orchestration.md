@@ -6,7 +6,7 @@ Coordinator/lead only. Load shared coordinator runtime first. ATE coordinates re
 
 Create/update `ate_active` before the first spawn and at each phase transition. Keep validated lineage, lane/assignment binding, ownership, and the project-understanding ledger current. An ATE marker remains through nested ECI work; only explicit shutdown, switch, cancellation, withdrawal, or root-scope replacement closes it. Apply [ECI fast path](../../explore-critique-implement/references/fast-path.md) within nested ECI tasks. Apply pause and stop recovery only on their predicates.
 
-Use stable reusable producers, fresh special design/review roles, fresh blind critics, and disjoint ownership except under the linked nested-ECI rule. Lead validates prompt artifacts, scope, skills, bindings, stop conditions, and evidence forwarding before a provider call. Status uses role trees and fills `Lane requirement context` under `writing-status-reports`. Timeout or silence never authorizes a retry, re-spawn, or shutdown.
+Use stable reusable producers, fresh special design/review roles, fresh blind critics, and disjoint ownership except under the linked nested-ECI rule. Lead validates prompt artifacts, scope, skills, bindings, stop conditions, and evidence forwarding before a provider call. Status uses role trees and fills `Lane requirement context` under `writing-status-reports`.
 
 ## Teardown and explicit closure
 
@@ -38,7 +38,7 @@ Use SWR only after normal handling fails or an approved limit is reached. Accept
 
 Test/spec admission precedes durable test work. Before QA, complete the required integrated proof, review, repairs, and rerun of applicable proof. QA applies each criterion with direct-versus-proxy evidence and reports defects to the matching owner.
 
-QA approval is a verdict, not mission closure. Report its evidence to the user and wait for explicit lifecycle closure; preserve active teammates and unfinished work until that event.
+QA approval is a verdict, not mission closure. Report its evidence to the user and wait for explicit lifecycle closure.
 
 ## State, recovery, and enforcement
 
@@ -48,7 +48,6 @@ Staleness starts only after 30 minutes without assignment, output, owned file/Gi
 
 ## Coordination red flags
 
-- Coordinator/lead performs a producer or reviewer role instead of delegating it.
 - A phase, marker, or user-facing closure bypasses required evidence.
 - A required review, proof, or QA finding is relabeled as optional work.
 - A cap, timeout, or local stuck work ends the mission while an internal route remains.

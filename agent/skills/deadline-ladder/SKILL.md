@@ -9,7 +9,7 @@ Run two tracks: the right fix and the quickest-to-build reliable fallback.
 
 ## Rule
 
-Never bet the deadline on the clean solution alone.
+Hold a fallback rung alongside the clean solution.
 
 Quality can wait. Reliability cannot.
 
@@ -34,7 +34,7 @@ If several components, hypotheses, tests, logs, or commands could matter, check 
 | Track | Job | Constraint |
 | --- | --- | --- |
 | Durable | Correct long-term shape | No corner-cutting hidden as design |
-| Fallback | Working answer before the deadline | Implementation speed first; reliability non-negotiable |
+| Fallback | Working answer before the deadline | Implementation speed first; reliability required |
 
 ## Floor Rule
 
@@ -49,7 +49,6 @@ Every cleanup, replacement, or merge must preserve a working state. If an improv
 - Isolate hacks behind narrow interfaces, flags, scripts, or adapters.
 - Name debt plainly in code, tickets, or handoff notes.
 - Prefer reversible shortcuts.
-- Do not disguise fallback code as durable architecture.
 
 ## Improvement Loop
 
@@ -57,7 +56,7 @@ Every cleanup, replacement, or merge must preserve a working state. If an improv
 working fallback -> verify -> improve one slice -> verify -> repeat
 ```
 
-The fallback is not a parking lot. It is the first rung of the durable solution.
+The fallback is the first rung of the durable solution, not a parking lot.
 
 ## Red Flags
 

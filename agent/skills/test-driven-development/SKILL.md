@@ -13,15 +13,13 @@ Write the tests first. Write minimal code to pass them. Then watch each test fai
 
 **ECI main-path work:** the Producer's [batch procedure](../explore-critique-implement/references/implement.md#test-and-debugging-discipline) decides. For ECI main-path work, apply TDD to the new or changed tests selected as proof and the behavior they prove. Generic instructions below do not expand that selection. In a mixed batch, write only those selected new or changed tests before implementing the whole part. Running a pre-existing suite or a direct run needs no new test first. Leaves close with the ECI build check in [Batch Order](#batch-order). A new or changed test first needed because the whole-part or combined proof proved unfaithful is the one exception to the Iron Law: keep sound product code, validate that test under [Verify RED](#verify-red---watch-it-fail) and [Verify GREEN](#verify-green---watch-it-pass), then rerun the whole chosen proof. It never permits postponing initially selected tests, or implementing before an unresolved diagnosis. For ECI main-path work, this entry and the linked batch procedure govern wherever other instructions in this skill conflict. The other-work instructions remain unchanged.
 
-**Violating the letter of the rules is violating the spirit of the rules.**
-
 ## Batch Order
 
 Write the tests for all pending work in your batch, then implement it. Close each implementation leaf or plan task by confirming that its changed code builds. Its implementer may also lint that code and run tests for at most 5 seconds per run. Hold every longer test run until the whole batch is implemented, then run each new test without its code ([Verify RED](#verify-red---watch-it-fail)), then all of them ([Verify GREEN](#verify-green---watch-it-pass)). A bug's diagnosis, such as its reproduction, may run earlier.
 
 Confirm the build by compiling or type-checking the changed code and its tests without running any test, such as `go test -run '^$' ./...`, `cargo test --no-run`, `tsc --noEmit`, or the language's equivalent. Run this check even when a lint or test run passes. Skip it for a prose-only change. Until the code that new tests reference exists, as in a tests-only task or leaf, report each check's observed result, name each failure that only that later code removes, and fix every other failure.
 
-**ECI build check:** At implementation-leaf close, compile or type-check the changed code without running tests; skip prose-only changes. Use a fitting production target for changed production code. For changed test-only code, use the narrowest compile or type-check that includes that code and its necessary dependencies (for example, `go test -c -o <scratch-output> ./tally`). Do not require unrelated test targets. If a planned later leaf supplies code that the tests refer to, report the observed result under the missing-reference rule above. In a mixed leaf, run both checks; neither substitutes for changed code it excludes, and unchanged test targets never join the production build. A production build cannot certify unchecked test code; selected tests are still proved later in the chosen proof.
+**ECI build check:** At implementation-leaf close, compile or type-check the changed code without running tests. Use a fitting production target for changed production code. For changed test-only code, use the narrowest compile or type-check that includes that code and its necessary dependencies (for example, `go test -c -o <scratch-output> ./tally`). Do not require unrelated test targets. If a planned later leaf supplies code that the tests refer to, report the observed result under the missing-reference rule above. In a mixed leaf, run both checks; neither substitutes for changed code it excludes, and unchanged test targets never join the production build. A production build cannot certify unchecked test code; selected tests are still proved later in the chosen proof.
 
 | Work | Batch |
 | --- | --- |
@@ -42,12 +40,10 @@ Confirm the build by compiling or type-checking the changed code and its tests w
 - Refactoring
 - Behavior changes
 
-**Exceptions (ask your human partner):**
+**Exceptions (only with user approval, routed under User questions in `~/.omp/agent/RULES.md`):**
 - Throwaway prototypes
 - Generated code
 - Configuration files
-
-Thinking "skip TDD just this once"? Stop. That's rationalization.
 
 ## The Iron Law
 
@@ -233,56 +229,6 @@ Next batch: failing tests for the next pending work.
 | **Clear** | Name describes behavior | `test('test1')` |
 | **Shows intent** | Demonstrates desired API | Obscures what code should do |
 
-## Why Order Matters
-
-**"I'll write tests after to verify it works"**
-
-Tests written after code pass immediately. Passing immediately proves nothing:
-- Might test wrong thing
-- Might test implementation, not behavior
-- Might miss edge cases you forgot
-- You never saw it catch the bug
-
-Verify RED shows each test fail without the code, proving it actually tests something.
-
-**"I already manually tested all the edge cases"**
-
-Manual testing is ad-hoc. You think you tested everything but:
-- No record of what you tested
-- Can't re-run when code changes
-- Easy to forget cases under pressure
-- "It worked when I tried it" ≠ comprehensive
-
-Automated tests are systematic. They run the same way every time.
-
-**"Deleting X hours of work is wasteful"**
-
-Sunk cost fallacy. The time is already gone. Your choice now:
-- Delete and rewrite with TDD (X more hours, high confidence)
-- Keep it and add tests after (30 min, low confidence, likely bugs)
-
-The "waste" is keeping code you can't trust. Working code without real tests is technical debt.
-
-**"TDD is dogmatic, being pragmatic means adapting"**
-
-TDD IS pragmatic:
-- Finds bugs before commit (faster than debugging after)
-- Prevents regressions (tests catch breaks immediately)
-- Documents behavior (tests show how to use code)
-- Enables refactoring (change freely, tests catch breaks)
-
-"Pragmatic" shortcuts = debugging in production = slower.
-
-**"Tests after achieve the same goals - it's spirit not ritual"**
-
-No. Tests-after answer "What does this do?" Tests-first answer "What should this do?"
-
-Tests-after are biased by your implementation. You test what you built, not what's required. You verify remembered edge cases, not discovered ones.
-
-Tests-first force edge case discovery before implementing. Tests-after verify you remembered everything (you didn't).
-
-30 minutes of tests after ≠ TDD. You get coverage, lose proof tests work.
-
 ## Common Rationalizations
 
 | Excuse | Reality |
@@ -297,7 +243,7 @@ Tests-first force edge case discovery before implementing. Tests-after verify yo
 | "Test hard = design unclear" | Listen to test. Hard to test = hard to use. |
 | "TDD will slow me down" | TDD faster than debugging. Pragmatic = test-first. |
 | "Manual test faster" | Manual doesn't prove edge cases. You'll re-test every change. |
-| "Existing code has no tests" | You're improving it. Add tests for existing code. |
+| "Existing code has no tests" | You're improving it. Add tests for the behavior you change. |
 
 ## Red Flags - STOP and Start Over
 
@@ -311,12 +257,7 @@ Tests-first force edge case discovery before implementing. Tests-after verify yo
 - Can't explain why test failed
 - Tests added "later"
 - Rationalizing "just this once"
-- "I already manually tested it"
-- "Tests after achieve the same purpose"
 - "It's about spirit not ritual"
-- "Keep as reference" or "adapt existing code"
-- "Already spent X hours, deleting is wasteful"
-- "TDD is dogmatic, I'm being pragmatic"
 - "This is different because..."
 
 **All of these mean: Delete code. Start over with TDD.**
@@ -368,7 +309,7 @@ Confirm that the chosen proof covers every required behavior and relevant regres
 
 ### Other work following this skill
 
-- [ ] Every new function/method has a test
+- [ ] Every new behavior has a test
 - [ ] Watched each test fail without its code
 - [ ] Each test failed for expected reason (feature missing, not typo)
 - [ ] Wrote minimal code to pass each test
@@ -383,7 +324,7 @@ Can't check all boxes? You skipped TDD. Start over.
 
 | Problem | Solution |
 |---------|----------|
-| Don't know how to test | Write wished-for API. Write assertion first. Ask your human partner. |
+| Don't know how to test | Write wished-for API. Write assertion first. Your owner decides. |
 | Test too complicated | Design too complicated. Simplify interface. |
 | Must mock everything | Code too coupled. Use dependency injection. |
 | Test setup huge | Extract helpers. Still complex? Simplify design. |
@@ -392,7 +333,7 @@ Can't check all boxes? You skipped TDD. Start over.
 
 Bug found? Write failing test reproducing it. Follow TDD cycle. Test proves fix and prevents regression.
 
-Never fix bugs without a test.
+Prove each bug fix with discriminating evidence (testing-discipline); prefer a failing test where automation pays.
 
 ## Testing Anti-Patterns
 
@@ -400,12 +341,3 @@ When adding mocks or test utilities, read @testing-anti-patterns.md to avoid com
 - Testing mock behavior instead of real behavior
 - Adding test-only methods to production classes
 - Mocking without understanding dependencies
-
-## Final Rule
-
-```
-Production code → test written first and failed without it
-Otherwise → not TDD
-```
-
-No exceptions without your human partner's permission.

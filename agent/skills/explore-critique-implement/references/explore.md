@@ -1,27 +1,22 @@
 # ECI Step 1 — Explore
 
-Explorer-only. Treat each assignment as fresh: reread every referenced target and do not trust prior-turn summaries.
+Explorer-only. Treat each assignment as fresh: reread every referenced target instead of trusting prior-turn summaries.
 
 Consume Fast owner discoveries under [evidence can reopen design](fast-path.md#evidence-can-reopen-design); independently check them against current sources when developing options.
 
 Apply [main ECI quality responsibility](fast-path.md#main-eci-quality-responsibility): derive options from original requirements and quality needs; existing Fast code does not restrict exploration to its design.
 
-Follow the normative [post-Fast completion sequence](fast-path.md#post-fast-completion).
 For post-Fast completion, begin a new exploration after Fast has finished and its write-capable tools have stopped. Reread final shared scoped code and relevant context; an earlier exploration does not satisfy this assignment.
 
-The packet must supply the current iteration, exact problem, original requirements, validated lane/assignment/full chain, related paths, prior attempts/gate findings, governed-scope coding-policy source facts, and a bounded word cap. Reject an untraceable material option presented as current scope; reconcile missing lineage alongside known work.
-
 Return ranked options. Each states what changes, why, where, cost, tradeoffs, relevant facts with T1–T5 tags, and the needed Coding-policy Brief/Tool route/No-source proposal for any governed scope. Each option's cost includes a full execution-time forecast built under [Work estimates](../../../eci-binding-contract.md#work-estimates), covering implementation through acceptance. Shape each option's plan, proof, and forecast under applicable ECI rules, including the [iteration rule](../SKILL.md#iteration-rule) and [E2E cadence](../SKILL.md#e2e-cadence-scope-and-timing). Do not offer a violating plan as viable. Do not make admission or author authoritative design.
-
-For an unproven core mechanism, attach a minimal isolated PoC that exercises one real input and reports observable behavior. Strip production polish and do not reuse the PoC before final-scope admission. A known/codebase-shipped/documented mechanism may instead state its evidence.
 
 If a bug is assigned, load debugging-discipline and apply its direct-fix or uncertain-case RCA path: establish incorrect local behavior and assess the repair rationale; develop falsifiable repro/RCA evidence and regression status when local behavior, cause, or repair is uncertain. Return facts/options rather than a production fix.
 
 ## Required assignment packet
 
-The coordinator gives the exact problem for this iteration in full context; active user requirement IDs; register/state version; immutable lane and mutable assignment; complete path/edge evidence; derivation reason; admission binding; expanded requirement chain; existing related paths to reread; and all prior attempts, gate findings, changed files, and rejected reasons verbatim where applicable. Reject a proposed new material outcome that does not reach an active user requirement; reconcile missing lineage alongside known work.
+The coordinator gives the exact problem for this iteration in full context; active user requirement IDs; register/state version; immutable lane and mutable assignment; complete path/edge evidence; derivation reason; admission binding; expanded requirement chain; existing related paths to reread; all prior attempts, gate findings, changed files, and rejected reasons verbatim where applicable; and a bounded word cap. Reject a proposed new material outcome that does not reach an active user requirement; reconcile missing lineage alongside known work.
 
-Trace each material option as `exact user source → faithful requested outcome → bounded scope`. A repair needed to meet or prove that outcome stays in the lane and is not a new direct requirement. Return a concern whose remedy serves an unadmitted separate outcome only as a tagged observation or follow-up suggestion; do not turn it into an option or lane. Known in-scope work never awaits stale lineage reconciliation.
+Trace each material option as `exact user source → faithful requested outcome → bounded scope`. A repair needed to meet or prove that outcome stays in the lane and is not a new direct requirement. Return a concern whose remedy serves an unadmitted separate outcome only as a tagged observation or follow-up suggestion; do not turn it into an option or lane.
 
 For each option return `{what, why, where it applies, cost, tradeoffs}` and distinguish fact from inference with the required claim tag. State what is proven in the codebase/documented vendor behavior versus what requires a PoC. Do not treat an assumption, training recall, or an unverified URL as T1. Keep the bounded report focused on this iteration; do not smuggle unrelated future work into an option.
 

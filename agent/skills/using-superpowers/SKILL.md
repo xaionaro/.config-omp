@@ -9,7 +9,7 @@ If you were dispatched as a subagent to execute a specific task, skip this skill
 
 ## Core Rule
 
-Load named skills and clearly matching skills before acting. Do not load marginal skills just to check. Higher-priority omp instructions control skill usage.
+Load named skills and clearly matching skills before acting. Do not load marginal skills just to check.
 
 ## Instruction Priority
 
@@ -35,7 +35,6 @@ digraph skill_flow {
     "Invoke brainstorming skill" [shape=box];
     "Does a listed skill clearly apply?" [shape=diamond];
     "Invoke skill loader" [shape=box];
-    "Announce: 'Using [skill] to [purpose]'" [shape=box];
     "Has checklist?" [shape=diamond];
     "Create todo per item" [shape=box];
     "Follow skill exactly" [shape=box];
@@ -49,8 +48,7 @@ digraph skill_flow {
     "User message received" -> "Does a listed skill clearly apply?";
     "Does a listed skill clearly apply?" -> "Invoke skill loader" [label="yes"];
     "Does a listed skill clearly apply?" -> "Respond (including clarifications)" [label="no"];
-    "Invoke skill loader" -> "Announce: 'Using [skill] to [purpose]'";
-    "Announce: 'Using [skill] to [purpose]'" -> "Has checklist?";
+    "Invoke skill loader" -> "Has checklist?";
     "Has checklist?" -> "Create todo per item" [label="yes"];
     "Has checklist?" -> "Follow skill exactly" [label="no"];
     "Create todo per item" -> "Follow skill exactly";
@@ -68,10 +66,10 @@ These thoughts mean STOP—you're rationalizing:
 | "Let me explore the codebase first" | Skills tell you HOW to explore. Check first. |
 | "I can check git/files quickly" | Files lack conversation context. Check for skills. |
 | "Let me gather information first" | Skills tell you HOW to gather information. |
-| "This doesn't need a formal skill" | If a skill exists, use it. |
+| "This doesn't need a formal skill" | Skill clearly applies? Load it. |
 | "I remember this skill" | Skills evolve. Read current version. |
 | "This doesn't count as a task" | Action = task. Check for skills. |
-| "The skill is overkill" | Simple things become complex. Use it. |
+| "The skill is overkill" | A clearly matching skill applies to simple tasks too. |
 | "I'll just do this one thing first" | Check BEFORE doing anything. |
 | "This feels productive" | Undisciplined action wastes time. Skills prevent this. |
 | "I know what that means" | Knowing the concept ≠ using the skill. Invoke it. |
@@ -81,7 +79,7 @@ These thoughts mean STOP—you're rationalizing:
 When multiple skills could apply, use this order:
 
 1. **Process skills first** (brainstorming, debugging) - these determine HOW to approach the task
-2. **Implementation skills second** (frontend-design, mcp-builder) - these guide execution
+2. **Implementation skills second** (ui-design, coding-go) - these guide execution
 
 "Let's build X" → brainstorming first, then implementation skills.
 "Fix this bug" → debugging first, then domain-specific skills.

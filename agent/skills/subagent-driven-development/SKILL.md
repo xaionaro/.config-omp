@@ -13,7 +13,7 @@ Execute plan by dispatching fresh subagent per task, with two-stage review after
 Dispatch every subagent by spawning it; shell-wrapped omp agents are forbidden.
 Every subagent prompt must quote the Stop-hook handling item of dispatching-parallel-agents's [2. Create Focused Agent Tasks](../dispatching-parallel-agents/SKILL.md#2-create-focused-agent-tasks).
 
-**Why subagents:** You delegate tasks to specialized agents with isolated context. By precisely crafting their instructions and context, you ensure they stay focused and succeed at their task. They should never inherit your session's context or history — you construct exactly what they need. This also preserves your own context for coordination work.
+**Why subagents:** see [dispatching-parallel-agents Overview](../dispatching-parallel-agents/SKILL.md#overview).
 
 **Core principle:** Fresh subagent per task + two-stage review (spec then quality) = high quality, fast iteration
 
@@ -92,18 +92,13 @@ digraph process {
 
 ## Model Selection
 
-Use the least powerful model that can handle each role to conserve cost and increase speed.
+Choose the least powerful operator-approved model that can handle the role.
 
-**Mechanical implementation tasks** (isolated functions, clear specs, 1-2 files): use a fast, cheap model. Most implementation tasks are mechanical when the plan is well-specified.
-
-**Integration and judgment tasks** (multi-file coordination, pattern matching, debugging): use a standard model.
-
-**Architecture, design, and review tasks**: use the most capable available model.
-
-**Task complexity signals:**
-- Touches 1-2 files with a complete spec → cheap model
-- Touches multiple files with integration concerns → standard model
-- Requires design judgment or broad codebase understanding → most capable model
+| Work | Model |
+| --- | --- |
+| Mechanical implementation: isolated functions, clear spec, 1–2 files | Fast, cheap |
+| Integration or judgment: multi-file coordination, pattern matching, debugging | Standard |
+| Architecture, design, or review: design judgment or broad codebase understanding | Most capable available |
 
 ## Handling Implementer Status
 
@@ -118,9 +113,9 @@ Implementer subagents report one of four statuses. Handle each appropriately:
 2. If the task requires more reasoning, re-dispatch with a more capable model
 3. If the task is too large, break it into smaller pieces
 
-**STUCK:** Check the report for the proof the Stuck work rule in `~/.omp/agent/RULES.md` requires. Without that proof, handle the report as NEEDS_CONTEXT: an unproven claim is work still to do. With it, escalate to the human with that proof, including when the plan itself is wrong.
+**STUCK:** Check the report for the proof the Stuck work rule in `~/.omp/agent/RULES.md` requires. Without that proof, handle the report as NEEDS_CONTEXT: an unproven claim is work still to do. With it, report up your report route; only Main asks the user.
 
-**Never** ignore an escalation or force the same model to retry without changes. If the implementer said it's stuck, something needs to change.
+Act on every escalation: change the context, the model or the task size before any retry.
 
 ## Prompt Templates
 
@@ -224,57 +219,14 @@ Implementer:
 [After all tasks]
 [Dispatch final code-reviewer]
 Final reviewer: All requirements met, all tests pass, ready to merge
-
-Done!
 ```
-
-## Advantages
-
-**vs. Manual execution:**
-- Subagents follow TDD naturally
-- Fresh context per task (no confusion)
-- Parallel-safe (subagents don't interfere)
-- Subagent can ask questions (before AND during work)
-
-**vs. Executing Plans:**
-- Same session (no handoff)
-- Continuous progress (no waiting)
-- Review checkpoints automatic
-
-**Efficiency gains:**
-- No file reading overhead (controller provides full text)
-- Controller curates exactly what context is needed
-- Subagent gets complete information upfront
-- Questions surfaced before work begins (not after)
-
-**Quality gates:**
-- Self-review catches issues before handoff
-- Two-stage review: spec compliance, then code quality
-- Review loops ensure fixes actually work
-- Spec compliance prevents over/under-building
-- Code quality ensures implementation is well-built
-
-**Cost:**
-- More subagent invocations (implementer + 2 reviewers per task)
-- Controller does more prep work (extracting all tasks upfront)
-- Review loops add iterations
-- But catches issues early (cheaper than debugging later)
 
 ## Red Flags
 
 **Never:**
 - Commit project changes outside the SSOT checkout and branch selected under the [Git policy](../../eci-binding-contract.md#git)
-- Skip reviews (spec compliance OR code quality)
-- Proceed with unfixed issues
 - Dispatch multiple implementation subagents in parallel (conflicts)
 - Make subagent read plan file (provide full text instead)
-- Skip scene-setting context (subagent needs to understand where task fits)
-- Ignore subagent questions (answer before letting them proceed)
-- Accept "close enough" on spec compliance (spec reviewer found issues = not done)
-- Skip review loops (reviewer found issues = implementer fixes = review again)
-- Let implementer self-review replace actual review (both are needed)
-- **Start code quality review before spec compliance is ✅** (wrong order)
-- Move to next task while either review has open issues
 
 **If subagent asks questions:**
 - Answer clearly and completely

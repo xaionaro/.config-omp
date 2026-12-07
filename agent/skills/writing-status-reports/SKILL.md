@@ -24,13 +24,11 @@ Core rule: Report changed state, not activity logs. Be concise, specific, and ex
 | Category | Include when relevant |
 | --- | --- |
 | State | Current overall state in one line. |
-| Progress | Outcomes and changed state, not actions taken. |
+| Progress | Outcomes and changed state, not actions taken, except verification evidence. |
 | Decisions | Chosen path plus reason. |
 | Stuck work/Risks | Impact, owner, exact resume action, and target artifact/path when applicable. |
 | Verification | Tests, commands, observed behavior, or "not verified yet". |
 | Next Focus | Next concrete work area, not "continue". |
-
-Progress reports changed state and completed outcomes, not files read, commands run, or agents contacted unless those actions are verification evidence.
 
 ## Format Rules
 
@@ -43,9 +41,8 @@ Progress reports changed state and completed outcomes, not files read, commands 
 - Preserve parent/child work: use a tree, or include `Task ID` and `Parent ID` columns; do not flatten children into peer lanes.
 - If task IDs exist, make them hierarchical, e.g. `1`, `1.3`, `1.3.2`, and sort children under their parent.
 - In material ECI status, show `exact user source → faithful requested outcome → bounded scope` in readable form. Do not broaden the outcome through a generic paraphrase or relabel a reason, discovery, or inferred safeguard as a user requirement.
-- Keep a repair in its lane when it is needed to meet or prove that outcome. Put a discovered concern serving an unadmitted separate outcome under Risks as an observation or follow-up suggestion, not as a lane, assignment, code change, review, deadline, forecast, or proof program. Report admitted child Jobs with their stable parent chain, current owners, and distinct outcome evidence under the [recursive Job contract](../explore-critique-implement/references/task-orchestrator.md#recursive-child-admission-and-closure).
+- Put a separate-outcome concern under Risks as an observation or follow-up, applying [Trace material work](../references/requirement-lineage.md#trace-material-work). Report admitted child Jobs with their stable parent chain, current owners, and distinct outcome evidence under the [recursive Job contract](../explore-critique-implement/references/task-orchestrator.md#recursive-child-admission-and-closure).
 - Known in-scope work remains in scope while lineage is reconciled; do not infer a new outcome from a missing record.
-- Workflow activity is overhead, not progress.
 - In direct work, include requirement context only when it helps the reader.
 
 ## Active work and progress
@@ -137,26 +134,20 @@ Use these labels when a material changed-state report includes the corresponding
 In a material changed-state ECI update, each non-`CLOSED` lane with a
 user-requested outcome names its next milestone and one canonical forecast line.
 For each unrepresented active root-task outcome omitted by its lane reports in
-that update, include this standalone line once:
-
-`Root completion forecast: <named active root-task outcome> will be finished by <UTC ISO8601>.`
+that update, include its `Root completion forecast` line once.
 
 The forecast line itself names the finished outcome using the [canonical forecast outcome wording](../context-ledger/SKILL.md#forecast-outcome-wording). A separate `Lane` or `Next milestone` does not substitute, and the outcome never names a critic, reviewer, actor, or stage. Root completion is full root completion, not a child sum or stage. In that update, emit each
 lane/root canonical forecast once. For
-a changed lane or root forecast, restate its current canonical line, then state
-Forecast recalibration: <prior UTC ISO8601> → <current UTC ISO8601>; why moved:
-<why>; supporting evidence: <evidence>.
+a changed lane or root forecast, restate its current canonical line, then its
+`Forecast recalibration` line.
 Beside each lane/root canonical forecast line, state `Forecast assessment:
 complete` or `Forecast assessment: provisional — <material risk/evidence gap>;
 target conditional.` Keep the canonical line exact.
 A `CLOSED` lane records `Completed: <UTC ISO8601>; no active forecast deadline.`
-A `CLOSED` lane records completion; do not invent or revive a forecast deadline
-or recalibration. For an initial forecast, write `Forecast recalibration:
+and invents or revives no forecast deadline or recalibration. For an initial forecast, write `Forecast recalibration:
 unchanged — baseline <UTC ISO8601>; supporting evidence: <evidence>.`
 
-State dependencies and parallel work. For parallel children, report the single
-critical-path deadline; child deadlines remain parallel; never add or sum
-parallel child deadlines into a parent, root, or mission deadline.
+State dependencies and parallel work. For parallel children, report one critical-path deadline and never sum child deadlines ([parallel-children rule](../context-ledger/SKILL.md#log-ledger-and-forecasts)).
 
 #### ECI forecast scenario spread
 
@@ -194,12 +185,11 @@ them alongside safe work without delaying the update.
 | Material changed-state report omits a milestone or forecast | The report is corrected alongside safe work. |
 | Forecast lacks current evidence | A changed lane/root forecast without its restated current canonical line, prior/current UTCs, why moved, and supporting evidence is stale. |
 | Material risk has no supported duration or endpoint | Size work under [Work estimates](../../eci-binding-contract.md#work-estimates), retaining settled leaves, and give labeled educated duration/endpoint guesses, including explicit external-wait assumptions; retain the evidence gap and next action, provisional assessment and conditional overall target/spread. |
-| Parallel children | For parallel children, report the single critical-path deadline; child deadlines remain parallel; never add or sum parallel child deadlines into a parent, root, or mission deadline. |
 | Dependency is paused | A paused dependency names its owner and resume condition; it does not make work await the user. |
 
 ## Multi-Lane Mission Status
 
-For “where are we on each lane?” or “who works on each lane?”, report every in-scope lane known from the active plan, ledger, or test matrix. Review, deploy, and proof are current work within a lane, not automatically separate lanes. Include idle, waiting, and paused lanes; create a distinct lane only when work independently advances with separate ownership or synchronization.
+For “where are we on each lane?” or “who works on each lane?”, report every in-scope lane known from the active plan, ledger, or test matrix. Include idle, waiting, and paused lanes; create a distinct lane only when work independently advances with separate ownership or synchronization.
 
 Use three separate status columns so source readiness cannot be mistaken for E2E completion.
 
@@ -235,20 +225,17 @@ identify it by Job/parent chain and outcome, e.g.
 These statuses cover only the mandatory post-Fast sequence, not separate-outcome
 observations. Mark a lane awaiting the user's answer to a question the main
 agent put `STUCK` and name the wait's owner as the `STUCK` row below directs; that wait is never
-a reason for `FOLLOWUP_PAUSED`. While the sequence remains
-unaccepted, keep the post-Fast status `FOLLOWUP` unless the next required
-post-Fast action cannot advance because it awaits a named in-scope dependency.
+a reason for `FOLLOWUP_PAUSED`.
 End either post-Fast status on coordinator acceptance or explicit user closure.
 
 Use a short `Requirements` list near the table only when it makes the report
-clearer. It is a readable projection of the ledger, not an admission artifact.
-Never delay a report to construct aliases, hashes, receipts, or verbatim
-registries.
+clearer. The list is a readable projection of the ledger, not an admission artifact.
+Report without first constructing aliases, hashes, receipts, or verbatim registries.
 
 | Rule | Behavior |
 | --- | --- |
 | Status vocabulary | In each status column, use only `NEW`, `IN PROGRESS`, `PAUSED`, `STUCK`, `CLOSED`. |
-| Stage vocabulary | ECI uses `normal`; main/fast progress is path context within the task. Missing/stale stage metadata is a report-quality issue to reconcile, never a work gate. |
+| Stage vocabulary | ECI uses `normal`. |
 | Implementation Status | Covers exploration, RCA, design, code changes, code review, build checks, unit/component/integration auto-tests, and source-level readiness. `CLOSED` means source-level work is accepted with relevant automated checks. |
 | Test Status | Covers E2E validation in the non-production test environment, including real devices, test services, UI manipulation, and mission/test-plan helpers. `CLOSED` means test-environment E2E passed or was explicitly waived. |
 | Prod Status | Covers E2E validation in production, including deploy provenance, real production services/devices, UI manipulation where relevant, and user-visible behavior. `CLOSED` means production E2E passed or was explicitly waived. |
@@ -258,7 +245,7 @@ registries.
 | `CLOSED` | Use only in the specific column whose required evidence is proven or explicitly removed from scope. |
 | `PAUSED` | Use only when this lane's next required action is progress from another in-scope lane. Name the dependency lane, impact, the wait's owner, which is that lane, and resume condition in `Awaits` or `Next proof/action`. If the dependency lane is stuck, keep this lane `PAUSED` and mark the dependency lane as the `STUCK` row directs. |
 | `STUCK` | Use only when a stuck claim under the Stuck work rule in `~/.omp/agent/RULES.md` holds for this lane's own next required action, such as the user's answer to a question the main agent put under [Decisions](../../eci-binding-contract.md#decisions), capacity, a device, or another party's work. Every reporter uses this status the same way. Name what the lane awaits, impact, the wait's owner, exact resume action, target artifact/path, and the proof that rule requires. For the user's answer, the proof quotes the question the main agent put. Only the main agent's own report names `user` as the wait's owner; every other report names the main agent (the Supervisor in ECI) and labels no wait or decision as the user's, under the User questions rule in `~/.omp/agent/RULES.md`. Do not use `STUCK` for another in-scope lane's progress. |
-| Coverage | Do not omit lanes because they are idle, waiting, or paused. Review, deploy, and proof remain within their lane unless they independently advance with separate ownership or synchronization. In a material changed-state update, each unrepresented active root-task outcome omitted by lane reports has one Root completion forecast. |
+| Coverage | Include idle, waiting, and paused lanes. In a material changed-state update, each unrepresented active root-task outcome omitted by lane reports has one Root completion forecast. |
 | Lane requirement context | Cite known user requirements under [Recording and citing user requirements](../context-ledger/SKILL.md#recording-and-citing-user-requirements). Without a project ledger, describe them readably. For missing or stale context, apply [Use lineage while working](../references/requirement-lineage.md#use-lineage-while-working). |
 
 ## Pressure Scenario

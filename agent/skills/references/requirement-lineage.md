@@ -19,7 +19,7 @@ Keep the current `project-understanding.yaml` ledger readable enough to answer:
 | Owner and evidence | Who owns it and the useful current proof or finding. |
 
 Use stable lane IDs or aliases when they make a multi-lane report easier to follow.
-Do not create an ID, registry, graph, hash, receipt, or exact record layout
+Create no ID, registry, graph, hash, receipt, or exact record layout
 solely to proceed with ordinary exploration, implementation, testing, review,
 or status reporting.
 

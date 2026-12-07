@@ -55,7 +55,7 @@ Read and apply [Coding: Common](../coding-common/SKILL.md) alongside these Pytho
 ## Concurrency
 
 - `asyncio` for I/O-bound concurrency. `concurrent.futures` for CPU-bound parallelism.
-- Never mix synchronous I/O that waits into async code — use `asyncio.to_thread()` or `run_in_executor()`.
+- Run waiting synchronous I/O from async code through `asyncio.to_thread()` or `run_in_executor()`.
 - Async context managers (`async with`) for async resource lifecycle.
 - Observable event sources include `asyncio.Event`, `asyncio.Condition`, `Future`, `Queue`, `threading.Event`, signals, callbacks, and `inotify`.
 
@@ -95,5 +95,5 @@ Read and apply [Coding: Common](../coding-common/SKILL.md) alongside these Pytho
 
 ## Dependencies
 
-- Pin dependencies in `pyproject.toml` or `requirements.txt`. Never install packages without recording them.
+- Pin and record every dependency in `pyproject.toml` or `requirements.txt` when installing it.
 - Prefer stdlib solutions over third-party when the stdlib option is adequate.

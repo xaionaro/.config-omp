@@ -51,4 +51,4 @@ References
 )
 ```
 
-After spawn, print the roster entry: `spec-compliance-reviewer: <runtime name> [explorer]`.
+After spawn, print the roster entry: `spec-compliance-reviewer: <runtime name> [scout]`.

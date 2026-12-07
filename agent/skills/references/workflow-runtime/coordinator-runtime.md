@@ -8,12 +8,11 @@ Use this module as the ECI Supervisor or the owning outer-workflow Coordinator/L
 - Apply [concurrent task scheduling](../../../eci-binding-contract.md#concurrent-tasks) to ECI tasks within the active lifecycle. Stage, checkpoint, and review waits follow the affected task's dependencies; root teardown covers all owned tasks.
 - Before a durable spawn, followup, lane-changing message, or write, identify task, scope, owner, and enough target detail to avoid an accidental cross-scope change. For material ECI work, carry `exact user source → faithful requested outcome → bounded scope`. Missing lineage or a stale label calls for a concise clarification or reassignment; harmless work never awaits it.
 - Keep a repair in its current lane when the record shows it is necessary to meet or prove the requested outcome. Do not relabel that repair as a substitute user requirement.
-- Record a discovered concern whose remedy serves an unadmitted separate outcome as an observation or follow-up suggestion after current ECI. It does not create current lane, assignment, code change, review, deadline, forecast, or proof work.
+- Record a separate-outcome concern only as a post-ECI observation or follow-up under [Trace material work](../requirement-lineage.md#trace-material-work).
 - Keep prompts and handoffs as readable coordination records. They may support review, but no proof-directory artifact, hash, receipt, ledger prefix, or serialized field list is a prerequisite for normal spawn, followup, exploration, implementation, or verification.
 - Spawning a subagent creates a role; `write agent://<id>` messages a live agent and starts a new turn when the reusable role is idle; `write proc://<id>/kill` cancels exact active work only. Never shell-launch agents or close terminal agents.
 - Name reusable ordinary producers by stable semantic role. Every blind critic and every special role uses a fresh `task` spawn with a unique `name`. A `write agent://<id>` message never upgrades an ordinary role to special.
 - When nothing is actionable, follow the Parking rule in `~/.omp/agent/RULES.md`. Use `read proc://` only for roster maintenance or documented crash recovery.
-- Include scoped verification and recovery duties in every subagent prompt.
 
 ## Role and model admission
 
@@ -26,7 +25,7 @@ Every assignment and roster entry names one category and one semantic role. Stat
 | `mixed` | combined / special | Only explicit `combined fact-and-authority`; never infer it. |
 | `implementation` | non-authoritative / ordinary | Producers (Implementers and Fast Owners), Helpers, executors, test/QA, Critic A/B, correctness reviewers. |
 
-Use stable role labels where available. An unfamiliar label or changed profile prompts a quick clarification or a reasonable available assignment; normal work never awaits it, and it requires no profile hashing. Select models per [model selection](../../explore-critique-implement/SKILL.md#model-selection); record unavailable selector fields plainly.
+Use stable role labels where available. Normal work never awaits it, and it requires no profile hashing. Select models per [model selection](../../explore-critique-implement/SKILL.md#model-selection); record unavailable selector fields plainly.
 
 Send selectors as [model selection](../../explore-critique-implement/SKILL.md#model-selection) directs. Treat unavailable or conflicting telemetry as a note for review, not a reason to halt, manufacture evidence, or reject ordinary worker progress.
 
@@ -52,11 +51,7 @@ For each target, record its path or scope, current diff/revision when useful, as
 
 At review and final acceptance, obtain the independent checks and E2E each outcome needs. Within ECI, the current Job owner dispatches required reviews under the [Job Orchestrator contract](../../explore-critique-implement/references/task-orchestrator.md), and the ECI Supervisor retains outcome acceptance. Nested ECI does not transfer outer-workflow review assignments or acceptance from the outer Coordinator/Lead. Use the [router's E2E cadence, scope, and timing policy](../../explore-critique-implement/SKILL.md#e2e-cadence-scope-and-timing). A changed target or missing review routes fresh review before claiming acceptance; it does not freeze exploration, implementation, ordinary verification, or targeted commits behind row schemas, receipts, or hashes.
 
-At acceptance, compare the actual current target and diff with the review scope. A meaningful change triggers fresh appropriate review. Preserve historical notes when useful, but missing or malformed ledgers, receipts, hashes, or anchors are repairable coordination gaps, not a reason to reject normal work.
-
 **ECI findings:** The ECI Supervisor preserves each critic's substantive verdict unchanged; its treatment follows [Step 4](../../explore-critique-implement/SKILL.md#step-handoffs). Use readable reports; do not make terminal markers, byte format, bounded text rules, or report hashes prerequisites for progress.
-
-The optional Critic C prewrite note may help a selected skip-design route, and a post-write reconciliation can improve final review. Neither is a prerequisite for the first production write. Nested ECI never removes the outer ATE marker.
 
 ## Acceptance and Git boundary
 
@@ -69,16 +64,12 @@ Within ECI, Producers own and author new tracked repository contributions, check
 Within ECI, Producers commit, report their ranges, and resolve conflicts under [Commits](../../explore-critique-implement/references/task-orchestrator.md#commits). Reviewers receive those reported ranges in the iteration's review scope and explicit exclusions; exclude later ambient changes. This is review scope, not admission proof.
 
 For ECI fast contributions, apply the [adoption boundary](../../explore-critique-implement/references/fast-path.md#adoption-review-and-closure), including cumulative review beyond the iteration range and both-producer closure. Normal-path completion requires the post-Fast sequence, even after a clean intermediate review.
-Follow the normative [post-Fast completion sequence](../../explore-critique-implement/references/fast-path.md#post-fast-completion).
 
 After ECI `off`, record a concise teardown summary and the actual current repository state. If a historical coordination note disagrees, reconcile it; do not make hashes, receipts, or byte-exact records a prerequisite for normal teardown.
 
 ## Shared records
 
-Use readable current-state records for current requested work. A concern whose
-remedy serves an unadmitted separate outcome is only a post-ECI observation or follow-up
-suggestion, never a current queue or replay record. It never waives an original
-criterion.
+Use readable current-state records for current requested work. A separate-outcome concern is never a current queue or replay record ([Trace material work](../requirement-lineage.md#trace-material-work)); it never waives an original criterion.
 
 ## Routing packet guidance
 

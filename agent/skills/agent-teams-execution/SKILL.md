@@ -5,7 +5,7 @@ description: Use only when the user explicitly asks to use ATE or agent-teams-ex
 
 # Agent Teams Execution
 
-ATE coordinates multi-workstream work when explicitly requested: research, design, disjoint execution, integrated review, proof, and QA. Coordinator and lead route/enforce; they never implement.
+ATE coordinates multi-workstream work when explicitly requested: research, design, disjoint execution, integrated review, proof, and QA.
 
 ## Activation and invariants
 
@@ -14,12 +14,12 @@ Start only when the user explicitly asks to use ATE or `agent-teams-execution`, 
 - Every worker reads this router plus only its exact role module and named conditional modules. Unknown role, predicate, or link returns to coordinator before work.
 - Coordinator/lead alone load lifecycle, prompt/model admission, stuck-work, pause, stop, required-critic, shutdown, and pressure-policy modules.
 - Use provider-native agents, stable reusable producer roles, fresh blind reviewers, disjoint write ownership except within nested ECI as linked below, and await each expected completion under the Parking rule in `~/.omp/agent/RULES.md`.
-- Every root follows research → design → execution → root proof → aggregate review → post-review proof → QA. Do not collapse phases because a request looks small.
+- Every root follows research → design → execution → root proof → aggregate review → post-review proof → QA. Run every phase, even when a request looks small.
 - ATE may contain ECI for bounded uncertain work and retains outer status/lifecycle. Nested tasks use [ECI fast path](../explore-critique-implement/references/fast-path.md), including its scoped shared-tree ownership exception; ATE outside ECI remains unchanged.
 
 ## Module routing
 
-Coordinator/lead routes begin with [coordinator runtime](../references/workflow-runtime/coordinator-runtime.md). Use [coding-policy enforcement](../references/workflow-runtime/coding-policy-enforcement.md) only for governed writing/admission, [review policy](../references/workflow-runtime/review-policy.md) only for review/impact routing, [pause-all-work](../references/workflow-runtime/pause-all-work.md) only for its exact direct-user predicate, [stop recovery](../references/workflow-runtime/stop-recovery.md) only for recognized Stop diagnostics, and [policy pressure tests](../references/workflow-runtime/policy-pressure-tests.md) only for workflow-policy changes.
+Coordinator/lead routes begin with [coordinator runtime](../references/workflow-runtime/coordinator-runtime.md); use [coding-policy enforcement](../references/workflow-runtime/coding-policy-enforcement.md) only for governed writing/admission.
 
 | Role | Required module | Conditional module/predicate |
 | --- | --- | --- |

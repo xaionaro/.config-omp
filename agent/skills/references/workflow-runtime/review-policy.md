@@ -46,7 +46,7 @@ For code contributions, prod or test-only, use fresh blind Critic A (coding requ
 
 ECI E2E triggers: [Configuration E2E contract](../../explore-critique-implement/SKILL.md#configuration-e2e-contract) and [Runtime E2E policy](../../explore-critique-implement/SKILL.md#runtime-e2e-policy).
 
-All report only. A/B/C independently classify findings and state impact. Critic A checks applicable coding requirements and never lets a discretionary preference downgrade a hard contract. Critic B guards concrete behavior, accidental-harm boundaries, interfaces, tests/proof, and fidelity. Critic C checks long-term health, architecture, actual scope/coding-requirement reconciliation, and final-state clarity. Withhold each iteration gate until its required reports and focused proof arrive; apply E2E only at the cadence the ECI router specifies.
+A/B/C independently classify findings and state impact. Critic B guards concrete behavior, accidental-harm boundaries, interfaces, tests/proof, and fidelity. Critic C checks long-term health, architecture, actual scope/coding-requirement reconciliation, and final-state clarity. Withhold each iteration gate until its required reports and focused proof arrive.
 
 ## Review packet and finding contract
 
@@ -56,9 +56,9 @@ Normal reviewer packets contain original user requirements, exact target/diff, o
 
 ECI packets also cover retained fast changes through the [adoption boundary](../../explore-critique-implement/references/fast-path.md#adoption-review-and-closure); report missing cumulative coverage or stale final-state evidence.
 
-Critic A checks actual adherence under [coding-policy enforcement](coding-policy-enforcement.md). Critic B independently verifies stated purpose and interface fulfillment before quality. Critic C judges final state, not change-history defense, and flags coupling, hidden dependencies, wrong layer, unclear names, duplication, missing/premature abstraction, or architectural mismatch supported by an applicable requirement or concrete harm. Discretionary taste is NIT; “would refactor someday” alone is not a finding.
+Critic A checks actual adherence under [coding-policy enforcement](coding-policy-enforcement.md); a discretionary preference never downgrades a hard contract. Critic B independently verifies stated purpose and interface fulfillment before quality. Critic C judges final state, not change-history defense, and flags coupling, hidden dependencies, wrong layer, unclear names, duplication, missing/premature abstraction, or architectural mismatch supported by an applicable requirement or concrete harm. Discretionary taste is NIT; “would refactor someday” alone is not a finding.
 
-Required E2E uses the shortest faithful real path that proves the original criteria and checks relevant regressions; run the full suite only when it supplies required coverage. Cite command and output/state/screenshot. A missing required final E2E returns to the implementer before acceptance, not to a false approval.
+Required E2E follows the [router's E2E policy](../../explore-critique-implement/SKILL.md#e2e-cadence-scope-and-timing). A missing required final E2E returns to the implementer before acceptance.
 
 ## Gate evaluation
 
@@ -72,4 +72,4 @@ The design-revision batch groups all remaining issues by affected artifact/API/c
 
 ## Independent-review discipline
 
-Review independently before reading sibling findings. Do not praise or rubber-stamp Producer/peer output. For multiple non-execution reviewers partition primary lenses (correctness/edge, accidental-harm and resolved-target safety under the non-malicious model, design/semantic/naming) while still reporting real out-of-lens issues. A minority dissent needs counter-evidence to override. Higher evidence tier wins contradiction. Reviewers never edit their target; dispute one evidence-backed exchange, then a fresh Step 2 critic decides ECI findings, or the owning Coordinator/Lead adjudicates findings in another workflow.
+Review independently before reading sibling findings. Judge Producer/peer output on evidence alone. For multiple non-execution reviewers partition primary lenses (correctness/edge, accidental-harm and resolved-target safety under the non-malicious model, design/semantic/naming) while still reporting real out-of-lens issues. A minority dissent needs counter-evidence to override. Higher evidence tier wins contradiction. Dispute one evidence-backed exchange, then a fresh Step 2 critic decides ECI findings, or the owning Coordinator/Lead adjudicates findings in another workflow.

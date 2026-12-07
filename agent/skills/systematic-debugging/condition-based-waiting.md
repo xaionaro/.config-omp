@@ -29,7 +29,6 @@ digraph when_to_use {
 
 **Don't use when:**
 - Testing actual timing behavior (debounce, throttle intervals)
-- Always document WHY if using arbitrary timeout
 
 ## Core Pattern
 
@@ -94,6 +93,8 @@ See `condition-based-waiting-example.ts` in this directory for complete implemen
 
 ## When Arbitrary Timeout IS Correct
 
+Prefer a fake or injected clock (testing-discipline:20); otherwise:
+
 ```typescript
 // Tool ticks every 100ms - need 2 ticks to verify partial output
 await waitForEvent(manager, 'TOOL_STARTED'); // First: wait for condition
@@ -105,11 +106,3 @@ await new Promise(r => setTimeout(r, 200));   // Then: wait for timed behavior
 1. First wait for triggering condition
 2. Based on known timing (not guessing)
 3. Comment explaining WHY
-
-## Real-World Impact
-
-From debugging session (2025-10-03):
-- Fixed 15 flaky tests across 3 files
-- Pass rate: 60% → 100%
-- Execution time: 40% faster
-- No more race conditions

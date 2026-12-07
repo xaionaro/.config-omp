@@ -56,9 +56,9 @@ Forgetting one state is the most common UI bug. Enumerate explicitly per view.
 | 1 s – 10 s | Spinner with what's happening |
 | > 10 s | Progress bar with %, ETA, cancel button |
 
-Never make the UI thread wait. Long work → background. Show progress. Allow cancel.
+Run long work off the UI thread. Show progress. Allow cancel.
 
-## Accessibility (non-negotiable)
+## Accessibility
 
 | Check | Threshold |
 |-------|-----------|
@@ -84,7 +84,6 @@ Never make the UI thread wait. Long work → background. Show progress. Allow ca
 
 - Error message format: **what** + **why** + **how to recover**. No "Error: -1".
 - Destructive action: name the consequence in the button (`Delete forever`), not "OK".
-- Confirmation dialog only when the action is destructive and irreversible. Otherwise: do it + offer Undo.
 - Undo lifetime: long enough to read the toast + react (≥ 5 s; 10 s for destructive).
 
 ## QML Specifics
@@ -121,9 +120,6 @@ Never make the UI thread wait. Long work → background. Show progress. Allow ca
 | Smell | Fix |
 |-------|-----|
 | `Rectangle { width: 1920; height: 1080 }` | Bind to parent / `Screen` |
-| `font.pixelSize: 14` | Use scaled / theme unit |
-| `color: "#aabbcc"` literal in component | Theme |
-| `visible: someExpensiveFlag` on heavy subtree | `Loader { active: someExpensiveFlag }` |
 | `MouseArea { onClicked: { huge JS } }` | Move logic to backend; emit signal |
 | Modal dialog for info that needs no response | Toast/snackbar |
 | "Are you sure?" on every save | Just save; offer Undo |

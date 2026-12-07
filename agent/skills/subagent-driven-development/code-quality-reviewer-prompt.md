@@ -6,7 +6,7 @@ Use this template when dispatching a code quality reviewer subagent.
 
 **Only dispatch after spec compliance review passes.**
 
-Dispatch an explorer with:
+Dispatch a `scout` with:
 
 `agent_type` maps to `agent` (`scout`, the read-only omp agent); `reasoning_effort` has no `task` equivalent and is dropped; `message` maps to `task`.
 
@@ -41,6 +41,6 @@ Fill the prompt with:
 - `REQUEST_SOURCE`: `~/.omp/agent/skills/subagent-driven-development/SKILL.md ## Authorization: "[its 'Execute plan by dispatching' sentence, quoted when you fill this]"`
 - References entries ending `quoted when you fill this`, in the filled prompt and in entry N+1: the named text, quoted verbatim from its current source
 
-After spawn, print the roster entry: `code-quality-reviewer: <runtime name> [explorer]`.
+After spawn, print the roster entry: `code-quality-reviewer: <runtime name> [scout]`.
 
 **Code reviewer returns:** Strengths, Issues (P0–P3), Assessment

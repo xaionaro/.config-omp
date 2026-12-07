@@ -13,7 +13,7 @@ Sibling markers, ATE phases, callback/transcript metadata, checklists, ledgers, 
 ## Useful, Nonbinding Checks
 
 - Review the result against the user request and run the smallest relevant verification when practical.
-- Preserve unrelated work and do not expose credentials.
+- Preserve unrelated work and keep credentials out of output.
 - State a real residual risk or stuck work plainly when one exists.
 
 These checks help a person make a sound handoff; they are not an artifact, hash, or grammar requirement and do not by themselves justify a Stop denial.

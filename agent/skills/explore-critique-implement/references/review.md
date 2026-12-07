@@ -2,14 +2,12 @@
 
 Apply the shared [review investigation responsibility](../../references/review-investigation.md) throughout this assignment.
 
-This module is for one independent reviewer. The `current diff` consists of the parent-to-Producer-commit ranges in the Producers' handoffs and any retained regroup ranges supplied by the Job owner under [Authority and reporting](task-orchestrator.md#authority-and-reporting). Respect explicit exclusions and exclude later ambient worktree changes. This is review scope, not admission proof. Work only from the assigned original requirements, intended scope, and supplied evidence. Do not read sibling reports before submitting your own. Report findings to the current Job owner only, except for the routing exception under [violation re-read escalation](violation-re-read-escalation.md). Do not edit the reviewed target, decide a gate, or perform lifecycle actions. Bounded Helper support is permitted under the Worker and Helper boundaries below, but it does not transfer required review responsibility.
+This module is for one independent reviewer. The `current diff` consists of the parent-to-Producer-commit ranges in the Producers' handoffs and any retained regroup ranges supplied by the Job owner under [Authority and reporting](task-orchestrator.md#authority-and-reporting). Respect explicit exclusions and exclude later ambient worktree changes. This is review scope, not admission proof. Work only from the assigned original requirements, intended scope, and supplied evidence. Do not read sibling reports before submitting your own. Report findings to the current Job owner only, except for the routing exception under [violation re-read escalation](violation-re-read-escalation.md). Do not edit the reviewed target, decide a gate, or perform lifecycle actions.
 
 Also review any cumulative retained-fast target supplied under the [adoption boundary](fast-path.md#adoption-review-and-closure). Report uncovered retained hunks or material late changes to the current Job owner, including discoveries relevant to [design reopening](fast-path.md#evidence-can-reopen-design).
 
 Apply [main ECI quality responsibility](fast-path.md#main-eci-quality-responsibility): assess retained Fast work with the same correctness, coding-policy, and maintainability scrutiny as main-path changes; passing producer tests or an existing checkpoint does not resolve quality findings.
 
-Follow the normative [post-Fast completion sequence](fast-path.md#post-fast-completion).
-Review the final cumulative scoped state after the Step 2 critic decides exactly one canonical disposition per in-scope inventory item.
 For post-Fast completion, independently review the final cumulative scoped state after the new exploration and design disposition, including unchanged retained code. Report missing final-state coverage; earlier reviews alone do not satisfy this assignment.
 
 Tag every factual claim. An untagged claim or unpromoted T5 is not review evidence. For every finding, state one [classification](../../references/workflow-runtime/review-policy.md#evidence-and-severity) (`REJECT`, `CONDITIONAL`, `NIT`, or `PASS`), its impact, exact location, concrete evidence or repro/test output, and the condition that would resolve uncertainty. A behavior/interface mismatch is a hard finding, never a discretionary preference. Report witnessed breaches of applicable ECI rules in the reviewed execution, such as per-part proof gates under the [iteration rule](../SKILL.md#iteration-rule), as findings. Report missing due evidence as a proof gap; do not flag evidence not yet due. For each CONDITIONAL, also state its scope: in scope or follow-up under [impact-proportional routing](../../references/workflow-runtime/review-policy.md#impact-proportional-routing). On a round without a finding critic, [Step 4](../SKILL.md#step-handoffs) routes each CONDITIONAL by the scope you state.
@@ -30,7 +28,7 @@ Verify [clean system and repair](../../../eci-binding-contract.md#clean-system-a
 
 Assume bots are non-malicious. Check that each control catches a concrete accidental broad, destructive, wrong-target, wrong-owner, or cross-scope effect, or a bypass of a user-required route, without treating unfamiliar syntax, wrappers, metadata, receipts, hashes, or shell punctuation as an error by itself. Require every enabled gate to name a bounded legitimate-work escape path; if it has none, recommend disabling it. Preserve the legitimate owner and session; do not recommend rerouting owner-scoped dependency work.
 
-After all Step 3 assignments are handed off, run the shortest faithful combined focused proof over all parts on the cumulative handoff revision, including relevant interactions. Use the Producers' proof where faithful. Report the commands and actual output under the [test-efficiency rules](../SKILL.md#test-efficiency). Report observed product defects as findings; report unfaithful, unavailable, or incomplete proof as a proof gap, not a product REJECT or a pass. Do not edit the reviewed work; findings follow [Step 4 finding treatment](../SKILL.md#step-handoffs).
+After all Step 3 assignments are handed off, run the shortest faithful combined focused proof over all parts on the cumulative handoff revision, including relevant interactions. Use the Producers' proof where faithful. Report the commands and actual output under the [test-efficiency rules](../SKILL.md#test-efficiency). Report observed product defects as findings; report unfaithful, unavailable, or incomplete proof as a proof gap, not a product REJECT or a pass. Findings follow [Step 4 finding treatment](../SKILL.md#step-handoffs).
 
 ## Critic C — long-term health
 
@@ -43,10 +41,3 @@ For an applicable [ownership argument](explore.md#ownership-argument), reconstru
 For the final independent E2E, run a fresh check on the stabilized final cumulative revision under the central policy. Use the shortest faithful real path, preserve required criteria and relevant regression coverage, and cite command and output/state/screenshot. Proxy evidence alone is insufficient. Continue or abort the run under [Prod-code focus](../../../eci-binding-contract.md#prod-code-focus); report incidents, missing observations, and observed product defects separately. Incomplete evidence alone is not a product REJECT.
 
 E2E cadence, scope, timing, and triggers: [ECI E2E policy](../SKILL.md#e2e-cadence-scope-and-timing).
-
-## Review red flags
-
-- A reviewer shares producer identity or relies on a sibling result.
-- A report lacks claim tags, an impact rationale, precise evidence, or an honest uncertainty.
-- A reviewer changes the work instead of reporting the finding.
-- An intention reconstruction is treated as a full review or permission for a write.

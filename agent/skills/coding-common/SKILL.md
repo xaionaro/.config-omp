@@ -25,7 +25,7 @@ Achieve all applicable goals; this order governs conflicts, scheduling, and incr
 ### Design and APIs
 
 - Make illegal states unrepresentable.
-- Compression is intelligence. Thrive for more flexibility with less complexity. Thrive for discovering reusable structure (and smaller if possible), so that many separate observations can be understood through a smaller set of concepts, rules, and models.
+- Compression is intelligence. Strive for more flexibility with less complexity: find reusable, smaller structure so a smaller set of concepts, rules, and models explains many observations.
 - Choose the correct, clean solution even when it is harder than the easy, "practical", or convenient one.
 - Honor requirements and contracts even in rare cases. Handle supported cases that risk permanent data loss.
 - Apply the [growth rule](#inspiration-ideas) separately. Growth alone is not evidence for unrelated inputs or failures.
@@ -46,13 +46,13 @@ Achieve all applicable goals; this order governs conflicts, scheduling, and incr
 - Decrease moving parts, state, and call depth when touching code.
 - Simplify through understanding, never by dropping behavior, contracts, or handled cases just to look simpler.
 - When redesigning, choose the better behavior over existing behavior. Keep existing behavior only for a concrete current reason you state, such as a requirement or the contract of a consumer we do not own. That it exists, or that our own code or data uses it, is not a reason.
-- Never keep or add code whose only reason is history, such as compatibility branches, aliases, old-format readers, version shims, or paths kept for old callers. Break the old form instead: in the same change, migrate every caller, doc, and test we own. Read only the current format and reject any other with an error.
+- Delete code whose only reason is history, such as compatibility branches, aliases, old-format readers, version shims, or paths kept for old callers, and add none. Break the old form instead: in the same change, migrate every caller, doc, and test we own. Read only the current format and reject any other with an error.
 - Convert persisted data only with a separate migration tool. It may live in the same repository. Main code never imports, runs, or detects it. Run it once in the window that deploys the new format, verify the result, then delete it.
 
 ### Organization and names
 
 - Keep a semantic group's members together: a domain type, its constructors, methods, tightly coupled helpers, and types sharing those helpers. Split by sub-concern when each resulting file carries a complete concept; use cohesion, not line count.
-- Never use abstract file, directory, or function names such as `helper`, `utils`, `misc`, `wrapper`, or `adapter`. Each name must specifically and unambiguously explain its content. Every word has a cost.
+- Name each file, directory, and function by its specific content, unambiguously; abstract names such as `helper`, `utils`, `misc`, `wrapper`, or `adapter` fail this. Every word has a cost.
 - Keep functions small while keeping semantically self-sufficient thoughts whole.
 - Remove logic, not lines. Keep code readable.
 - Keep code flat. Use early returns, `continue`, and guard clauses. Refactor blocks nested three or more levels deep.

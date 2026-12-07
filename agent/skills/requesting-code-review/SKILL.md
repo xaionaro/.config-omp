@@ -12,7 +12,7 @@ Every reviewer prompt must include: Follow any Stop-hook prompt in that session,
 
 ## When to Request Review
 
-**Mandatory:**
+**Mandatory** (even when the change seems simple):
 - After each task in subagent-driven development
 - After completing major feature
 - Before merge to main
@@ -36,8 +36,6 @@ HEAD_SHA=$(git rev-parse HEAD)
 ```
 
 **2. Dispatch code-reviewer subagent:**
-
-Launch a dedicated code-reviewer subagent by spawning it; include the filled `requesting-code-review/code-reviewer.md` prompt in the subagent prompt body.
 
 **Placeholders:**
 - `{WHAT_WAS_IMPLEMENTED}` - What you just built
@@ -99,18 +97,3 @@ You: [Fix progress indicators]
 **Ad-Hoc Development:**
 - Review before merge
 - Review when stuck
-
-## Red Flags
-
-**Never:**
-- Skip review because "it's simple"
-- Ignore P0 or P1 issues
-- Proceed with unfixed P2 issues
-- Argue with valid technical feedback
-
-**If reviewer wrong:**
-- Push back with technical reasoning
-- Show code/tests that prove it works
-- Request clarification
-
-See template at: requesting-code-review/code-reviewer.md

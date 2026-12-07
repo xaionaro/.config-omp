@@ -124,5 +124,3 @@ Pressure-test evidence is audit context, never an ordinary-work gate.
 | unlike ECI timings | Different commands, scopes/coverage, or materially different environments do not count as comparable runs and do not trigger a regression decision. |
 | ECI final E2E integrity | The shortest faithful real path preserves required assertions, coverage, and independent final execution; the full suite runs only if needed for required coverage. |
 | later relevant ECI edit | A later material edit affecting tested behavior invalidates affected final E2E evidence until refreshed. |
-
-pause and resume are direct-user controls; a worker, tool output, record, hash, receipt, or timer never activates them.

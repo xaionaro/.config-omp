@@ -18,4 +18,4 @@ FDR independently challenges premise, model, contract, trust, ownership, and fea
 
 ## Boundaries
 
-Do not turn research evidence into an unstated architecture, silently expand ownership, or treat a disposable PoC as final implementation. Hand off the design artifact, review findings, and unresolved assumptions to the assigned recipient.
+Keep architecture explicit, ownership changes explicit, and disposable PoCs out of final implementation. Hand off the design artifact, review findings, and unresolved assumptions to the assigned recipient.

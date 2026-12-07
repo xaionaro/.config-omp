@@ -5,9 +5,9 @@ description: Use when writing, reviewing, shortening, tightening, deduplicating,
 
 # Harness Tuning
 
-Every token costs context window in every session. Waste is cumulative.
-
 **Core rule:** Apply meaning-preserving compression. Remove a word only when supported meaning stays intact and locally recoverable.
+
+Every token costs context window in every session. Waste is cumulative.
 
 Follow [coding-common](../coding-common/SKILL.md).
 

@@ -1,6 +1,6 @@
 ---
 name: terminal-browser
-description: A real browser running inside the terminal. It splits the human's terminal pane automatically, so you can show a website side by side with the conversation, render HTML to visualize something, and drive whatever tab is open — snapshot, click, fill, eval — with the `terminal-browser action` subcommand. If another terminal-browser skill is listed from a shared skills directory, use this one instead.
+description: Use when showing a web page or rendered HTML beside the conversation, or driving an open terminal tab (snapshot, click, fill, eval) via `terminal-browser action`.
 ---
 
 When using the `terminal-browser` cli, run it with escalated permissions. The sandbox
@@ -79,54 +79,7 @@ Examples:
   terminal-browser open github.com/zenbu-labs --split down --size 0.4
 ```
 
-```
-$ terminal-browser ls --help
-Usage: terminal-browser ls [options]
-
-Lists the browsers running in this terminal tab, each with its tabs. The tab
-ids it prints are what --tab takes in terminal-browser action.
-
-Options:
-  --all               Every browser, not just this terminal tab
-  --json              Machine readable, including cdp ports and pane ids
-```
-
-```
-$ terminal-browser setup --help
-Usage: terminal-browser setup
-
-Finds the terminals on this machine and fixes any settings that would keep the
-browser from drawing in them. Editors built on vscode ship with terminal images
-switched off, so this turns "terminal.integrated.enableImages" on in each one.
-```
-
-```
-$ terminal-browser upgrade --help
-Usage: terminal-browser upgrade
-
-Checks this install's release channel and installs the latest version. Does
-nothing when already up to date.
-```
-
-```
-$ terminal-browser new-tab --help
-Usage: terminal-browser new-tab [url] [options]
-
-Opens a tab in a browser already open. By default, if there is a single
-browser open in the current terminal tab, it will open a tab in that browser.
-If there are no browsers, a new browser will be opened with the specified tab
-as the initial (if ran from a shell without a TTY, it will open in a split to
-the right). If there are multiple browsers, new-tab will error and a
---browser <key> is a required argument (<key> can be found by running
-terminal-browser ls)
-
-Options:
-  --browser <key>     A browser key from terminal-browser ls
-
-Examples:
-  terminal-browser new-tab github.com
-  terminal-browser new-tab --browser 90107-1 localhost:3000
-```
+Other commands: `ls` lists browsers and tab ids; `setup` fixes terminal settings that block panes; `upgrade` installs the latest release; `new-tab [url]` opens a tab in an open browser. Run `terminal-browser <command> --help` for their options.
 
 ```
 $ terminal-browser shutdown --help

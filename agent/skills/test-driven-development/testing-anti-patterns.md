@@ -8,8 +8,6 @@ Tests must verify real behavior, not mock behavior. Mocks are a means to isolate
 
 **Core principle:** Test what the code does, not what the mocks do.
 
-**Following strict TDD prevents these anti-patterns.**
-
 ## The Iron Laws
 
 ```
@@ -237,7 +235,7 @@ BEFORE creating mock responses:
 **Why this is wrong:**
 - Testing is part of implementation, not optional follow-up
 - TDD would have caught this
-- Can't claim complete without tests
+- Can't claim complete without proof (testing-discipline)
 
 **The fix:** follow TDD's [Batch Order](SKILL.md#batch-order):
 ```
@@ -260,16 +258,6 @@ BEFORE creating mock responses:
 
 **Consider:** Integration tests with real components often simpler than complex mocks
 
-## TDD Prevents These Anti-Patterns
-
-**Why TDD helps:**
-1. **Write test first** → Forces you to think about what you're actually testing
-2. **Minimal implementation** → No test-only methods creep in
-3. **Watch it fail without the code** → Confirms test tests real behavior, not mocks
-4. **Real dependencies** → You see what the test actually needs before mocking
-
-**If you're testing mock behavior, you violated TDD** - you added mocks without watching the test fail against real code.
-
 ## Quick Reference
 
 | Anti-Pattern | Fix |
@@ -289,11 +277,3 @@ BEFORE creating mock responses:
 - Test fails when you remove mock
 - Can't explain why mock is needed
 - Mocking "just to be safe"
-
-## The Bottom Line
-
-**Mocks are tools to isolate, not things to test.**
-
-If TDD reveals you're testing mock behavior, you've gone wrong.
-
-Fix: Test real behavior or question why you're mocking at all.

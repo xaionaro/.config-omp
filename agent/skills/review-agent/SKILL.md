@@ -7,8 +7,7 @@ disable-model-invocation: true
 # Review Agent
 
 Inspect the requested target directly and return every finding that the author would likely fix.
-Do not modify files, create commits, push branches, post review comments, or delegate the review
-to another agent.
+Stay read-only: report findings yourself, without editing, committing, pushing, posting comments, or delegating.
 
 ## Review the change
 

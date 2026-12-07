@@ -35,7 +35,7 @@ Keep the existing incident record current after material evidence, interventions
    Establish the acceptance oracle before repair. Check the failing path and relevant healthy/transient/alternative controls; ensure checks reject plausible wrong fixes. Do not weaken the promised outcome to obtain green tests or require a second implementation for an obvious repair. Verify actual effects at the claimed boundary. For needed observation, name adverse signals and the authorized recovery/reinvestigation response; run the observation within this task when feasible and execute that response when a signal occurs. Interacting changes invalidate affected proof. Do not invent resident monitoring or scheduling authority.
 9. **Close each state honestly and retain learning.** Report the three states below independently. Promote supported lessons into their maintained code, tests, runbooks or skills; identify the owner and verify the changed behavior. Revisit recurrence and control overhead where relevant. If all actions were requested, continue authorized executable work; an accepted-risk decision or a proposed ticket does not satisfy a promised repair. Disclose actual remaining boundaries and next triggers.
 
-   Report the measured outcome, independent acceptance and exact remaining limits; reopen work when contrary evidence appears. Autonomous execution does not imply universal reliability.
+   Report the measured outcome, independent acceptance and exact remaining limits; reopen work when contrary evidence appears.
 
 ## Finding register and closure
 

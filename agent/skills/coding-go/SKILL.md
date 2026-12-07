@@ -10,7 +10,7 @@ Read and apply [Coding: Common](../coding-common/SKILL.md) alongside these Go-sp
 ## Idiomatic Go
 
 - Write idiomatic Go (Effective Go, Go Proverbs).
-- **Prefer existing implementations.** Use well-maintained third-party packages over reimplementing functionality. Search for established libraries before writing from scratch.
+- Prefer well-maintained third-party packages over reimplementing functionality.
 - `./internal` is a non-reusability smell.
 
 ## Strong Typing
@@ -105,7 +105,7 @@ func (n *NodeWithCustomData[C, T]) RemovePushTo(
 
 ## Other patterns
 
-- Never use `else if`. Always use `switch` if semantically there could be more then 2 options. Even if in practice you currently have 1-2 options, but semantically there could be more, it still should be a `switch`.
+- Use `switch` instead of `else if`, including wherever Coding: Common's multi-way branching rule applies.
 
 ## Logging
 

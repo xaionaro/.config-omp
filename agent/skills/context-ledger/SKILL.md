@@ -10,8 +10,8 @@ Three required records, one conditional current forecast record, and one audit-o
 | File | Role | Edit mode |
 |------|------|-----------|
 | `project-understanding.yaml` (the ledger) | Current project/task records and forecast locators | Selective in-place `yq4` edits; stale records deleted |
-| `high_level_log.jsonl` (the log) | Append-only history of every material change | Append only; never edit, never delete past entries |
-| `forecasts.yaml` | Sole current source for lane/root forecast records; create when a forecast first applies | Selective in-place `yq4` edits; never copy its values into the ledger |
+| `high_level_log.jsonl` (the log) | Append-only history of every material change | Append only (see High-Level Log) |
+| `forecasts.yaml` | Sole current source for lane/root forecast records; create when a forecast first applies | Selective in-place `yq4` edits |
 | `latest-status-report.yaml` (the report) | Latest structured status projection per `writing-status-reports` | Update stale or changed YAML fields; preserve unaffected content. Write the whole file only on first creation. |
 | `forecast-target-history.tsv` | Audit-only root-task forecast-target history | Append only; corrections add a new target row |
 
@@ -27,12 +27,7 @@ Err on exhaustive useful detail for current state. Do not omit a detail because 
 
 For ECI, record stage `normal` as a context fact. Track main and fast progress under the same task: owners, provisional evidence, current ECI decision, and needed adaptation. [ECI fast path](../explore-critique-implement/references/fast-path.md) defines their relationship; these are paths, not separate stages or automatic lanes. Reconcile missing or stale metadata alongside safe work; records never grant permission.
 
-For material ECI work, keep `exact user source → faithful requested outcome →
-bounded scope` as readable context. A repair stays in its lane when it is
-necessary to meet or prove that outcome. An unadmitted separate-outcome concern is only a
-post-ECI observation or follow-up, never current lane, assignment, code change,
-review, deadline, forecast, or proof program. Reconcile missing or stale
-lineage alongside known work; known work never awaits it.
+For material ECI work, keep `exact user source → faithful requested outcome → bounded scope` readable, and handle repairs, separate-outcome concerns and missing lineage under [Trace material work](../references/requirement-lineage.md#trace-material-work); known work never awaits lineage.
 
 Record authorized child Jobs with stable parent edges, their own outcomes and full ECI evidence, and upward owner routes under the [recursive Job contract](../explore-critique-implement/references/task-orchestrator.md#recursive-child-admission-and-closure). A parent's finished home outcomes do not close unfinished descendants. Admission within inherited authorization does not invent a user requirement.
 
@@ -63,7 +58,7 @@ $HOME/.agent/context/sessions/$SESSION_ID/latest-status-report.yaml    # the rep
 $HOME/.agent/context/sessions/$SESSION_ID/forecast-target-history.tsv # target history
 ```
 
-Do not store any of these files in the project/repo. Keep the canonical filenames above; session-snapshot pruning ignores directories younger than 30 days.
+Store these files outside the project/repo. Keep the canonical filenames above; session-snapshot pruning ignores directories younger than 30 days.
 
 Create `project-understanding.yaml`, `high_level_log.jsonl`, and `latest-status-report.yaml` once. Create `forecasts.yaml` once when the first forecast applies, then update current records in place. Create `forecast-target-history.tsv` with its header at the first `none → A` transition. Follow each file's edit mode above; never delete or recreate these records.
 
@@ -96,7 +91,7 @@ an EOF append to that same canonical file. Never follow a symlink alias.
 Use the command below with explicit `ECI_SESSION_ID` (or `ECI_THREAD_ID`
 when unset), from the intended CWD. A missing canonical JSONL starts empty through normal
 bootstrap; append current events without importing or converting other files.
-Existing JSONL remains append-only. The CLI preserves concrete target safety,
+The CLI preserves concrete target safety,
 detaches shared log inodes, and refreshes `high_level_log.anchor` advisory metadata.
 
 All new canonical entries are one compact JSON object per line, including
@@ -215,18 +210,18 @@ jq -sc 'def epoch: try fromdate catch null;
 
 ## Latest Status Report
 
-`latest-status-report.yaml` holds the single most recent status report as structured YAML. It is the handoff snapshot the next agent or user reads first. Render user-facing reports per `writing-status-reports`.
+`latest-status-report.yaml` holds the single most recent status report as structured YAML. The next agent or user reads it first as the handoff snapshot. Render user-facing reports per `writing-status-reports`.
 
 | Rule | Detail |
 |------|--------|
 | Coverage | Include UTC `timestamp`, `state`, `progress`, `decisions`, `stuck_work_risks`, `verification`, and `next_focus`; include hierarchical tasks, lanes, and forecast projections when applicable. Use mappings and lists for structured detail; do not wrap the report in an opaque Markdown body. |
 | Refresh triggers | After every ledger update, after every material change, before user-waiting stops, before shutdown, after each ECI compaction, and whenever the user asks for status; apply [Update Points](#update-points) timing. |
-| Forecast projection | Derive equivalent native fields from `forecasts.yaml`, including outcome, target, assessment, baseline or recalibration and evidence, dependencies, and applicable scenarios and completion. Render exact lines and tables only in user-facing reports. The report is not a second source of truth. |
+| Forecast projection | Derive equivalent native fields from `forecasts.yaml`, including outcome, target, assessment, baseline or recalibration and evidence, dependencies, and applicable scenarios and completion. Render exact lines and tables only in user-facing reports. |
 | No copying the ledger | Report changed state plus next focus; do not duplicate ledger structure. Cross-reference instead. |
 
 The executable contract and example live in [status-report README](../../eci/tools/status-report/README.md). Before a status response, reconcile the report with the current ledger and `forecasts.yaml`, including applicable work, evidence, and forecast projections. Mark missing, stale, inconsistent, or incomplete source evidence and affected coverage as incomplete; do not infer completeness from schema validation. Use `status-report validate FILE` to check schema and references, then `status-report render FILE` and publish its full output, including when validation reports incomplete reconciliation. Correct known missing sections in YAML and rerender before publication. Validation cannot establish factual truth or reviewer independence. If structural failure prevents rendering, answer the user directly with supported facts, label the response incomplete, and repair the report alongside safe work. Track task hierarchy and top-priority IDs; do not store a progress bar or percentage. Include queue review records when applicable. Forecast values remain projections from `forecasts.yaml`.
 
-Apply the scalar and selective-edit rules in [YAML authoring and native edits](#authoring-and-native-edits) to this report, without the ledger's envelope, record schema, or record-specific ID/type checks. Select changed fields against the latest report and preserve unrelated content. Use the supported schema to retain the status skill's lane, dependency, post-Fast status, forecast and scenario detail. Record changed forecast prior and current targets, reason and evidence; record initial baseline and evidence; record actual completion timestamps for every lane whose required-environment status is closed, without an active deadline. Represent each applicable post-Fast status and every material scenario with its trigger, affected work, duration basis, evidence, assumptions, endpoint and next fact-finding action. Task `id` and `parent_id` preserve hierarchy: a dotted ID's parent is its exact prefix before the final dot, and a root has no parent. Lane `task_id` references that task. Task `owner` executes the task; lane `owner` coordinates the lane. The three lane status values retain distinct readiness meanings. Forecasts remain projections of `forecasts.yaml`.
+Apply the scalar and selective-edit rules in [YAML authoring and native edits](#authoring-and-native-edits) to this report, without the ledger's envelope, record schema, or record-specific ID/type checks. Select changed fields against the latest report and preserve unrelated content. Use the supported schema to retain the status skill's lane, dependency, post-Fast status, forecast and scenario detail. Record changed forecast prior and current targets, reason and evidence; record initial baseline and evidence; record actual completion timestamps for every lane whose required-environment status is closed, without an active deadline. Represent each applicable post-Fast status and every material scenario with its trigger, affected work, duration basis, evidence, assumptions, endpoint and next fact-finding action. Task `id` and `parent_id` preserve hierarchy: a dotted ID's parent is its exact prefix before the final dot, and a root has no parent. Lane `task_id` references that task. Task `owner` executes the task; lane `owner` coordinates the lane. The three lane status values retain distinct readiness meanings.
 
 ```yaml
 timestamp: '2026-10-26T12:00:00Z'
@@ -317,7 +312,7 @@ A current fact lives in one canonical record. Keep only a locator to a current f
 | "Step 1 done. Step 2 done. Step 3 WIP." | "Current: step 3 - <state>. Done: 1, 2 (links)." | - | append each step transition |
 | Narrative of what each agent did | Current owner + last verdict + next action | - | append per-agent action when it produced a material change |
 | Current lane/root forecast values | Rendered link only | Canonical current values | - |
-| Material forecast update | Do not copy current values | Update current record in place | Append the material change |
+| Material forecast update | Locator only | Update current record in place | Append the material change |
 | Existing ledger fact reaffirmed before action changes state | keep existing current fact | - | keep log as-is for pure reaffirmation; append material planning, risk, ownership, authority, or verification change |
 
 Per-ledger-line test: true and load-bearing right now? No -> drop from ledger; if it captures something material that happened, append to the log instead.
@@ -326,7 +321,7 @@ Per-ledger-line test: true and load-bearing right now? No -> drop from ledger; i
 
 A lane is an independently advancing workstream, not an ECI step. Serial implement→review→repair→review→implement stays one lane with one critical path. Create distinct lanes only for independently advancing work with separate ownership or synchronization.
 
-Record lane/root state and next action in `work` records, including owner and outcome links. Preserve dependencies, binding user deadlines and useful milestones as typed current records. Store each relevant forecast locator in `forecast_ref`; do not copy forecast values into the ledger or require rendered Markdown links inside YAML.
+Record lane/root state and next action in `work` records, including owner and outcome links. Preserve dependencies, binding user deadlines and useful milestones as typed current records. Store each relevant forecast locator in `forecast_ref`; do not require rendered Markdown links inside YAML.
 
 Store every current lane/root forecast in `forecasts.yaml`: named outcome, active/inactive status, assessment, target, original baseline, recalibration reason/evidence, ECI base case, and each material downside scenario with its evidence, range, and endpoint. Keep current records there in place. `latest-status-report.yaml` projects these values using `writing-status-reports`.
 
@@ -378,7 +373,7 @@ material facts; these fields do not limit the scenario rules below.
 
 Set `assessment` to `complete` only when every material risk has evidence-supported duration and endpoint ranges, or current evidence resolves the risk. A materially guessed base-case package duration makes it `provisional`; retain each guessed duration and endpoint, exact evidence gap and next fact-finding action. Keep `status` independent of `assessment`. For a provisional forecast, `target_basis` describes the conditional guessed timing and assumptions; any finite target, base case, or displayed spread remains conditional while evidence gaps are open.
 
-Every non-`CLOSED` lane has a current forecast record with its named outcome and target. For each unrepresented active root-task outcome omitted by lane reports, keep one root completion forecast with the full root outcome and target. Root completion is not a child sum or stage. Keep task dependencies and critical-path facts in the ledger; use them to calculate the forecast without copying forecast values back into the ledger.
+Every non-`CLOSED` lane has a current forecast record with its named outcome and target. For each unrepresented active root-task outcome omitted by lane reports, keep one root completion forecast with the full root outcome and target. Root completion is not a child sum or stage. Keep task dependencies and critical-path facts in the ledger; use them to calculate the forecast.
 
 When a lane or root forecast changes, update its current record in `forecasts.yaml` with the outcome and target, then record the prior target, current target, reason, and evidence. Preserve the original baseline. For an initial forecast, record `unchanged`, its baseline, evidence, and `assessment: complete` or `provisional` from the fact-based risk review. If provisional, retain each exact evidence gap and next action and label any finite target conditional. When a lane closes, mark its forecast inactive; actual completion time remains a project fact in the ledger.
 
@@ -441,7 +436,7 @@ For every material forecast update, edit `forecasts.yaml` in place, append to `h
 
 **Rendered status-report examples — not ledger storage**
 
-In a material changed-state user-facing report, emit each canonical forecast line once using `forecasts.yaml`. The persisted YAML report carries equivalent fields as described in [Latest Status Report](#latest-status-report). Do not copy these values into `project-understanding.yaml`.
+In a material changed-state user-facing report, emit each canonical forecast line once using `forecasts.yaml`. The persisted YAML report carries equivalent fields as described in [Latest Status Report](#latest-status-report).
 
 - Next milestone: `Next milestone: <named outcome>`
 - Forecast deadline: `Forecast deadline: <named lane/task outcome> will be finished by <UTC ISO8601>.`
@@ -451,11 +446,11 @@ In a material changed-state user-facing report, emit each canonical forecast lin
 - Dependencies / critical path: `Dependencies / critical path: <none, named dependency + owner/resume, or critical path>`
 - `CLOSED` lane: `Completed: <UTC ISO8601>; no active forecast deadline.`
 
-Every non-`CLOSED` lane names its next milestone and canonical forecast line in the rendered report. For each unrepresented active root-task outcome omitted by lane reports, include the standalone root completion line once. The forecast line itself names the finished outcome using the [forecast outcome wording](#forecast-outcome-wording); a separate `Lane` or `Next milestone` does not substitute, and it never names a critic, reviewer, actor, or stage. Root completion is full root completion, not a child sum or stage.
+Every non-`CLOSED` lane names its next milestone and canonical forecast line in the rendered report. For each unrepresented active root-task outcome omitted by lane reports, include the standalone root completion line once. The forecast line itself names the finished outcome using the [forecast outcome wording](#forecast-outcome-wording); a separate `Lane` or `Next milestone` does not substitute, and it never names a critic, reviewer, actor, or stage.
 
 For a changed lane or root forecast, restate its current canonical line in the same rendered report, then state `Forecast recalibration: <prior UTC ISO8601> → <current UTC ISO8601>; why moved: <why>; supporting evidence: <evidence>.`
 
-A closed forecasted lane/root requires actual quoted `completed_at` UTC in its work record and an inactive canonical forecast. Append material closure to the log and refresh the report with the completion timestamp and absence of an active deadline. Render the completion and initial forecast evidence using the exact lines in `writing-status-reports`. Small non-lane work timestamps are optional. Removing `forecast_ref` alone does not close a forecast. Do not invent or revive a forecast deadline or recalibration.
+A closed forecasted lane/root requires actual quoted `completed_at` UTC in its work record and an inactive canonical forecast. Append material closure to the log and refresh the report with the completion timestamp and absence of an active deadline. Render the completion and initial forecast evidence using the exact lines in `writing-status-reports`. Small non-lane work timestamps are optional. Removing `forecast_ref` alone does not close a forecast.
 
 State dependencies and parallel work. For parallel children, report the single critical-path deadline; child deadlines remain parallel; never add or sum parallel child deadlines into a parent, root, or mission deadline.
 
@@ -481,7 +476,7 @@ Every row records the UTC addition time, root task ID, new UTC target, and a con
 | close | Record material completion normally. | No date row. |
 | correction | Append a correction naming the prior entry and corrected target. | Append the corrected-target row with reason; never rewrite earlier rows. |
 
-This history is audit-only. It never gates work, grants or denies permission, creates a stuck claim, or delays ordinary work. It is not a required session record or work prerequisite. Reconcile a missing, stale, or malformed history alongside ordinary work.
+This history is audit-only: it never gates work, grants or denies permission, creates a stuck claim, or delays ordinary work, and is no session record or work prerequisite. Reconcile a missing, stale, or malformed history alongside ordinary work.
 
 ## YAML Snapshot Contract
 
@@ -558,7 +553,7 @@ documents. These are writing/quality rules, not runtime content permission gates
 
 Edit YAML in place with mikefarah `yq` v4 (`yq4`; `yq4 --version` reports
 mikefarah v4): run `yq4 -i` on the canonical file and pass IDs and text through
-`strenv()`. Do not edit a temporary copy and swap it in. Never write YAML with
+`strenv()`. Never write YAML with
 the jq-based `yq` (version 3.x); it drops comments and quoting. Never redirect a
 tool's output onto its input. Use a native selective text edit instead when
 `yq4` is unavailable or its preview changes more than the diff rule below
@@ -625,8 +620,8 @@ unavailable, use native text inspection. For example:
 yq4 '.records | to_entries[] | select(.value.type == "requirement") | {"id": .key, "source": .value.data.source_text, "context": .value.data.source_context, "acceptance": .value.data.acceptance}' project-understanding.yaml
 ```
 
-Node's existing `yaml` package can also parse for read-only queries; check
-`node -p 'require.resolve("yaml")'`. Do not assume Node or the package is installed.
+Node's existing `yaml` package can also parse for read-only queries; check it is
+installed with `node -p 'require.resolve("yaml")'`.
 The following Bash example rejects parse/key/alias failures but does not certify
 the full schema, allowed authoring subset, truth, freshness or completeness:
 
@@ -644,14 +639,12 @@ permission ceremonies. History/status/forecasts retain their separate contracts.
 
 Update at work start, material state changes, findings/decisions/agreements, milestones, material user input, and existing QA/verdict, handoff, user-waiting stop, and shutdown checkpoints. Apply the dependency order below; these update points do not delay ready independent work.
 
-Every material forecast change updates its current `forecasts.yaml` record in place and applies the same-update recalibration rule to that forecast.
-
 Answer the user before ledger maintenance or coordination when a response is due.
 Advance ready independent work without waiting for ledger, log, forecast, or report maintenance. Before a dependent action, correct the affected current-state records and communicate the material changed facts that action needs, including changed requirements, scope, ownership, controls, evidence, and verification results. Stop or redirect only work invalidated by that correction.
 
 For assignments affected by material user input, use the [capture-and-prepare operation](requirement-assignment.md).
 
-Reconcile the remaining records, append material changes to `high_level_log.jsonl`, and refresh `latest-status-report.yaml` in the same turn, before QA/verdicts, handoff, user-waiting stops, or shutdown. A status must reflect current facts; answering a due user response still comes first. A forecast-only change updates `forecasts.yaml` without rewriting the ledger. Keep this maintenance bounded to changed facts and their affected links; it never grants permission or creates a dispatch gate.
+Reconcile the remaining records, append material changes to `high_level_log.jsonl`, and refresh `latest-status-report.yaml` in the same turn, before QA/verdicts, handoff, user-waiting stops, or shutdown. A status must reflect current facts. Keep this maintenance bounded to changed facts and their affected links; it never grants permission or creates a dispatch gate.
 
 Keep the [`todo` list](../../eci-binding-contract.md#todo-list) in step with the ledger: update it at each state change of a Job, leaf, follow-up or owed action, no later than the matching ledger or log entry. Take each Job's phase name and each follow-up or owed-action task name from its record's `title`.
 
@@ -663,7 +656,7 @@ For a project/task fact change, use this three-pass ledger edit:
 
 Review the whole snapshot at existing QA/verdict, handoff, and shutdown checkpoints. Between checkpoints, review affected subjects and linked contradictions rather than rescanning unrelated state for every event. Shared record contracts stay predictable while domain payloads and sections evolve. A purely additive update retaining stale state is a log-into-ledger defect: replace/delete in place.
 
-Then append to `high_level_log.jsonl` one entry per material change made this turn. Every passed-around fact the stale pass deleted or rewrote becomes a log entry. For a forecast-only change, update its `forecasts.yaml` record and log it without rewriting the ledger.
+Then append to `high_level_log.jsonl` one entry per material change made this turn. Every passed-around fact the stale pass deleted or rewrote becomes a log entry.
 
 Finally refresh `latest-status-report.yaml` using the edit mode above and the coverage in `writing-status-reports`; reflect the updated ledger and/or forecasts. Skip only when this turn produced no current-state or log change.
 
@@ -672,7 +665,7 @@ Finally refresh `latest-status-report.yaml` using the edit mode above and the co
 Reject the ledger if any holds:
 
 - A fresh agent needs the transcript or unstated local memory to recover useful current project/task facts.
-- An authoritative project/task source is named without extracting its relevant current-state facts. Resolve forecast details through the linked `forecasts.yaml` record; never extract forecast values into `project-understanding.yaml`.
+- An authoritative project/task source is named without extracting its relevant current-state facts.
 - Binding requirements, acceptance criteria, material current-understanding corrections, useful recurrence guards, assumptions, risks, decisions, current state, or evidence are missing.
 - Claims cannot be traced to sources, reports, commands, logs, screenshots, or commits.
 - Obsolete states are retained as if current: stale plans, abandoned hypotheses, finished WIP, resolved stuck work, superseded values.
@@ -686,7 +679,6 @@ Reject the ledger if any holds:
 - An unrepresented active root-task outcome omitted by lane reports lacks a full outcome and target record in `forecasts.yaml`.
 - The ledger copies a forecast target, baseline, recalibration, base-case/downside estimate, scenario range, endpoint, or forecast status instead of linking to its `forecasts.yaml` record.
 - Completed forecasted lane/root work lacks actual `completed_at` UTC, its forecast remains active, or the report omits the completion timestamp and absence of an active deadline.
-This is a planning-quality defect: reconcile it alongside safe work without delaying the update.
 - Section titles or memberships no longer fit the content.
 - The high-level log is missing, was edited or truncated in place, lacks entries for material ledger changes or material forecast-only updates made this session, or duplicates current-state synthesis.
 - The latest status report is missing, lacks a UTC timestamp, predates the last ledger update or material forecast-only update, fails `writing-status-reports` coverage (state, progress, decisions, stuck work and risks, verification, next focus), or duplicates ledger structure instead of summarizing changed state.

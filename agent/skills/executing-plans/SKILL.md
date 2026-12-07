@@ -41,20 +41,13 @@ After all tasks complete and verified:
 **STOP executing immediately when:**
 - Hit stuck work proven under the Stuck work rule in `~/.omp/agent/RULES.md`, such as a critical plan gap or an instruction only your partner can clarify
 
-**Ask for clarification rather than guessing.**
-
 ## When to Revisit Earlier Steps
 
 **Return to Review (Step 1) when:**
 - Partner updates the plan based on your feedback
 - Fundamental approach needs rethinking
 
-## Remember
-- Review plan critically first
-- Follow plan steps exactly
-- Don't skip verifications
-- Reference skills when plan says to
-- Stop for proven stuck work; don't guess
+## Git
 - Follow the [Git policy](../../eci-binding-contract.md#git) for selecting and preserving the SSOT checkout and branch.
 
 ## Integration

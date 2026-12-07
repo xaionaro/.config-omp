@@ -18,7 +18,7 @@ This is the normative contract for the Fast Producer and its integration with ma
 - Main ECI explores and reviews concurrently. Provisional Fast work never awaits a pending main design, review, main-path change, or disposition alone. Preserve current ECI decisions and yield only actual conflicting writes under [shared-tree priority](#shared-tree-and-eci-priority).
 - The current Job owner checks incomplete reports against the remaining outcome and applies the Fast revival rule in [Active Job compliance](task-orchestrator.md#active-job-compliance) as it processes the report. A promise to route later, a retained owner label, or a notice to an idle Worker sent other than by `write agent://<id>` does not start work. Preserve the published report route and existing active assignments; avoid duplicate dispatch.
 - Apply [active Job compliance](task-orchestrator.md#active-job-compliance) to Fast progress, activity changes, and completion reports, including its Helpers. Fast's deferred main-path sequence does not waive the duties required by the work it actually performs.
-- When a later report states that a required result claimed complete is unmet, the current Job owner reopens provisional Fast completion and immediately writes that report, unchanged, to `agent://<id>` for the retained idle Fast Worker, which chooses its next bounded action. For an already-active Worker, send that report with `write agent://<id>`; preserve its active assignment and avoid duplicate dispatch. Preserve authorized scope, main-path write priority, and independent progress. The old done claim does not satisfy the unmet criterion; a report that states no unmet required result does not reopen completion.
+- When a later report states that a required result claimed complete is unmet, the current Job owner reopens provisional Fast completion and immediately writes that report, unchanged, to the retained Fast Worker's `agent://<id>`, whether idle or active; the Worker chooses its next bounded action. Preserve any active assignment, authorized scope, main-path write priority, and independent progress, and avoid duplicate dispatch. The old done claim does not satisfy the unmet criterion; a report that states no unmet required result does not reopen completion.
 - For a concrete dependency, capacity constraint, or write conflict, prove any stuck claim under the Stuck work rule in `~/.omp/agent/RULES.md`, then name the affected action, dependency owner, and resume condition. Continue unaffected ready work and resume the awaiting action when the condition clears. An awaiting commit remains unfinished work; preserve the authorized owner and resolve its bounded route. Explicit user cancellation follows normal closure.
 - Genuine Fast completion requires evidence that the original requested result is provisionally achieved, Helper work is integrated, required Producer verification passes, and the Fast Producer has committed each completed, checked Fast-produced issue within its exact scope. Analysis or other outcomes with no file changes need appropriate evidence, not empty commits. Unmet criteria, unfinished execution, missing verification, and pending scoped commits are incomplete.
 - Then finish delegated Fast work and stop the Fast Producer's and its Helpers' write-capable tools, deliver the findings, changes, verification, and commit references, and keep the reusable Worker idle for [post-Fast completion](#post-fast-completion). Main-path work continues. Independent review and final acceptance remain Supervisor-owned; reactivation follows the continuation rule above.
@@ -45,17 +45,15 @@ Use either path's available results once independently verified and the next act
 - Choose each Helper's model and reasoning effort under [Model selection](../SKILL.md#model-selection) for its assigned activity, independently of the Fast Producer's profile.
 - Personally advance other bounded work and validate the provisional Fast result with focused checks, with or without Helpers. Run an early E2E only for a concrete failure or integration uncertainty under the [central ECI E2E policy](../SKILL.md#e2e-cadence-scope-and-timing). Iterate without waiting for main ECI Steps 1–4.
 - Analysis-only requests authorize analysis and evidence only. Preserve secret-handling, destructive-action, external-mutation, unrelated-dirty-work, and target-reread safeguards. Speed grants no broader or irreversible authority.
-- Defer the main path's design/coding-policy/TDD/review sequence for provisional fast work. Run useful focused checks under the [test-efficiency rules](../SKILL.md#test-efficiency); do not run routine E2E between iterations. Any early E2E follows the central policy's shortest-faithful-scope and timing rules. If an early E2E is needed but unavailable, report the missing resource and attempted evidence; never equate proxy checks with E2E.
+- Defer the main path's design/coding-policy/TDD/review sequence for provisional fast work. Run useful focused checks under the [test-efficiency rules](../SKILL.md#test-efficiency). If an early E2E is needed but unavailable, report the missing resource and attempted evidence; never equate proxy checks with E2E.
 - Promptly send actionable discoveries, failed assumptions, observed behavior, tradeoffs, touched targets, and verification limits to the task's current Job owner under the [task-orchestrator handoff rules](task-orchestrator.md#publication-transfer-and-report-drain), for Explorer and Step 2.
-
-Fast Producer E2E follows the [central ECI policy](../SKILL.md#e2e-cadence-scope-and-timing), including per-run timestamps and comparable-run timing.
 
 ## Shared tree and ECI priority
 
-- Both paths use the same checkout and live files. Do not copy the project, branch, stash, or create worktrees to avoid conflicts.
+- Both paths work in the same checkout and live files, without project copies, branches, stashes, or worktrees.
 - Apply the selected ECI design across both paths. Within one outcome, the main-path Implementer has priority over the Fast Producer for overlapping work. Across outcomes, no automatic main/Fast priority applies. Protect unrelated user and other-Job work.
-- Before each write, reread the current target and edit narrowly. If concurrent changes invalidate the edit, reread and adapt; never force a stale whole-file replacement.
-- When Producers need an overlapping target, they contact each other directly and decide whether to separate the work or combine inseparable contributions under [Commits](task-orchestrator.md#commits). Apply the within-outcome precedence above; across outcomes or Jobs, neither path gets automatic priority. Continue unaffected work; ECI does not wait for the Fast result.
+- Before each write, reread the current target and edit narrowly. If concurrent changes invalidate the edit, reread and re-apply it narrowly to the current content.
+- When Producers need an overlapping target, they contact each other directly and decide whether to separate the work or combine inseparable contributions under [Commits](task-orchestrator.md#commits). Apply the within-outcome precedence above. Continue unaffected work; ECI does not wait for the Fast result.
 - Attribute results to the state exercised. A relevant concurrent change makes affected results stale; rerun them.
 
 ## Main ECI quality responsibility
@@ -75,21 +73,21 @@ After scope-screening and priority ranking, maintain one concise, actionable `TO
 
 An unadmitted separate-outcome issue remains post-ECI; its TODO is the only code change directed at that issue. Do not investigate or repair it, or create a separate issue-specific lane, stuck claim, deadline, forecast, proof, or review. Remove the TODO when the issue is fixed.
 
-Reviewers report only. The assigned Implementer authors the TODO within the ordinary implementation, full current-diff review, and checkpoint flow; review the complete diff, not only the TODO hunk. If no current assignment covers it, the published Job owner routes a bounded TODO-only Implementer assignment under [repository-edit routing](coordinator.md#engage-and-route). The Supervisor authors no new tracked contribution; its self-edit hatch changes routing only and grants no staging or commit authority.
+Reviewers report only. The assigned Implementer authors the TODO within the ordinary implementation, full current-diff review, and checkpoint flow; review the complete diff, not only the TODO hunk. If no current assignment covers it, the published Job owner routes a bounded TODO-only Implementer assignment under [repository-edit routing](coordinator.md#engage-and-route). The Supervisor's self-edit hatch changes routing only and grants no staging or commit authority.
 
 ## Evidence can reopen design
 
-- The current Job owner sends each Fast report, unchanged, to the Explorer of any running Step 1. It sends a report with evidence against the selected design to a Step 2 critic under [Step 2](../SKILL.md#step-handoffs) and any other report to the Job's next fresh Step 2 critic; that critic verifies the report's discoveries. The Supervisor retains cross-Job decisions and final acceptance.
-- When that critic decides that the evidence shows a [redesign finding](../../references/workflow-runtime/review-policy.md#gate-evaluation), the current Job owner returns affected work to Steps 1–2. Suspend only dependent implementation/review; keep independent work moving. The Supervisor retains cross-Job decisions.
+- The current Job owner sends each Fast report, unchanged, to the Explorer of any running Step 1. It sends a report with evidence against the selected design to a Step 2 critic under [Step 2](../SKILL.md#step-handoffs) and any other report to the Job's next fresh Step 2 critic; that critic verifies the report's discoveries.
+- When that critic decides that the evidence shows a [redesign finding](../../references/workflow-runtime/review-policy.md#gate-evaluation), the current Job owner returns affected work to Steps 1–2. Suspend only dependent implementation/review; keep independent work moving.
 - The selected ECI design controls quality, and the within-outcome precedence above controls overlapping main/Fast edits. Neither rule dismisses contradictory evidence. The Fast Producer proposes alternatives; Step 2 selects the authoritative winner.
 - The critic decides every other correction as a patch under [Step 4](../SKILL.md#step-handoffs). Unsupported preferences and ordinary fast edits do not restart design.
 
 ## Adoption, review, and closure
 
 - Report fast results as provisional with exact evidence and limits. Fast E2E is producer evidence, not acceptance or independent review.
-- After each changed Fast issue is complete and checked, the Fast Producer makes its own exact scoped checkpoint commit, including integrated Helper changes. Keep distinct Fast issues in separate checkpoints; only contributing Producers may agree that inseparable work shares one joint checkpoint. Commit each issue promptly; do not wait for remaining milestones, main-path adoption, or Step 4. Outcomes without file changes need evidence, not empty commits.
+- After each changed Fast issue is complete and checked, the Fast Producer makes its own exact scoped checkpoint commit, including integrated Helper changes. Keep distinct Fast issues in separate checkpoints; only contributing Producers may agree that inseparable work shares one joint checkpoint. Commit each issue promptly; do not wait for remaining milestones, main-path adoption, or Step 4.
 - Commit under [Commits](task-orchestrator.md#commits) and send each checkpoint's handoff report through the published Job owner to the Supervisor.
-- The main-path Implementer inspects retained Fast changes in place, adopts or revises them under the selected winner, and runs focused checks. Required final E2E follows the central policy after post-Fast implementation is complete. No copying or redundant rewrite is needed.
+- The main-path Implementer inspects retained Fast changes in place, adopts or revises them under the selected winner, and runs focused checks. Required final E2E follows the central policy after post-Fast implementation is complete.
 - While an overlap is unresolved, keep that issue checkpoint-pending, name the overlap, and continue unaffected work; never silently treat it as committed or include unrelated/in-flight changes.
 - The current Job owner reconciles every Fast finding and Fast-originated changed hunk under [post-Fast completion](#post-fast-completion), then tracks each in-scope inventory item into review and sends reports and evidence to the Supervisor. Retained Fast hunks are cumulative code targets. When a preceding baseline contains adopted Fast changes, include its unreviewed hunks in the iteration's review scope; never exclude them as predecessor context.
 - Neither producer supplies its own independent acceptance reviews. Step 4 runs the fresh independent final E2E required by the central policy.
@@ -99,8 +97,6 @@ Reviewers report only. The assigned Implementer authors the TODO within the ordi
 ## Post-Fast completion
 
 The published Job owner coordinates task-local post-Fast dispatch and evidence under the [task-orchestrator contract](task-orchestrator.md#authority-and-reporting). The Supervisor retains closed-Job evidence, acceptance, and teardown.
-
-Main ECI may advance and review iterations concurrently with Fast.
 
 After the current Job owner confirms genuine Fast completion to the Supervisor, report post-Fast status
 `FOLLOWUP` while the required sequence below remains unaccepted. Use
@@ -115,22 +111,18 @@ End either post-Fast status on Supervisor acceptance or explicit user closure.
 Keep these statuses outside lane Implementation/Test/Prod readiness; see
 [status guidance](../../writing-status-reports/SKILL.md#multi-lane-mission-status).
 
-A genuine Fast completion restarts the normal path from a fresh Step 1.
-
 Any Step 4 review that runs concurrently before this restart is intermediate only and never acceptance. The normal path remains incomplete until this post-Fast sequence passes for the task:
 
-1. The current Job owner verifies [genuine Fast completion](#outcome-continuation-and-completion), including the full provisional outcome, producer verification, the Fast Producer's scoped commits, finished and integrated Fast Helper work, and stopped Fast/Helper write-capable tools. It sends this evidence to the Supervisor. Main-path writers may continue. A completed audit, milestone, agent turn, write-yield, idle label, timeout, or cancellation is not Fast completion. Keep Fast idle while the main ECI path performs the following steps; Fast need not wait for Supervisor acceptance to finish.
+1. The current Job owner verifies [genuine Fast completion](#outcome-continuation-and-completion). It sends this evidence to the Supervisor. Main-path writers may continue. A completed audit, milestone, agent turn, write-yield, idle label, timeout, or cancellation is not Fast completion. Keep Fast idle while the main ECI path performs the following steps; Fast need not wait for Supervisor acceptance to finish.
    - The Fast Producer's completion report enumerates every finding and changed hunk from the Fast Producer and its Helpers.
    - Include findings with no retained hunk and changes that are retained, revised, non-retained, superseded, or reverted.
    - Inventory states retained, revised, non-retained, superseded, and reverted are provenance only, not canonical dispositions; no inventory state implies a disposition.
    - The current Job owner reconciles task-local findings with shared state and sends reports and evidence to the Supervisor.
    - This complete inventory is review context, never a manifest, receipt, or admission/write gate.
-   - Final acceptance requires every in-scope inventory item to have a disposition and evidence.
 2. Restart main ECI at a fresh Step 1.
    - The current Job owner assigns the reusable Explorer a new Step 1 exploration of the final shared scoped code, started after Fast completion.
    - The Explorer scope-screens every Fast finding and every Fast-originated changed hunk against `exact user source → faithful requested outcome → bounded scope` and proposes only repairs necessary to meet or prove that outcome; the fresh Step 2 critic decides scope.
    - Keep every Fast-originated hunk in inventory/review context; do not expand authorization. An unadmitted separate-outcome finding stays a post-ECI observation/follow-up and creates no issue-specific repair, review, proof, or acceptance work. Allow only the TODO comment defined under [Main ECI quality responsibility](#main-eci-quality-responsibility) for an already-discovered code issue; include its hunk in ordinary current-diff review and keep the issue in inventory context only.
-   - The Explorer reviews every in-scope Fast finding and every in-scope Fast-originated changed hunk for quality.
    - The Explorer reviews each in-scope inventory item against original requirements and quality standards, alongside retained main-path changes. Reread current targets and relevant surrounding code. Prior exploration, diffs, and passing tests are context, not this new exploration.
 3. A fresh Step 2 critic independently assesses the current sources and Explorer's options.
    - The fresh Step 2 critic reviews every in-scope Fast finding and every in-scope Fast-originated changed hunk and decides exactly one canonical disposition for each in-scope inventory item: retain, revise, replace, superseded, resolved-with-evidence, or policy-valid deferred-with-reason, under [main ECI quality responsibility](#main-eci-quality-responsibility).
@@ -143,8 +135,6 @@ Any Step 4 review that runs concurrently before this restart is intermediate onl
    - Missing evidence invalidates only that defer conclusion; it never waives criteria or gates unrelated bounded work.
    - Preserve qualifying code; make only justified changes through the main-path Implementer.
    - The Implementer fixes every routed `treatment: now` finding and fixes or justifies every retained Fast finding and every retained Fast-originated change under that selected winner, including no-hunk findings.
-   - Every no-hunk retain or resolved-with-evidence outcome requires evidence.
-   - The Implementer implements those routed revise/replace changes and validates retained/revised changes.
    - The Implementer supplies evidence for no-hunk resolutions and for non-retained, superseded, reverted, resolved, and deferred outcomes.
    - Run required focused checks and checkpoint changed iterations normally. Reserve triggered final E2E for the stabilized candidate under the central policy.
 4. After the fresh Step 1, Step 2, and Implementer disposition, the final cumulative Step 4 independently reviews the final cumulative scoped state even when no further edits are needed.
@@ -152,8 +142,7 @@ Any Step 4 review that runs concurrently before this restart is intermediate onl
    - The final cumulative Step 4 leaves no unresolved in-scope `treatment: now` finding or failed-eligibility `revise`/`replace` needing implementation.
    - Unadmitted separate-outcome observations remain outside acceptance; admitted child outcomes retain their own acceptance evidence.
    - Aggregate all required critics and the final E2E pair when triggered, resolve remaining `now` findings, and verify coverage of the current state before completing the normal path or accepting the task.
-   - Earlier reviews alone cannot satisfy this sequence.
 
-Reopened provisional Fast completion invalidates this sequence even without resumed writes. Resumed Fast writes invalidate this sequence; after Fast finishes again, repeat it. Restart from fresh Step 1 after renewed genuine Fast completion. Later main-path or interacting task edits refresh affected review and verification; [redesign findings](../../references/workflow-runtime/review-policy.md#gate-evaluation) return through Steps 1–2. Independent sibling tasks keep advancing.
+Reopened provisional Fast completion or resumed Fast writes invalidate this sequence; after renewed genuine Fast completion, repeat it from a fresh Step 1. Later main-path or interacting task edits refresh affected review and verification; [redesign findings](../../references/workflow-runtime/review-policy.md#gate-evaluation) return through Steps 1–2. Independent sibling tasks keep advancing.
 
 Cancellation uses user closure, never a clean pass or substitute Fast completion. Preserve changes and evidence, observe task-owned writers stopped, and keep uncancelled siblings active under the existing closure rules.

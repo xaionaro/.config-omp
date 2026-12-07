@@ -4,25 +4,7 @@ Browser-based visual brainstorming companion for showing mockups, diagrams, and 
 
 ## When to Use
 
-Decide per-question, not per-session. The test: **would the user understand this better by seeing it than reading it?**
-
-**Use the browser** when the content itself is visual:
-
-- **UI mockups** — wireframes, layouts, navigation structures, component designs
-- **Architecture diagrams** — system components, data flow, relationship maps
-- **Side-by-side visual comparisons** — comparing two layouts, two color schemes, two design directions
-- **Design polish** — when the question is about look and feel, spacing, visual hierarchy
-- **Spatial relationships** — state machines, flowcharts, entity relationships rendered as diagrams
-
-**Use the terminal** when the content is text or tabular:
-
-- **Requirements and scope questions** — "what does X mean?", "which features are in scope?"
-- **Conceptual A/B/C choices** — picking between approaches described in words
-- **Tradeoff lists** — pros/cons, comparison tables
-- **Technical decisions** — API design, data modeling, architectural approach selection
-- **Clarifying questions** — anything where the answer is words, not a visual preference
-
-A question *about* a UI topic is not automatically a visual question. "What kind of wizard do you want?" is conceptual — use the terminal. "Which of these wizard layouts feels right?" is visual — use the browser.
+Decide per question under brainstorming SKILL.md **Per-question decision**.
 
 ## How It Works
 
@@ -43,7 +25,7 @@ scripts/start-server.sh --project-dir /path/to/project
 
 Save `screen_dir` and `state_dir` from the response. Tell user to open the URL.
 
-**Finding connection info:** The server writes its startup JSON to `$STATE_DIR/server-info`. If stdout was not captured because the command is still running in foreground mode, poll the returned shell execution session until `server-info` exists. When using `--project-dir`, check `<project>/.omp/brainstorm/` for the session directory.
+**Finding connection info:** The server writes its startup JSON to `$STATE_DIR/server-info`. In foreground mode, take the startup JSON from the `server-started` event on its output. When using `--project-dir`, check `<project>/.omp/brainstorm/` for the session directory.
 
 **Note:** Pass the project root as `--project-dir` so mockups persist in `.omp/brainstorm/` and survive server restarts. Without it, files go to `/tmp` and get cleaned up. Remind the user to add `.omp/brainstorm/` to `.gitignore` if it's not already there.
 
@@ -56,13 +38,13 @@ Run `scripts/start-server.sh` with the shell execution tool:
 scripts/start-server.sh --project-dir /path/to/project
 ```
 
-If foreground mode is needed, keep the returned execution session running and poll it while the visual companion is active:
+If foreground mode is needed, run it as an omp named service whose ready log matches `server-started`; take the startup JSON from that event, because `server-info` is written after the log; stop the service when the visual companion is done:
 
 ```bash
 scripts/start-server.sh --project-dir /path/to/project --foreground
 ```
 
-Keep the session id. Poll it with the shell execution tool as needed; read `$STATE_DIR/server-info` to recover the URL and port.
+To recover the URL and port later, read `$STATE_DIR/server-info`.
 
 If the URL is unreachable from your browser (common in remote/containerized setups), bind a non-loopback host:
 
@@ -80,7 +62,7 @@ Use `--url-host` to control what hostname is printed in the returned URL JSON.
 1. **Check server is alive**, then **write HTML** to a new file in `screen_dir`:
    - Before each write, check that `$STATE_DIR/server-info` exists. If it doesn't (or `$STATE_DIR/server-stopped` exists), the server has shut down — restart it with `start-server.sh` before continuing. The server auto-exits after 30 minutes of inactivity.
    - Use semantic filenames: `platform.html`, `visual-style.html`, `layout.html`
-   - **Never reuse filenames** — each screen gets a fresh file
+   - **Never reuse filenames** — each screen gets a fresh file. For iterations use `layout-v2.html`, `layout-v3.html`.
    - Write or update screen HTML with normal omp file edits; do not use shell heredocs or `cat` commands
    - Server automatically serves the newest file
 
@@ -249,13 +231,6 @@ If `$STATE_DIR/events` doesn't exist, the user didn't interact with the browser 
 - **2-4 options max** per screen
 - **Use real content when it matters** — for a photography portfolio, use actual images (Unsplash). Placeholder content obscures design issues.
 - **Keep mockups simple** — focus on layout and structure, not pixel-perfect design
-
-## File Naming
-
-- Use semantic names: `platform.html`, `visual-style.html`, `layout.html`
-- Never reuse filenames — each screen must be a new file
-- For iterations: append version suffix like `layout-v2.html`, `layout-v3.html`
-- Server serves newest file by modification time
 
 ## Cleaning Up
 

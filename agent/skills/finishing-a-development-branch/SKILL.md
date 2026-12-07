@@ -11,18 +11,11 @@ Finish development work using the authorized integration or preservation action.
 
 **Core principle:** Verify tests → honor the requested action → preserve authoritative and unrelated work.
 
-**Announce at start:** "I'm using the finishing-a-development-branch skill to complete this work."
-
 ## The Process
 
 ### Step 1: Verify Tests
 
-**Before finishing, verify tests pass:**
-
-```bash
-# Run project's test suite
-npm test / cargo test / pytest / go test ./...
-```
+Run the checks testing-discipline selects for the changed code: its tests and its callers' tests.
 
 **If tests fail:**
 ```
@@ -44,33 +37,10 @@ Follow the [Git policy](../../eci-binding-contract.md#git) to identify the SSOT 
 ### Step 3: Finish the Work
 
 - Default to preserving the checkout and branch and reporting their state. If the user requested an applicable finishing action, perform it without an extra permission question.
-- For an authorized local merge, establish distinct source and destination branches from context; never merge a branch into itself. Preserve the SSOT branch and checkout. Verify tests on the merged result.
-- Push only on explicit user request. Create a pull request when requested, using the identified source and destination and a concise summary and Test Plan.
+- For an authorized local merge, establish distinct source and destination branches from context; never merge a branch into itself. Preserve the SSOT branch and checkout. Run those checks on the merged result.
+- Create a pull request when requested, using the identified source and destination and a concise summary and Test Plan.
 - Do not automatically pull, delete branches, or remove worktrees after integration. Preserve unrelated user data.
 - Discard only an owned, authorized disposable experiment. Identify its exact affected branch, checkout, commits, and uncommitted changes, then require explicit confirmation before disposal. Never discard the SSOT branch or checkout.
-
-## Common Mistakes
-
-**Skipping test verification**
-- **Problem:** Merge broken code, create failing PR
-- **Fix:** Verify tests before finishing.
-
-**Automatic cleanup**
-- **Problem:** Removing authoritative or unrelated work after integration.
-- **Fix:** Preserve it; discard only confirmed, owned, authorized disposable experiments.
-
-## Red Flags
-
-**Never:**
-- Proceed with failing tests
-- Merge without verifying tests on result
-- Delete work without confirmation
-- Force-push without explicit request
-
-**Always:**
-- Verify tests before finishing
-- Preserve the SSOT branch and checkout
-- Confirm before discarding an owned, authorized disposable experiment
 
 ## Integration
 

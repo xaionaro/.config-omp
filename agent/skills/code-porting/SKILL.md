@@ -1,11 +1,11 @@
 ---
 name: code-porting
-description: Use when porting code, features, or capabilities from one codebase/project to another — extracts exhaustive feature inventory, analyzes gaps against target, designs porting plan through adversarial critique loops, then implements via explore-critique-implement.
+description: Use when porting code, features, or capabilities from one codebase/project to another, including backports across forks, subsystem migrations, and adopting patterns from a source codebase.
 ---
 
 # Code Porting
 
-Port code between codebases through exhaustive extraction, adversarial critique, and gated implementation. When ECI or ATE owns the current work, route agent-owned phases through that protocol. Outside ECI/ATE, use standard subagents (spawn a subagent) only when higher-priority omp instructions allow delegation and the user explicitly requests subagents, parallel agents, delegated work, or dedicated agents. Do not launch omp agents through shell wrappers.
+Port code between codebases through exhaustive extraction, adversarial critique, and gated implementation.
 
 ## When to use
 
@@ -18,7 +18,7 @@ Port code between codebases through exhaustive extraction, adversarial critique,
 
 ## Agent separation
 
-Every numbered phase below has a separate role and artifact. No role serves dual purposes. When ECI or ATE owns the current work, route those roles through that protocol. Outside ECI/ATE, run phases as separate standard subagents only after explicit user delegation; otherwise perform them locally while preserving role boundaries and critique gates. If the user explicitly requires dedicated agents and standard agent tools are unavailable, hard-escalate instead of substituting local artifacts.
+Every numbered phase below has a separate role and artifact. No role serves dual purposes. When ECI or ATE owns the current work, route those roles through that protocol. Outside ECI/ATE, run phases as separate standard subagents only when higher-priority omp instructions allow delegation and after explicit user delegation; otherwise perform them locally while preserving role boundaries and critique gates. If the user explicitly requires dedicated agents and standard agent tools are unavailable, hard-escalate instead of substituting local artifacts.
 
 Propagate **original user requirements verbatim** to every subagent prompt.
 Every subagent prompt must quote the Stop-hook handling item of dispatching-parallel-agents's [2. Create Focused Agent Tasks](../dispatching-parallel-agents/SKILL.md#2-create-focused-agent-tasks).
@@ -200,7 +200,7 @@ Verdict: PASS (with NITs) or FAIL (with mandatory fixes). On FAIL, loop back to 
 
 ## Phase 6: User configuration
 
-Exit plan mode. Present the final plan to the user:
+Present the final plan to the user:
 
 - Full task list with ordering.
 - Unresolved critic issues (if any).
@@ -244,14 +244,11 @@ When ATE is outer, it may run independent tasks in parallel while routing each b
 |---------|-----|
 | Shell-launched omp process used for a phase | Stop. Use a standard subagent (spawn a subagent); hard-escalate if unavailable |
 | Main thread implements agent-owned work | Route it through the owning ECI/ATE workflow; outside those workflows, spawn only under the generic delegation rule. |
-| Same agent doing extraction + gap analysis | Banned. Separate agents per phase |
 | Feature list suspiciously short (<5 entries for non-trivial source) | Re-spawn extractor with "you are under-listing" |
 | Critique agrees with everything | Re-spawn with harsher prompt: "zero survivors is valid" |
 | Meta-critique rubber-stamps the critique | Re-spawn: "the critic may be wrong — prove it or prove they're right" |
 | Skipping Phase 4 (meta-critique) | Never skip. Single-critic bias is the failure mode this prevents |
 | Plan designer ignoring critic feedback in loop | Include critic feedback verbatim in 5a re-prompt |
-| Implementation skipping `explore-critique-implement` | Every porting task uses the full skill. No raw implementation |
-| User requirements lost in subagent prompts | Propagate original requirements verbatim to every agent |
 
 ## Relationship to other skills
 
