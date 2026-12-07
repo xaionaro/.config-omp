@@ -153,7 +153,7 @@ func TestDisabledModeControlLeavesAnActiveGoalRunning(t *testing.T) {
 	jobs := 0
 	for _, busy := range []bool{false, true} {
 		status := ControlMessage{Op: OpStatus, Generation: 1, SessionFile: r.journal, SessionID: "S", Goal: "active",
-			GoalID: "G", Idle: !busy, Jobs: &jobs}
+			GoalID: "G", Idle: !busy, Jobs: &jobs, Conn: r.s.conn, LeafID: "p"}
 		require.NoError(t, r.m.decide(ctx, r.s, nil, status))
 	}
 
@@ -238,7 +238,7 @@ func TestADifferingBuildWithDisabledModeControlKeepsTheGoalRunning(t *testing.T)
 	r.m.evaluate(ctx, r.s)
 	jobs := 0
 	status := ControlMessage{Op: OpStatus, Generation: 1, SessionFile: r.journal, SessionID: "S", Goal: "active",
-		GoalID: "G", Idle: true, Jobs: &jobs}
+		GoalID: "G", Idle: true, Jobs: &jobs, Conn: r.s.conn, LeafID: "p"}
 
 	require.NoError(t, r.m.decide(ctx, r.s, nil, status))
 

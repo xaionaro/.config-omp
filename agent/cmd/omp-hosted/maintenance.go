@@ -195,6 +195,12 @@ type session struct {
 	lastSeq int
 	// dirty is a readiness change seen while a status request was pending; its answer is followed by a fresh one.
 	dirty bool
+	// rebase is a new file seen at the journal path, adopted as the writer only when the generation reports this
+	// journal again.
+	rebase *unmetrecord.Version
+	// foreign marks a journal outside this project's hosted store (stock's session picker can open one): stock keeps
+	// its lifecycle and maintenance is off until the session returns to the store.
+	foreign bool
 	// seqDeadline is when the pending status request s.seq is given up.
 	seqDeadline time.Time
 	// stock is the pinned executable the current generation was started from; the mode-control query of an
@@ -328,6 +334,7 @@ func (m Maintainer) onMessage(
 			return nil
 		}
 		s.seq = 0
+		m.applyRebase(s, msg)
 		dirty := s.dirty
 		s.dirty = false
 		if err := m.decide(ctx, s, watcher, msg); err != nil {
@@ -378,6 +385,10 @@ func (m Maintainer) attach(
 	if s.journal == "" {
 		return
 	}
+	s.foreign = !m.inHostedStore(s.journal)
+	if s.foreign {
+		m.Term.Notice("omp-hosted: this session is outside the hosted store; its journal is not bounded while it is open")
+	}
 	if err := watcher.Add(filepath.Dir(s.journal)); err != nil {
 		logger.Warnf(ctx, "omp-hosted: watching %q: %v", s.journal, err)
 	}
@@ -391,14 +402,23 @@ func (m Maintainer) evaluate(
 	ctx context.Context,
 	s *session,
 ) {
-	if s.journal == "" || s.unmet {
+	if s.journal == "" || s.unmet || s.foreign {
 		return
 	}
 	info, err := os.Stat(s.journal)
 	if err != nil {
 		return
 	}
-	s.size, s.version = info.Size(), unmetrecord.VersionOf(info)
+	v := unmetrecord.VersionOf(info)
+	switch {
+	case s.version.Ino == 0, v.Dev == s.version.Dev && v.Ino == s.version.Ino:
+		s.version = v
+	default:
+		// Another file at the path: a native rewrite is adopted only once the generation reports this journal
+		// again (applyRebase); until then the old writer identity stands and no cut can hold.
+		s.rebase = &v
+	}
+	s.size = v.Size
 	s.trigger = TriggerFor(s.size)
 	if s.record != nil && s.record.Identity.Version != s.version {
 		if err := s.record.Grow(m.UnmetDir, s.version); err != nil {
@@ -634,7 +654,7 @@ func (m Maintainer) cut(
 		}
 		return nil
 	}
-	return m.finishHandoff(ctx, s, watcher, cut, sealed, sel)
+	return m.finishHandoff(ctx, s, watcher, cut, final, sel)
 }
 
 // finishHandoff continues a cut whose generation stopped and settled, within ctx's budget: it places the stopped
@@ -734,7 +754,11 @@ func sameCut(
 	sealed ControlMessage,
 	s *session,
 ) bool {
-	if sealed.SessionFile != s.journal || sealed.SessionID != s.id {
+	if sealed.SessionFile != s.journal || sealed.SessionID != s.id || sealed.Conn != s.conn || sealed.Goal != before.Goal {
+		return false
+	}
+	// A settled session writes nothing: its branch leaf must not have moved. A busy one moves it all the time.
+	if (cut == SealNormal || cut == SealQuiet) && (sealed.LeafID == "" || sealed.LeafID != before.LeafID) {
 		return false
 	}
 	goal := ParseGoalStatus(sealed.Goal)
@@ -1298,4 +1322,37 @@ func (m Maintainer) observe(s *session) {
 	if info, err := os.Stat(s.journal); err == nil {
 		s.size, s.version = info.Size(), unmetrecord.VersionOf(info)
 	}
+}
+
+// inHostedStore reports whether journal lies directly in this project's hosted session store, both read with
+// symlinks resolved; an unreadable path is outside.
+//
+// Example: if !m.inHostedStore(hello.SessionFile) { leave it to stock }.
+func (m Maintainer) inHostedStore(journal string) bool {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(journal))
+	if err != nil {
+		return false
+	}
+	store, err := filepath.EvalSymlinks(m.Host.SessionDir)
+	return err == nil && dir == store
+}
+
+// applyRebase adopts a new file at the journal path as its writer once a sample of the generation reports the same
+// journal and session again and the path still holds that file.
+//
+// Example: m.applyRebase(s, status).
+func (m Maintainer) applyRebase(
+	s *session,
+	status ControlMessage,
+) {
+	if s.rebase == nil || status.SessionFile != s.journal || status.SessionID != s.id {
+		return
+	}
+	info, err := os.Stat(s.journal)
+	if err == nil {
+		if v := unmetrecord.VersionOf(info); v.Dev == s.rebase.Dev && v.Ino == s.rebase.Ino {
+			s.version = v
+		}
+	}
+	s.rebase = nil
 }

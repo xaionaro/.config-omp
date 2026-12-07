@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -68,7 +69,7 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 		"*extensionHandlers.modeControl*) echo '{\"key\":\"extensionHandlers.modeControl\",\"value\":true}'; exit 0;;\n"+
 		"esac\nexec sleep 300\n")
 	r.m = Maintainer{
-		Host:     Host{Stock: stock, Archive: unchangedArchive(t, dir), Scope: testScope},
+		Host:     Host{Stock: stock, Archive: unchangedArchive(t, dir), Scope: testScope, SessionDir: dir},
 		Term:     &Terminal{in: devnull, out: out},
 		Control:  control,
 		UnmetDir: filepath.Join(dir, "unmet"),
@@ -129,7 +130,7 @@ func (r *cutRig) fake(
 				goal = "active"
 			}
 			send(ControlMessage{Op: OpStatus, Seq: m.Seq, Generation: 1, SessionFile: r.journal, SessionID: "S",
-				Goal: goal, GoalID: state.goalID, Idle: !busy, Jobs: &jobs})
+				Goal: goal, GoalID: state.goalID, Idle: !busy, Jobs: &jobs, LeafID: "p"})
 		case OpArm:
 			status := "active"
 			if state.c4 == "gated" {
@@ -196,7 +197,7 @@ func (r *cutRig) decideAfter(
 	change()
 	jobs := 0
 	status := ControlMessage{Op: OpStatus, Generation: 1, SessionFile: r.journal, SessionID: "S", Goal: "inactive",
-		Idle: !busy, Jobs: &jobs}
+		Idle: !busy, Jobs: &jobs, Conn: r.s.conn, LeafID: "p"}
 	return r.m.decide(ctx, r.s, nil, status)
 }
 
@@ -355,4 +356,60 @@ func unchangedArchive(
 	path := filepath.Join(dir, "archive-unchanged")
 	writeExecutable(t, path, "#!/bin/sh\necho '{\"outcome\":\"failed\",\"published\":false}'\nexit 1\n")
 	return path
+}
+
+func TestTheWriterAndStoreAreAuthorizedBeforeAnyCut(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	t.Run("a journal outside the hosted store keeps stock's lifecycle", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{})
+		defer func() { _ = r.s.gen.Retire(ctx) }()
+		watcher, err := fsnotify.NewWatcher()
+		require.NoError(t, err)
+		defer watcher.Close()
+		outside := filepath.Join(t.TempDir(), "other.jsonl")
+		require.NoError(t, os.WriteFile(outside, nil, 0o600))
+		require.NoError(t, os.Truncate(outside, ceilingSize))
+
+		r.m.attach(ctx, r.s, watcher, ControlMessage{Op: OpHello, Generation: 1, Conn: r.s.conn, SessionFile: outside,
+			SessionID: "O"})
+		r.m.evaluate(ctx, r.s)
+
+		assert.Zero(t, r.s.seq, "no maintenance on a session the picker opened elsewhere")
+		r.m.attach(ctx, r.s, watcher, ControlMessage{Op: OpHello, Generation: 1, Conn: r.s.conn, SessionFile: r.journal,
+			SessionID: "S"})
+		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
+		r.m.evaluate(ctx, r.s)
+		assert.NotZero(t, r.s.seq, "back in the store, maintenance resumes")
+	})
+	t.Run("a new file at the path is not the writer until the generation reports it", func(t *testing.T) {
+		t.Parallel()
+		r := newCutRig(t, fakeState{})
+		defer func() { _ = r.s.gen.Retire(ctx) }()
+		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
+		r.m.evaluate(ctx, r.s)
+		writer := r.s.version
+		require.NoError(t, os.WriteFile(r.journal+".new", nil, 0o600))
+		require.NoError(t, os.Truncate(r.journal+".new", maintenanceSize+2))
+		require.NoError(t, os.Rename(r.journal+".new", r.journal))
+
+		r.m.evaluate(ctx, r.s)
+
+		assert.Equal(t, writer.Ino, r.s.version.Ino, "a file event alone does not rebase the writer")
+		r.m.applyRebase(r.s, ControlMessage{SessionFile: r.journal, SessionID: "S"})
+		assert.NotEqual(t, writer.Ino, r.s.version.Ino, "the generation's own report adopts the rewrite")
+	})
+	t.Run("a moved leaf at the final sample is no settled cut", func(t *testing.T) {
+		t.Parallel()
+		jobs := 0
+		before := ControlMessage{SessionFile: "j", SessionID: "S", Goal: "inactive", Idle: true, Jobs: &jobs, LeafID: "a"}
+		final := before
+		final.LeafID = "b"
+		assert.False(t, sameCut(SealNormal, before, final, &session{journal: "j", id: "S"}))
+		paused := before
+		paused.Goal = "paused"
+		assert.False(t, sameCut(SealNormal, before, paused, &session{journal: "j", id: "S"}), "paused is not inactive")
+		assert.True(t, sameCut(SealNormal, before, before, &session{journal: "j", id: "S"}))
+	})
 }
