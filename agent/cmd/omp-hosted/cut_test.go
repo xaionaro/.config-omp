@@ -357,7 +357,8 @@ func unchangedArchive(
 ) string {
 	t.Helper()
 	path := filepath.Join(dir, "archive-unchanged")
-	writeExecutable(t, path, "#!/bin/sh\necho '{\"outcome\":\"failed\",\"published\":false}'\nexit 1\n")
+	writeExecutable(t, path, "#!/bin/sh\n"+archiveArgs+"echo \"{\\\"outcome\\\":\\\"failed\\\",\\\"published\\\":false,"+
+		"\\\"unchanged\\\":true,\\\"path\\\":\\\"$p\\\",\\\"session\\\":\\\"$s\\\"}\"\nexit 1\n")
 	return path
 }
 
@@ -416,3 +417,6 @@ func TestTheWriterAndStoreAreAuthorizedBeforeAnyCut(t *testing.T) {
 		assert.True(t, sameCut(SealNormal, before, before, &session{journal: "j", id: "S"}))
 	})
 }
+
+// archiveArgs is a fake archiver's prologue that reads place's -path and -session into $p and $s.
+const archiveArgs = "while [ $# -gt 0 ]; do case \"$1\" in -path) p=$2;; -session) s=$2;; esac; shift; done\n"

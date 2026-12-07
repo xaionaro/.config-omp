@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -113,6 +114,13 @@ type PlaceResult struct {
 	Preferred bool `json:"preferred"`
 	// Reason says why nothing was placed.
 	Reason Reason `json:"reason,omitempty"`
+	// Session is the stopped session the placement acted for.
+	Session SessionID `json:"session"`
+	// Unchanged is the positive receipt that, after a placement that did not publish, the journal is still exactly
+	// the stopped version.
+	Unchanged bool `json:"unchanged"`
+	// Result is the placed journal's dev:ino:size:mtime-ns, for the successor to be anchored to.
+	Result string `json:"result,omitempty"`
 	// Published reports that the candidate was renamed over the journal: from then on the original is only in Backup.
 	// A placed outcome also needs the directory sync; published without it is not proven durable.
 	Published bool `json:"published"`
@@ -151,6 +159,26 @@ func (a Archiver) Place(
 	expect StoppedVersion,
 	sessionID SessionID,
 ) (PlaceResult, error) {
+	res, err := a.place(ctx, path, expect, sessionID)
+	res.Path, res.Session = path, sessionID
+	if !res.Published {
+		// A positive receipt only: the journal is read again and must still be the stopped version.
+		if v, statErr := statVersion(path); statErr == nil && expect.matches(v) {
+			res.Unchanged = true
+		}
+	}
+	return res, err
+}
+
+// place is Place before its receipt.
+//
+// Example: res, err := a.place(ctx, path, expect, sessionID).
+func (a Archiver) place(
+	ctx context.Context,
+	path string,
+	expect StoppedVersion,
+	sessionID SessionID,
+) (PlaceResult, error) {
 	if err := a.Validate(); err != nil {
 		return PlaceResult{}, err
 	}
@@ -180,11 +208,6 @@ func (a Archiver) Place(
 	}
 	if _, why, err := a.preserveTargetBlobs(ctx, t); err != nil || why != "" {
 		return PlaceResult{Outcome: placeConflict, Path: path, Backup: backup, Size: v.Size, Reason: why}, err
-	}
-	if a.Stock != nil {
-		if err := a.Stock.Check(); err != nil {
-			return PlaceResult{Outcome: placeConflict, Path: path, Backup: backup, Size: v.Size}, err
-		}
 	}
 	return a.publishPlacement(ctx, t, backup)
 }
@@ -296,6 +319,13 @@ func (a Archiver) publishPlacement(
 		res.Outcome, res.Reason = placeConflict, why
 		return res, err
 	}
+	// The verdict counts only from the build selected for the cut, checked after the final liveness query.
+	if a.Stock != nil {
+		if err := a.Stock.Check(); err != nil {
+			removeJoin(&err, candidate)
+			return res, err
+		}
+	}
 	if err := os.Chtimes(candidate, time.Time{}, t.Entry.Version.ModTime()); err != nil {
 		removeJoin(&err, candidate)
 		return res, err
@@ -310,6 +340,7 @@ func (a Archiver) publishPlacement(
 		return res, err
 	}
 	res.Size, res.Preferred = info.Size(), info.Size() < compactLimit
+	res.Result = versionText(info)
 	if err := syncDir(filepath.Dir(t.Entry.Path)); err != nil {
 		return res, err
 	}
@@ -386,4 +417,16 @@ type NotOversizedError struct {
 func (e NotOversizedError) Error() string {
 	return strconv.Quote(e.Path) + " is " + strconv.FormatInt(e.Size, 10) + " bytes, within the " +
 		strconv.FormatInt(e.Limit, 10) + "-byte limit"
+}
+
+// versionText writes info's version as dev:ino:size:mtime-ns, the form omp-hosted anchors a successor to.
+//
+// Example: "2049:12:4194304:1765000000000000000".
+func versionText(info os.FileInfo) string {
+	var dev, ino uint64
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		dev, ino = uint64(st.Dev), st.Ino
+	}
+	return strconv.FormatUint(dev, 10) + ":" + strconv.FormatUint(ino, 10) + ":" +
+		strconv.FormatInt(info.Size(), 10) + ":" + strconv.FormatInt(info.ModTime().UnixNano(), 10)
 }

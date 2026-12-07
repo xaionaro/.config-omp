@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -104,6 +105,12 @@ type PlaceReport struct {
 	// Published says the original was already replaced; Outcome reports a failure then only if durability was not
 	// confirmed.
 	Published bool `json:"published"`
+	// Session is the session the placement acted for.
+	Session string `json:"session"`
+	// Unchanged is the archiver's positive receipt that an unpublished placement left the stopped version as is.
+	Unchanged bool `json:"unchanged"`
+	// Result is the placed journal's dev:ino:size:mtime-ns.
+	Result string `json:"result"`
 	// Known says a report was read at all: without one nothing is known about the journal.
 	Known bool `json:"-"`
 }
@@ -697,6 +704,15 @@ func (m Maintainer) finishHandoff(
 		return HandoffError{Journal: s.journal, Step: "settling the placement attempt", Err: err}
 	}
 	notice := ""
+	anchor, proven := placementReceipt(outcome, report, s.journal, s.id, stopped)
+	if !proven && outcome != PlaceConflict {
+		// Nothing positively says where the journal stands: no automatic start on it.
+		m.closeBinding(ctx, sel)
+		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone})
+		m.Term.Notice(manualRecoveryNotice(s.journal, report))
+		return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceUnprovenError{
+			Journal: s.journal, Backup: report.Backup, Cause: placeFailureText(report, err)}}
+	}
 	switch outcome {
 	case PlacePlaced:
 	case PlaceConflict:
@@ -708,14 +724,6 @@ func (m Maintainer) finishHandoff(
 		notice = "omp-hosted: the journal is not compactable (" + placeFailureText(report, err) + "); the original " +
 			"is kept, backed up at " + report.Backup + ", and the bound stays unmet"
 	case PlaceFailed:
-		if !report.Known || report.Published {
-			// The journal may already be the candidate, or nothing is known: no automatic start on it.
-			m.closeBinding(ctx, sel)
-			m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone})
-			m.Term.Notice(manualRecoveryNotice(s.journal, report))
-			return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceUnprovenError{
-				Journal: s.journal, Backup: report.Backup, Cause: placeFailureText(report, err)}}
-		}
 		s.unmet = true
 		notice = "omp-hosted: placing the journal failed (" + placeFailureText(report, err) + "); the original is " +
 			"unchanged and the bound stays unmet"
@@ -726,7 +734,7 @@ func (m Maintainer) finishHandoff(
 	case SealForcedGoal:
 		notice = joinNotice(notice, "omp-hosted: the goal was cut mid-step at 200 MiB and continues from the journal")
 	}
-	continuation, err := m.restore(ctx, s, watcher, cut, sealed, notice, sel)
+	continuation, err := m.restore(ctx, s, watcher, cut, sealed, notice, sel, anchor)
 	if err != nil && continuation == ContinuationNone {
 		// A successor that did not take over is no restored session, whatever the archive did.
 		continuation = ContinuationFailed
@@ -912,9 +920,13 @@ func (m Maintainer) restore(
 	sealed ControlMessage,
 	notice string,
 	sel *stockbuild.Binding,
+	anchor fileIdentity,
 ) (ContinuationOutcome, error) {
 	successor := SuccessorFor(cut)
 	info, err := os.Stat(s.journal)
+	if err == nil && identityOf(info) != anchor {
+		err = JournalReplacedError{Journal: s.journal}
+	}
 	if err != nil {
 		m.closeBinding(ctx, sel)
 		return ContinuationNone, HandoffError{Journal: s.journal, Step: "reading the placed journal", Err: err}
@@ -1369,4 +1381,29 @@ func (m Maintainer) sealOrLog(ctx context.Context) {
 	if err := m.Term.Seal(); err != nil {
 		logger.Warnf(ctx, "omp-hosted: %v", err)
 	}
+}
+
+// placementReceipt checks the archiver's report for the journal and session it was asked about: a placed outcome
+// needs publication and the placed file's identity, which the successor is anchored to; any other outcome needs the
+// positive receipt that the stopped version is unchanged, which then is the anchor. proven is false otherwise.
+//
+// Example: anchor, proven := placementReceipt(outcome, report, s.journal, s.id, stopped).
+func placementReceipt(
+	outcome PlaceOutcome,
+	report PlaceReport,
+	journal string,
+	sessionID string,
+	stopped unmetrecord.Version,
+) (fileIdentity, bool) {
+	if !report.Known || report.Path != journal || report.Session != sessionID {
+		return fileIdentity{}, false
+	}
+	if outcome == PlacePlaced {
+		var dev, ino uint64
+		if _, err := fmt.Sscanf(report.Result, "%d:%d:", &dev, &ino); err != nil || !report.Published {
+			return fileIdentity{}, false
+		}
+		return fileIdentity{Dev: dev, Ino: ino}, true
+	}
+	return fileIdentity{Dev: stopped.Dev, Ino: stopped.Ino}, report.Unchanged && !report.Published
 }

@@ -86,7 +86,10 @@ func TestRestoreRetiresASuccessorThatNeverReports(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	_, err := r.m.restore(ctx, r.s, nil, SealNormal, ControlMessage{Draft: "half"}, "", bindStock(t, r.m.Host.Stock))
+	info, err := os.Stat(r.journal)
+	require.NoError(t, err)
+	_, err = r.m.restore(ctx, r.s, nil, SealNormal, ControlMessage{Draft: "half"}, "", bindStock(t, r.m.Host.Stock),
+		identityOf(info))
 
 	require.Error(t, err)
 	assert.NotSame(t, first, r.s.gen)
@@ -186,7 +189,7 @@ func TestACutKeepsTheStockItSelectedAcrossAnUpdate(t *testing.T) {
 	// renames build C over the stock path.
 	archive := filepath.Join(r.dir, "archive")
 	writeExecutable(t, archive, "#!/bin/sh\nprintf '#!/bin/sh\\necho C >> "+ran+"\\nexec sleep 300\\n' > "+stock+".new\n"+
-		"chmod 700 "+stock+".new\nmv "+stock+".new "+stock+"\necho '{\"outcome\":\"failed\",\"published\":false}'\nexit 1\n")
+		"chmod 700 "+stock+".new\nmv "+stock+".new "+stock+"\nexec "+unchangedArchive(t, r.dir)+" \"$@\"\n")
 	r.m.Host.Archive = archive
 
 	_ = r.decide(t, false, maintenanceSize+1)
@@ -398,6 +401,8 @@ func TestAnUnprovenPlacementIsNotRestarted(t *testing.T) {
 	for name, script := range map[string]string{
 		"published, durability unconfirmed": `echo '{"outcome":"failed","published":true,"backup":"/b/x.jsonl"}'; exit 1`,
 		"no report at all":                  `exit 1`,
+		"parseable, not affirmed unchanged": `echo '{"outcome":"failed","published":false}'; exit 1`,
+		"a receipt for another journal":     `echo '{"outcome":"failed","unchanged":true,"path":"/x","session":"S"}'; exit 1`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

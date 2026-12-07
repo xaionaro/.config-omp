@@ -266,6 +266,12 @@ func (a Archiver) tryReplace(
 	}
 	if err != nil || rejection != "" {
 		removeJoin(&err, candidate)
+		// Cold only: a verifier whose RPC transport alone failed, cleanly, proves nothing about a candidate, and
+		// the original can still take the guarded move. Any other error (liveness, identity, custody, cleanup) stops.
+		if onlyTransport(err) {
+			logger.Warnf(ctx, "verification of %s unavailable, moving it only: %v", t.Entry.Path, err)
+			return replaceMoveOnly, nil
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -510,4 +516,17 @@ func (a Archiver) publishCandidate(
 			Version: recordVersion(t.Entry.Version), Archive: coldReplaced, Location: dst, Size: info.Size(), Episode: episode})
 	}
 	return replaceDone, nil
+}
+
+// onlyTransport reports whether err is a verifying resume's transport failure alone: a ResumeError, possibly in a
+// join of that single error, with nothing else (no cleanup or custody failure) beside it.
+//
+// Example: if onlyTransport(err) { move only }.
+func onlyTransport(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := joined.Unwrap()
+		return len(errs) == 1 && onlyTransport(errs[0])
+	}
+	_, ok := err.(ResumeError)
+	return ok
 }

@@ -2232,3 +2232,30 @@ func TestUnusedReconcilesOnlyCommittedExactEpisodes(t *testing.T) {
 		assert.NoDirExists(t, unmet, "no state directory appears for a journal without a record")
 	})
 }
+
+func TestColdBigMovesOnlyWhenVerificationAloneIsUnavailable(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		verifyErr error
+		moved     bool
+	}{
+		"verifier transport failed":   {ResumeError{Transcript: "x", Err: io.ErrUnexpectedEOF}, true},
+		"any other operational error": {errors.New("lease query failed"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			path := writeBigJournal(t, e, "p/big.jsonl", "")
+
+			err := e.archiver(t, fakeLeases{}, tc.verifyErr, false).Big(e.ctx())
+
+			if tc.moved {
+				require.NoError(t, err)
+				assert.NoFileExists(t, path, "the original takes the guarded move")
+				return
+			}
+			assert.Error(t, err)
+			assert.FileExists(t, path, "no fallback on other failures")
+		})
+	}
+}
