@@ -189,7 +189,7 @@ type ControlMessage struct {
 	Compacting bool `json:"compacting,omitempty"`
 	Idle       bool `json:"idle,omitempty"`
 	// Jobs is always sent by the extension, so a missing field never reads as zero live jobs.
-	Jobs   *int               `json:"jobs,omitempty"`
+	Jobs *int `json:"jobs,omitempty"`
 	// Goal is stock's goal status text, read through ParseGoalStatus; GoalID names that goal.
 	Goal   string `json:"goal,omitempty"`
 	GoalID string `json:"goalId,omitempty"`

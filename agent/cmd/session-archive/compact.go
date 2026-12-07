@@ -316,7 +316,7 @@ func (c *evalCalls) UnmarshalJSON(data []byte) error {
 // Example: {"type":"toolCall","name":"eval"} decodes to true.
 type evalProbe bool
 
-// UnmarshalJSON projects one content block through contentBlock's own field rules and keeps one bit.
+// UnmarshalJSON projects one content block by its type and name fields and keeps one bit.
 //
 // Example: json.Unmarshal(array, &[]evalProbe{}) calls it once per element.
 func (p *evalProbe) UnmarshalJSON(data []byte) error {
@@ -351,14 +351,6 @@ func (v *messageView) UnmarshalJSON(data []byte) error {
 		v.CallsEval = bool(content.Content)
 	}
 	return nil
-}
-
-// contentBlock is the part of an assistant content block that names a tool call.
-//
-// Example: {"type":"toolCall","name":"eval"}.
-type contentBlock struct {
-	Type string `json:"type"`
-	Name string `json:"name"`
 }
 
 // showsEval reports whether r is a message entry in an eval exchange by omp's own rule (agent-session's history
