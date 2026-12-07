@@ -26,7 +26,7 @@ Achieve all applicable goals; this order governs conflicts, scheduling, and incr
 
 - Make illegal states unrepresentable.
 - Compression is intelligence. Thrive for more flexibility with less complexity. Thrive for discovering reusable structure (and smaller if possible), so that many separate observations can be understood through a smaller set of concepts, rules, and models.
-- Choose the correct, clean solution even when it is harder than the easy, "practical", or convenient one.
+- Choose the correct, clean solution even when it is harder than the easy or convenient one. Meet applicable requirements and contracts, including promised cases, regardless of frequency. Take on other concerns only with evidence of both a credible trigger in supported use and a material consequence, such as a wrong result users rely on or permanent data loss. Weigh that consequence against the remedy's cost and regression risk to the main path. Handle supported rare cases that can permanently lose data. Leave unsupported or immaterial concerns out of implementation and review blockers; if raised in review, state why they do not justify work.
 - **Read before using.** Before first use of any package or library, read its API surface in documentation or source. Do not guess signatures, defaults, or behavior.
 - Prefer established, adequate implementations over reimplementing functionality. Search for them before writing from scratch. Follow the language-specific standard-library and third-party dependency policy.
 - Prefer reusable domain primitives over one-off code.
@@ -119,7 +119,7 @@ Same concept means the same name everywhere. The same name means the same thing 
 
 ## Inspiration ideas
 
-Evaluate designs against a 10–100× increase in the project's capabilities, features, or needs. Choose the best design for that growth up front. Consider these techniques when applicable:
+Consider growth in proportion to its evidence. Build now only for growth that a requirement, committed plan, or measured trend supports. For merely plausible growth, however costly to retrofit, keep later change easy, such as through a clean domain boundary, and build nothing for it now. Consider these techniques when applicable:
 
 ### Design and APIs
 
