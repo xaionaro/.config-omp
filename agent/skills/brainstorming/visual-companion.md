@@ -14,7 +14,7 @@ The server watches a directory for HTML files and serves the newest one to the b
 
 ## Starting a Session
 
-Where detached processes survive, run `scripts/start-server.sh --project-dir /path/to/project --background` and take the startup JSON from its response. Where detached processes are reaped—including nonempty `OMP_CI`, MSYS/Cygwin/MinGW, or nonempty `MSYSTEM`—run `scripts/start-server.sh --project-dir /path/to/project --foreground` as an omp named service with ready log `server-started`. Take the startup JSON from that event. Use the matching route in [Cleaning Up](#cleaning-up).
+In omp, run `scripts/start-server.sh --project-dir /path/to/project --foreground` as a named service with ready log `server-started`. Use that event’s startup JSON. Keep the service name for [cleanup](#cleaning-up).
 
 Startup JSON:
 
@@ -35,7 +35,7 @@ If the URL is unreachable from your browser (common in remote/containerized setu
 ## The Loop
 
 1. **Check server is alive**, then **write HTML** to a new file in `screen_dir`:
-   - Before each write, check the current instance. Its `server-stopped` event or `$STATE_DIR/server-stopped` marker means it is shutting down even if its process is still running. Check the named service's status for foreground or the actual listener for script-owned background (use the startup `host` and `port` from the server host; use loopback for a wildcard bind). Failure to reach the advertised browser URL does not establish shutdown. On a stop signal or confirmed exit, clean up and restart through the same launch route; use its new startup JSON. Use `$STATE_DIR/server-info` only to recover connection details; its absence does not prove shutdown. The server begins shutdown after 30 minutes idle.
+   - Before each write, check the named service and this instance’s `server-stopped` event or `$STATE_DIR/server-stopped` marker. Either stop signal means shutdown has started, even if the service still reports running. On a stop signal or confirmed service exit, [clean up](#cleaning-up), launch a new named service and use its startup JSON. The server begins shutdown after 30 minutes idle. A missing `server-info` or an unreachable browser URL alone does not prove shutdown.
    - Use semantic filenames: `platform.html`, `visual-style.html`, `layout.html`
    - **Never reuse filenames** — each screen gets a fresh file. For iterations use `layout-v2.html`, `layout-v3.html`.
    - Write or update screen HTML with normal omp file edits; do not use shell heredocs or `cat` commands
@@ -209,9 +209,9 @@ If `$STATE_DIR/events` doesn't exist, the user didn't interact with the browser 
 
 ## Cleaning Up
 
-Foreground named service: stop it with `o2ctl services stop <name>`. Do not run `stop-server.sh` against its PID file. Script-owned background server: run `scripts/stop-server.sh "$SESSION_DIR"`.
+If the named service you started is still running, stop it with `o2ctl services stop <name>`. Skip the stop command if the service already exited.
 
-Keep project-backed mockups. The temporary root is `$OMP_TMPDIR`, default `$HOME/tmp`. After the named service stops, remove its session directory only if this run created it in that temporary root. The session directory is the parent of the startup JSON's `state_dir`.
+Keep project-backed mockups. For a launch without `--project-dir`, after the service has stopped remove only this run’s session directory: the parent of startup JSON’s `state_dir` under the launch’s `$OMP_TMPDIR` (default `$HOME/tmp`).
 
 ## Reference
 
