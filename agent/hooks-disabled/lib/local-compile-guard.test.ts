@@ -49,7 +49,6 @@ test("denies C++ and builds not established as C, also behind wrappers and shell
 		const reason = localCompileDenial(command);
 		expect(reason, command).toBeDefined();
 		expect(reason).toContain("ECI_LOCAL_COMPILE_DENIED");
-		expect(reason).toContain("ssh <gorbe|.131>");
 	}
 });
 
@@ -74,7 +73,6 @@ test("allows native C inputs without assuming a driver's default language", () =
 test("allows remote builds, Go, Bazel, gorbe and text that only mentions compilers", () => {
 	for (const command of [
 		"ssh gorbe 'cd src && make -j8'",
-		"ssh 192.168.0.131 ninja -C out",
 		"go test ./...",
 		"go build ./cmd/x",
 		"bazel build //...",

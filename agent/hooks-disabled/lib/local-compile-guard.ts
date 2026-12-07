@@ -1,7 +1,7 @@
 // Keeps recognized C++ or unclassified compiler invocations on the remote routes.
 
 /** The denial names the remote routes that replace a local compile. */
-export const LOCAL_COMPILE_HATCH = "build remotely: ssh <gorbe|.131> …, scripts/gorbe/go-test.sh, or distcc to .131 with no local fallback: `DISTCC_FALLBACK=0 DISTCC_HOSTS=<remote hosts only> CCACHE_PREFIX=distcc` (or CC/CXX=\"distcc …\") under `nice`, e.g. `DISTCC_FALLBACK=0 DISTCC_HOSTS=192.168.0.131/16 CC=\"distcc clang\" nice -n 19 make -j16`";
+export const LOCAL_COMPILE_HATCH = "Use the project's configured remote build. Quiet distcc compiles can take many minutes; check the local build log and wait while there is no concrete failure. Keep distcc enabled. Do not retry locally, cancel on elapsed time alone, or SSH to or separately probe 192.168.0.131. See `agent/eci/hooks/gate-escape-hatches.md` for supported remote routes.";
 
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
 
