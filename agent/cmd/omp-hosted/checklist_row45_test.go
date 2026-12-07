@@ -194,7 +194,7 @@ func TestRow4UnsettledFamilyKeepsObservations(t *testing.T) {
 			assert.NotEqual(t, "placed", got.Archive, "custody failure is never placed authority")
 			if report == ":" {
 				assert.Empty(t, got.Location, "no backup is invented")
-				assert.Contains(t, text, "no backup was reported")
+				assert.NotContains(t, text, "backed up at", "no empty backup clause")
 				return
 			}
 			assert.Equal(t, r.journal+".bak", got.Location, "the observed backup is kept")
