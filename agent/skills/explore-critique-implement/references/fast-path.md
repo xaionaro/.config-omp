@@ -60,7 +60,7 @@ Use either path's available results once independently verified and the next act
 
 Main ECI establishes design and quality from original requirements and applicable standards. Treat existing Fast work as a candidate implementation, never as acceptance or an authoritative design premise. Its presence, checkpoint, sunk cost, deadline pressure, or passing tests alone does not settle quality or restrict exploration to polishing it.
 
-Evaluate viable alternatives within authorized scope for correctness, maintainability, architecture, and applicable coding policy. Explorer develops options; Step 2 independently selects the winner; implementation meets it; Step 4 applies the same quality scrutiny to retained Fast work and main-path changes.
+Evaluate viable alternatives within authorized scope for correctness, maintainability, architecture, and applicable coding policy. Explorer develops options; the Step 2 [selection vote](critique.md#selection-vote) selects the winner; implementation meets it; Step 4 applies the same quality scrutiny to retained Fast work and main-path changes.
 
 Apply the ordered [engineering priorities](../../coding-common/SKILL.md#engineering-priorities) when comparing improvements; retain impact-first delivery and security follow-ups.
 <!-- TODO: The engineering priorities order and the impact-per-remaining-minute ranking below (also contract Decisions) both claim to schedule the same improvements; nothing says how they combine. Define it once, such as the order as a tier or tie-break within impact scoring, or rename one meaning of "priority". -->
@@ -77,10 +77,10 @@ Reviewers report only. The assigned Implementer authors the TODO within the ordi
 
 ## Evidence can reopen design
 
-- The current Job owner sends each Fast report, unchanged, to the Explorer of any running Step 1. It sends a report with evidence against the selected design to a Step 2 critic under [Step 2](../SKILL.md#step-handoffs) and any other report to the Job's next fresh Step 2 critic; that critic verifies the report's discoveries.
+- The current Job owner sends each Fast report, unchanged, to the Explorer of any running Step 1, and a report with material evidence for an untallied selection to both voting critics. It sends a report with evidence against the selected design to a finding critic under [Step 2](../SKILL.md#step-handoffs). Any other report goes to the Job's next Step 2 selection as context; it triggers no dispatch and suspends no valid work.
 - When that critic decides that the evidence shows a [redesign finding](../../references/workflow-runtime/review-policy.md#gate-evaluation), the current Job owner returns affected work to Steps 1–2. Suspend only dependent implementation/review; keep independent work moving.
 - The selected ECI design controls quality, and the within-outcome precedence above controls overlapping main/Fast edits. Neither rule dismisses contradictory evidence. The Fast Producer proposes alternatives; Step 2 selects the authoritative winner.
-- The critic decides every other correction as a patch under [Step 4](../SKILL.md#step-handoffs). Unsupported preferences and ordinary fast edits do not restart design.
+- The finding critic decides every other correction as a patch under [Step 4](../SKILL.md#step-handoffs). Unsupported preferences and ordinary fast edits do not restart design.
 
 ## Adoption, review, and closure
 
@@ -121,11 +121,11 @@ Any Step 4 review that runs concurrently before this restart is intermediate onl
    - This complete inventory is review context, never a manifest, receipt, or admission/write gate.
 2. Restart main ECI at a fresh Step 1.
    - The current Job owner assigns the reusable Explorer a new Step 1 exploration of the final shared scoped code, started after Fast completion.
-   - The Explorer scope-screens every Fast finding and every Fast-originated changed hunk against `exact user source → faithful requested outcome → bounded scope` and proposes only repairs necessary to meet or prove that outcome; the fresh Step 2 critic decides scope.
+   - The Explorer scope-screens every Fast finding and every Fast-originated changed hunk against `exact user source → faithful requested outcome → bounded scope` and proposes only repairs necessary to meet or prove that outcome; the goal-fit critic screens each candidate design's scope, and the finding critic decides each item's scope.
    - Keep every Fast-originated hunk in inventory/review context; do not expand authorization. An unadmitted separate-outcome finding stays a post-ECI observation/follow-up and creates no issue-specific repair, review, proof, or acceptance work. Allow only the TODO comment defined under [Main ECI quality responsibility](#main-eci-quality-responsibility) for an already-discovered code issue; include its hunk in ordinary current-diff review and keep the issue in inventory context only.
    - The Explorer reviews each in-scope inventory item against original requirements and quality standards, alongside retained main-path changes. Reread current targets and relevant surrounding code. Prior exploration, diffs, and passing tests are context, not this new exploration.
-3. A fresh Step 2 critic independently assesses the current sources and Explorer's options.
-   - The fresh Step 2 critic reviews every in-scope Fast finding and every in-scope Fast-originated changed hunk and decides exactly one canonical disposition for each in-scope inventory item: retain, revise, replace, superseded, resolved-with-evidence, or policy-valid deferred-with-reason, under [main ECI quality responsibility](#main-eci-quality-responsibility).
+3. The [selection vote](critique.md#selection-vote) selects the design from the current sources and Explorer's options.
+   - Before affected implementation, one fresh finding critic reviews every in-scope Fast finding and every in-scope Fast-originated changed hunk against the selected design and decides exactly one canonical disposition for each in-scope inventory item: retain, revise, replace, superseded, resolved-with-evidence, or policy-valid deferred-with-reason, under [main ECI quality responsibility](#main-eci-quality-responsibility). A disposition that invalidates a selection premise returns as a redesign finding.
    - Apply impact-proportional routing before implementation.
    - Route each `now` finding and each in-scope `revise` or `replace` disposition under [gate evaluation](../../references/workflow-runtime/review-policy.md#gate-evaluation): redesign ones return through one complete fresh Steps 1–2 design batch before implementation; the rest reach the Implementer once as `treatment: now`.
    - Other dispositions require evidence, not implementation.
