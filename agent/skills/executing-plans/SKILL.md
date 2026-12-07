@@ -25,7 +25,7 @@ Load plan, review critically, execute all tasks, report when complete.
 
 For each task:
 1. Mark as in_progress
-2. Follow each step exactly (plan has bite-sized steps)
+2. Follow each step exactly (plan has bite-sized steps), using any skill it names
 3. Run verifications as specified
 4. Mark as completed
 

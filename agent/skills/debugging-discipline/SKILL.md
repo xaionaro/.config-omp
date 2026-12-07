@@ -50,4 +50,4 @@ Report fix proposal and confirmation to the coordinator; when RCA is needed, als
 - Fix concrete observability gaps and inadequate error descriptions found during debugging before closing the fix, even after the bug is understood or functionally fixed. Leave sufficient diagnostics unchanged.
 - Use the smallest lasting diagnostic improvement needed: logs, traces, metrics, or other instrumentation. Removing temporary probes must not reopen the gap; regression tests alone do not replace needed diagnostics.
 - Improve errors/logs with the failed operation, relevant context/IDs, and known cause; preserve causes when wrapping. Redact sensitive data while keeping useful detail.
-- Exercise the failure path to verify improved diagnostics; instrument per [RCA instrumentation](#required-procedure).
+- When diagnosis lacks evidence, instrument per [RCA instrumentation](#required-procedure); outside ECI also add automated repro tests. Exercise the failure path to verify improved diagnostics.

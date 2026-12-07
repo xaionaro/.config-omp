@@ -189,7 +189,7 @@ them alongside safe work without delaying the update.
 
 ## Multi-Lane Mission Status
 
-For “where are we on each lane?” or “who works on each lane?”, report every in-scope lane known from the active plan, ledger, or test matrix. Include idle, waiting, and paused lanes; create a distinct lane only when work independently advances with separate ownership or synchronization.
+For “where are we on each lane?” or “who works on each lane?”, report every in-scope lane known from the active plan, ledger, or test matrix. Include idle, waiting, and paused lanes; review, deploy, and proof stay within their lane; create a distinct lane only when work independently advances with separate ownership or synchronization.
 
 Use three separate status columns so source readiness cannot be mistaken for E2E completion.
 

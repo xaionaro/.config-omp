@@ -1,6 +1,6 @@
 ---
 name: terminal-browser
-description: Use when showing a web page or rendered HTML beside the conversation, or driving an open terminal tab (snapshot, click, fill, eval) via `terminal-browser action`.
+description: Use when showing a web page or rendered HTML beside the conversation, or driving an open terminal tab (snapshot, click, fill, eval) via `terminal-browser action`. If another terminal-browser skill is listed from a shared skills directory, use this one instead.
 ---
 
 When using the `terminal-browser` cli, run it with escalated permissions. The sandbox

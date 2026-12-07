@@ -25,7 +25,7 @@ Every assignment and roster entry names one category and one semantic role. Stat
 | `mixed` | combined / special | Only explicit `combined fact-and-authority`; never infer it. |
 | `implementation` | non-authoritative / ordinary | Producers (Implementers and Fast Owners), Helpers, executors, test/QA, Critic A/B, correctness reviewers. |
 
-Use stable role labels where available. Normal work never awaits it, and it requires no profile hashing. Select models per [model selection](../../explore-critique-implement/SKILL.md#model-selection); record unavailable selector fields plainly.
+Use stable role labels where available; clarify an unfamiliar label or changed profile quickly or make a reasonable available assignment. Normal work never awaits that clarification, and it requires no profile hashing. Select models per [model selection](../../explore-critique-implement/SKILL.md#model-selection); record unavailable selector fields plainly.
 
 Send selectors as [model selection](../../explore-critique-implement/SKILL.md#model-selection) directs. Treat unavailable or conflicting telemetry as a note for review, not a reason to halt, manufacture evidence, or reject ordinary worker progress.
 

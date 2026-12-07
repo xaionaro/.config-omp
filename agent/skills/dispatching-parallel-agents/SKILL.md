@@ -47,6 +47,7 @@ digraph when_to_use {
 - Failures are related (fix one might fix others)
 - Need to understand full system state
 - Agents would interfere with each other
+- Exploratory debugging: you don't know what's broken yet
 
 ## The Pattern
 

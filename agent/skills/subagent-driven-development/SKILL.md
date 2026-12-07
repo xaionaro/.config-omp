@@ -113,7 +113,7 @@ Implementer subagents report one of four statuses. Handle each appropriately:
 2. If the task requires more reasoning, re-dispatch with a more capable model
 3. If the task is too large, break it into smaller pieces
 
-**STUCK:** Check the report for the proof the Stuck work rule in `~/.omp/agent/RULES.md` requires. Without that proof, handle the report as NEEDS_CONTEXT: an unproven claim is work still to do. With it, report up your report route; only Main asks the user.
+**STUCK:** Check the report for the proof the Stuck work rule in `~/.omp/agent/RULES.md` requires. Without that proof, handle the report as NEEDS_CONTEXT: an unproven claim is work still to do. With it, including when the plan itself is wrong, report up your report route; only Main asks the user.
 
 Act on every escalation: change the context, the model or the task size before any retry.
 
