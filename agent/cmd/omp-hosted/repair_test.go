@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"omp.local/stockbuild"
 )
 
 func TestPlanLaunchPassesThroughBeforeHostedPrerequisites(t *testing.T) {
@@ -62,7 +61,7 @@ func TestPlaceBindsTheStoppedVersion(t *testing.T) {
 	require.NoError(t, err)
 	id := identityOf(info)
 
-	outcome, _, err := r.m.place(context.Background(), r.journal)
+	outcome, _, err := r.m.place(context.Background(), r.journal, bindStock(t, r.m.Host.Stock))
 
 	assert.Equal(t, PlaceFailed, outcome)
 	assert.Error(t, err)
@@ -71,6 +70,7 @@ func TestPlaceBindsTheStoppedVersion(t *testing.T) {
 	want := "-expect " + strconv.FormatUint(id.Dev, 10) + ":" + strconv.FormatUint(id.Ino, 10) + ":" +
 		strconv.FormatInt(info.Size(), 10) + ":" + strconv.FormatInt(info.ModTime().UnixNano(), 10)
 	assert.Contains(t, string(args), want, "placement names the exact stopped version")
+	assert.Contains(t, string(args), "-omp-fd 3", "the verifier gets the cut's pinned stock by descriptor")
 }
 
 func TestRestoreRetiresASuccessorThatNeverReports(t *testing.T) {
@@ -83,7 +83,7 @@ func TestRestoreRetiresASuccessorThatNeverReports(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	_, err := r.m.restore(ctx, r.s, nil, SealNormal, ControlMessage{Draft: "half"}, "")
+	_, err := r.m.restore(ctx, r.s, nil, SealNormal, ControlMessage{Draft: "half"}, "", bindStock(t, r.m.Host.Stock))
 
 	require.Error(t, err)
 	assert.NotSame(t, first, r.s.gen)
@@ -127,9 +127,9 @@ func TestGoalRouteFollowsStockModeControl(t *testing.T) {
 			argsFile := filepath.Join(dir, "args")
 			stock := filepath.Join(dir, "omp")
 			require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\necho \"$@\" > "+argsFile+"\necho '"+tc.reply+"'\n"), 0o700))
-			m := Maintainer{Host: Host{Stock: bindStock(t, stock), Runtime: []string{"--model=m", "--config=/op.yml"}}}
+			m := Maintainer{Host: Host{Runtime: []string{"--model=m", "--config=/op.yml"}}}
 
-			assert.Equal(t, tc.reason, m.goalRouteBlocked(context.Background()))
+			assert.Equal(t, tc.reason, m.goalRouteBlocked(context.Background(), bindStock(t, stock)))
 			args, err := os.ReadFile(argsFile)
 			require.NoError(t, err)
 			assert.Equal(t, "--config=/op.yml config get extensionHandlers.modeControl --json\n", string(args),
@@ -143,7 +143,7 @@ func TestDisabledModeControlLeavesAnActiveGoalRunning(t *testing.T) {
 	r := newCutRig(t, fakeState{})
 	stock := filepath.Join(r.dir, "omp-config")
 	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":false}'\n"), 0o700))
-	r.m.Host.Stock = bindStock(t, stock)
+	r.s.stock = bindStock(t, stock)
 	require.NoError(t, os.Truncate(r.journal, ceilingSize))
 	ctx := context.Background()
 	r.m.evaluate(ctx, r.s)
@@ -161,23 +161,90 @@ func TestDisabledModeControlLeavesAnActiveGoalRunning(t *testing.T) {
 	require.NoError(t, r.s.gen.Retire(ctx))
 }
 
-func TestStockUpdateDefersTheCutAndBlocksTheSuccessor(t *testing.T) {
+// installStock renames a new stock script over path, as `omp update` does; the script appends text to ran.
+func installStock(
+	t *testing.T,
+	path string,
+	ran string,
+	text string,
+) {
+	t.Helper()
+	script := "#!/bin/sh\necho " + text + " >> " + ran + "\nexec sleep 300\n"
+	require.NoError(t, os.WriteFile(path+".new", []byte(script), 0o700))
+	require.NoError(t, os.Rename(path+".new", path))
+}
+
+func TestACutKeepsTheStockItSelectedAcrossAnUpdate(t *testing.T) {
 	t.Parallel()
 	r := newCutRig(t, fakeState{})
-	stock := r.m.Host.Stock.Path
-	require.NoError(t, os.WriteFile(stock+".new", []byte("#!/bin/sh\nexec sleep 300\n# new build\n"), 0o700))
-	require.NoError(t, os.Rename(stock+".new", stock))
+	r.m.Budget = time.Second
+	stock, ran := r.m.Host.Stock, filepath.Join(r.dir, "ran")
+	installStock(t, stock, ran, "B")
+	g := r.s.gen
+
+	require.NoError(t, r.decide(t, false, maintenanceSize+1))
+	require.NotNil(t, r.s.closing, "the cut committed")
+	installStock(t, stock, ran, "C")
+	select {
+	case <-g.Exited():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the generation did not close natively")
+	}
+	require.NoError(t, g.Settle(context.Background(), settleGrace))
+	_ = r.m.continueAfterClose(context.Background(), r.s, nil)
+
+	got, err := os.ReadFile(ran)
+	require.NoError(t, err)
+	assert.Equal(t, "B\n", string(got), "the successor runs the build selected before commitment, not the update")
+	later, err := r.m.selectStock()
+	require.NoError(t, err)
+	defer later.Close()
+	cmd, err := later.Command(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	require.Eventually(t, func() bool {
+		got, err = os.ReadFile(ran)
+		return err == nil && len(got) > 2
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, "B\nC\n", string(got), "the next cut selects the update")
+}
+
+func TestAMissingStockLeavesTheSessionAndRetriesAtTheNextTrigger(t *testing.T) {
+	t.Parallel()
+	r := newCutRig(t, fakeState{})
+	stock := r.m.Host.Stock
+	require.NoError(t, os.Rename(stock, stock+".away"))
 
 	require.NoError(t, r.decide(t, false, maintenanceSize+1))
 
 	r.assertUntouched(t)
 	require.NotNil(t, r.s.record)
-	assert.Contains(t, r.s.record.Reason, unmetReasonStockChanged, "the cut waits for a restart on the new build")
+	assert.Contains(t, r.s.record.Reason, unmetReasonStockSelection, "a retryable selection failure is recorded")
+	require.NoError(t, os.Rename(stock+".away", stock))
+	require.NoError(t, r.decide(t, false, maintenanceSize+2))
+	assert.True(t, r.saw(OpQuietShutdown), "the next trigger selects afresh and cuts")
+}
 
-	require.NoError(t, os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600))
-	<-r.s.gen.Exited()
-	r.m.Term.Seal()
-	_, err := r.m.restore(context.Background(), r.s, nil, SealNormal, ControlMessage{}, "")
-	require.ErrorAs(t, err, &stockbuild.ChangedError{}, "no successor runs a different build")
-	assert.Nil(t, r.m.Term.target.Load(), "and nothing gets ingress")
+func TestADifferingBuildWithDisabledModeControlKeepsTheGoalRunning(t *testing.T) {
+	t.Parallel()
+	r := newCutRig(t, fakeState{goalID: "G"})
+	enabled := filepath.Join(r.dir, "enabled")
+	require.NoError(t, os.WriteFile(enabled, []byte("#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":true}'\n"), 0o700))
+	r.s.stock = bindStock(t, enabled)
+	require.NoError(t, os.WriteFile(r.m.Host.Stock, []byte("#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":false}'\n"), 0o700))
+	require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
+	ctx := context.Background()
+	r.m.evaluate(ctx, r.s)
+	jobs := 0
+	status := ControlMessage{Op: OpStatus, Generation: 1, SessionFile: r.journal, SessionID: "S", Goal: "active",
+		GoalID: "G", Idle: true, Jobs: &jobs}
+
+	require.NoError(t, r.m.decide(ctx, r.s, nil, status))
+
+	r.assertUntouched(t)
+	assert.Zero(t, r.count(OpFence), "the successor's own setting blocks the goal cut before anything is paused")
+	require.NotNil(t, r.s.record)
+	assert.Equal(t, unmetReasonModeControlDisabled, r.s.record.Reason)
+	require.NoError(t, r.s.gen.Retire(ctx))
 }

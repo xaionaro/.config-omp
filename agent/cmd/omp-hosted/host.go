@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 
 	"github.com/xaionaro-go/observability"
-	"omp.local/stockbuild"
 )
 
 const (
@@ -28,10 +27,12 @@ const (
 
 // Host runs one enrolled interactive session as successive stock omp generations on the outer terminal.
 //
-// Example: code, err := Host{Stock: stock, Archive: archive, Runtime: rt, Args: args, SessionDir: dir}.Run(ctx).
+// Example: code, err := Host{Stock: stock, ResolveStock: resolveStock, Archive: archive, Args: args}.Run(ctx).
 type Host struct {
-	// Stock is the bound stock omp build every generation, the verifier and the mode-control query run.
-	Stock stockbuild.Build
+	// Stock is the stock omp path; each cut selects and pins its current executable afresh.
+	Stock string
+	// ResolveStock, when set, re-resolves the stock entry with the launcher's checks at each selection.
+	ResolveStock func() (string, error)
 	// Archive is the session-archive binary that places journals.
 	Archive string
 	// Runtime are the user's runtime options a successor repeats, normalized by Enroll.

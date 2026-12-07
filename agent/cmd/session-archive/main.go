@@ -201,9 +201,9 @@ func run(
 		f := placeFlags{
 			Path:   fset.String("path", "", "the stopped hosted journal to bound"),
 			Expect: fset.String("expect", "", "the stopped version dev:ino:size:mtime-ns; place acts only on it"),
-			Omp:    fset.String("omp", ompBinary, "the omp build the verifier resumes with (the launcher's stock binary)"),
-			OmpExpect: fset.String("omp-expect", "",
-				"the bound stock build dev:ino:size:mtime-ns:ctime-ns; the verifier runs exactly it"),
+			Omp:    fset.String("omp", ompBinary, "the stock path the verifier's resumes show as argv[0]"),
+			OmpFD: fset.Int("omp-fd", 0,
+				"an inherited descriptor of the cut's pinned stock executable; both resumes exec exactly it"),
 			LockWait: fset.Duration("lock-wait", defaultPlaceLockWait, "how long to wait for a running archive run"),
 		}
 		if err := parseFlags(fset, args[1:]); err != nil {
@@ -213,9 +213,12 @@ func run(
 		if *f.Path == "" || !ok {
 			return UsageError{Problem: missingFlagProblem, Name: "path and -expect"}
 		}
-		build, err := stockbuild.Parse(*f.Omp, *f.OmpExpect)
+		if *f.OmpFD < stockbuild.AnchoredFD {
+			return UsageError{Problem: missingFlagProblem, Name: "omp-fd"}
+		}
+		build, err := stockbuild.From(os.NewFile(uintptr(*f.OmpFD), *f.Omp), *f.Omp)
 		if err != nil {
-			return UsageError{Problem: missingFlagProblem, Name: "omp-expect"}
+			return err
 		}
 		return runPlace(ctx, roots, f, expect, build, out)
 	case subcommandHostedDir:
@@ -257,9 +260,9 @@ type placeFlags struct {
 	Path   *string
 	Expect *string
 	Omp    *string
-	// OmpExpect is the bound stock build, as stockbuild.Build.String writes it.
-	OmpExpect *string
-	LockWait  *time.Duration
+	// OmpFD is the inherited descriptor of the cut's pinned stock executable.
+	OmpFD    *int
+	LockWait *time.Duration
 }
 
 // ParseStoppedVersion reads a stopped version written as dev:ino:size:mtime-ns; ok is false for any other text.
@@ -364,9 +367,10 @@ func runPlace(
 	roots storeFlags,
 	f placeFlags,
 	expect StoppedVersion,
-	build stockbuild.Build,
+	build *stockbuild.Binding,
 	out io.Writer,
 ) (_err error) {
+	defer closeJoin(&_err, build)
 	lock, err := AcquireRunLockWait(ctx, os.Getenv("XDG_RUNTIME_DIR"), *f.LockWait)
 	if err != nil {
 		return err
@@ -378,7 +382,7 @@ func runPlace(
 		return err
 	}
 	a := newArchiver(store, *f.Omp, false, defaultMinAge)
-	a.Verifier = OmpResumeVerifier{Binary: build.Path, Build: &build, Scratch: store.Scratch()}
+	a.Verifier = OmpResumeVerifier{Binary: build.Path, Build: build, Scratch: store.Scratch()}
 	res, err := a.Place(ctx, *f.Path, expect)
 	if err != nil {
 		return err

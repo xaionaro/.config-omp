@@ -92,13 +92,14 @@ func TestNoticeComposition(t *testing.T) {
 	assert.True(t, strings.HasPrefix(got, "bound unmet; "), "both notices reach the user")
 }
 
-// bindStock binds the executable at path as the session's stock build.
+// bindStock pins the executable at path for the test.
 func bindStock(
 	t *testing.T,
 	path string,
-) stockbuild.Build {
+) *stockbuild.Binding {
 	t.Helper()
-	b, err := stockbuild.Bind(path)
+	b, err := stockbuild.Select(path)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = b.Close() })
 	return b
 }

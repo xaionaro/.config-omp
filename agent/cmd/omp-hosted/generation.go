@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/creack/pty"
-	"github.com/facebookincubator/go-belt/tool/logger"
 	"github.com/xaionaro-go/observability"
 	"golang.org/x/sys/unix"
 	"omp.local/stockbuild"
@@ -69,11 +68,11 @@ type Generation struct {
 
 // GenerationSpec is what starting a generation needs.
 //
-// Example: GenerationSpec{Number: 1, Stock: build, Args: args, Env: os.Environ()}.
+// Example: GenerationSpec{Number: 1, Stock: sel, Args: args, Env: os.Environ()}.
 type GenerationSpec struct {
 	Number int
-	// Stock is the bound stock build the generation runs, exactly that file version.
-	Stock stockbuild.Build
+	// Stock is the pinned stock executable the generation execs; the caller keeps owning it.
+	Stock *stockbuild.Binding
 	Args  []string
 	Env   []string
 	// Size is the outer terminal size the pty starts with; nil keeps the default.
@@ -81,8 +80,8 @@ type GenerationSpec struct {
 }
 
 // StartGeneration starts spec's stock build as a session leader on a new pty and begins reaping it; output reads
-// from the pty go to out until the family releases the pty. A stock file that is no longer the bound build is a
-// stockbuild.ChangedError and nothing starts.
+// from the pty go to out until the family releases the pty. A modified pinned file is a stockbuild.ModifiedError
+// and nothing starts.
 //
 // Example: g, err := StartGeneration(ctx, spec, os.Stdout).
 func StartGeneration(
@@ -90,16 +89,12 @@ func StartGeneration(
 	spec GenerationSpec,
 	out io.Writer,
 ) (*Generation, error) {
-	cmd, release, err := spec.Stock.Command(context.WithoutCancel(ctx), spec.Args...)
+	cmd, err := spec.Stock.Command(context.WithoutCancel(ctx), spec.Args...)
 	if err != nil {
 		return nil, GenerationStartError{Binary: spec.Stock.Path, Err: err}
 	}
 	cmd.Env = append(append([]string(nil), spec.Env...), generationEnv+"="+strconv.Itoa(spec.Number))
 	ptmx, err := pty.StartWithSize(cmd, spec.Size)
-	// The child holds its own copy of the checked descriptor once started; ours is no longer needed either way.
-	if releaseErr := release(); releaseErr != nil {
-		logger.Warnf(ctx, "omp-hosted: closing the checked stock descriptor: %v", releaseErr)
-	}
 	if err != nil {
 		return nil, GenerationStartError{Binary: spec.Stock.Path, Err: err}
 	}

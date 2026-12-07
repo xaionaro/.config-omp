@@ -15,6 +15,7 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	"github.com/fsnotify/fsnotify"
+	"omp.local/stockbuild"
 	"omp.local/unmetrecord"
 )
 
@@ -180,6 +181,33 @@ type session struct {
 	// switched is a hello of the current generation that arrived while a cut waited for another answer; Run
 	// applies it as soon as the wait ends.
 	switched *ControlMessage
+	// stock is the pinned executable the current generation was started from; the mode-control query of an
+	// active goal runs it.
+	stock *stockbuild.Binding
+}
+
+// releaseStock closes the current generation's binding and any pending cut's.
+//
+// Example: defer s.releaseStock(ctx).
+func (s *session) releaseStock(ctx context.Context) {
+	s.dropClosing(ctx)
+	if err := s.stock.Close(); err != nil {
+		logger.Warnf(ctx, "omp-hosted: closing the generation's stock binding: %v", err)
+	}
+	s.stock = nil
+}
+
+// dropClosing abandons the pending quiet cut and closes its binding.
+//
+// Example: s.dropClosing(ctx) on a refusal.
+func (s *session) dropClosing(ctx context.Context) {
+	if s.closing == nil {
+		return
+	}
+	if err := s.closing.Stock.Close(); err != nil {
+		logger.Warnf(ctx, "omp-hosted: closing a pending cut's stock binding: %v", err)
+	}
+	s.closing = nil
 }
 
 // fileIdentity is a file's device and inode.
@@ -218,15 +246,17 @@ const (
 	closeCommitted
 )
 
-// quietClose is a quiet cut whose close request was sent: the cut, the sample taken under seal and the request's
-// sequence number, which its late answer must carry.
+// quietClose is a quiet cut whose close request was sent: the cut, the sample taken under seal, the request's
+// sequence number, which its late answer must carry, and the stock binding selected for the cut, which the
+// verifier and the successor use however late the answer comes.
 //
-// Example: s.closing = &quietClose{Cut: SealNormal, Sealed: sealed, Seq: 7}.
+// Example: s.closing = &quietClose{Cut: SealNormal, Sealed: sealed, Seq: 7, Stock: sel}.
 type quietClose struct {
 	Cut    SealDecision
 	Sealed ControlMessage
 	Seq    int
 	State  closeState
+	Stock  *stockbuild.Binding
 }
 
 // Run starts the first generation with the user's arguments and keeps its journal bounded; it returns the exit
@@ -239,12 +269,17 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 		return 1, err
 	}
 	defer watcher.Close()
-	g, err := m.start(ctx, 1, m.Host.Args)
+	first, err := m.selectStock()
 	if err != nil {
 		return 1, err
 	}
+	g, err := m.start(ctx, 1, m.Host.Args, first)
+	if err != nil {
+		return 1, errors.Join(err, first.Close())
+	}
 	m.Term.Open(g.PTY)
-	s := &session{gen: g}
+	s := &session{gen: g, stock: first}
+	defer func() { s.releaseStock(ctx) }()
 	for {
 		if hello := s.switched; hello != nil {
 			s.switched = nil
@@ -264,6 +299,7 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 			if s.closing != nil {
 				m.Term.Notice("omp-hosted: the session exited while its maintenance close had no answer from stock; " +
 					"it is not restarted")
+				s.dropClosing(ctx)
 			}
 			m.placeAfterExit(ctx, s, err)
 			return s.gen.ExitCode(), joinClose(err, s.gen)
@@ -299,7 +335,7 @@ func (m Maintainer) continueAfterClose(
 	defer cancel()
 	c := *s.closing
 	s.closing = nil
-	return m.finishHandoff(ctx, s, watcher, c.Cut, c.Sealed)
+	return m.finishHandoff(ctx, s, watcher, c.Cut, c.Sealed, c.Stock)
 }
 
 // onMessage applies one extension message of the current generation; others are stale and ignored.
@@ -355,7 +391,7 @@ func (m Maintainer) lateCloseAnswer(
 		c.State = closeCommitted
 		return
 	}
-	s.closing = nil
+	s.dropClosing(ctx)
 	if c.Cut == SealQuiet {
 		m.send(ctx, ControlMessage{Op: OpUnfence})
 	}
@@ -382,7 +418,8 @@ func (m Maintainer) attach(
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 		}
 	}
-	*s = session{gen: s.gen, journal: hello.SessionFile, id: hello.SessionID}
+	s.dropClosing(ctx)
+	*s = session{gen: s.gen, journal: hello.SessionFile, id: hello.SessionID, stock: s.stock}
 	if s.journal == "" {
 		return
 	}
@@ -457,7 +494,7 @@ func (m Maintainer) decide(
 ) error {
 	decision := DecideSeal(readinessOf(status), s.trigger)
 	if decision == SealQuiet || decision == SealForcedGoal {
-		if reason := m.goalRouteBlocked(ctx); reason != "" {
+		if reason := m.goalRouteBlocked(ctx, s.stock); reason != "" {
 			m.deferBusy(ctx, s, status, reason)
 			return nil
 		}
@@ -530,11 +567,13 @@ func (m Maintainer) quietCut(
 	if !ok {
 		return
 	}
-	if m.stockChanged(ctx, s, sealed) {
+	sel, ok := m.selectForCut(ctx, s, cut, sealed)
+	if !ok {
 		return
 	}
 	if cut == SealQuiet && !m.fence(ctx, s, sealed.GoalID) {
 		m.Term.Open(s.gen.PTY)
+		m.closeBinding(ctx, sel)
 		return
 	}
 	target := ControlMessage{Op: OpQuietShutdown, SessionFile: s.journal, SessionID: s.id}
@@ -546,14 +585,15 @@ func (m Maintainer) quietCut(
 	var notSent NotConnectedError
 	switch {
 	case errors.As(err, &notSent), answer != nil && !answer.OK:
+		m.closeBinding(ctx, sel)
 		if cut == SealQuiet {
 			m.send(ctx, ControlMessage{Op: OpUnfence})
 		}
 	case answer != nil:
-		s.closing = &quietClose{Cut: cut, Sealed: sealed, Seq: seq, State: closeCommitted}
+		s.closing = &quietClose{Cut: cut, Sealed: sealed, Seq: seq, State: closeCommitted, Stock: sel}
 		m.Term.Notice("omp-hosted: closing this session at a quiet point to archive its journal; it reopens here")
 	default:
-		s.closing = &quietClose{Cut: cut, Sealed: sealed, Seq: seq, State: closeAwaitingAnswer}
+		s.closing = &quietClose{Cut: cut, Sealed: sealed, Seq: seq, State: closeAwaitingAnswer, Stock: sel}
 		m.Term.Notice("omp-hosted: a maintenance close was requested and stock has not answered; it is not " +
 			"requested again, and the session is restarted only if stock confirms it")
 	}
@@ -648,12 +688,13 @@ func (m Maintainer) forcedCut(
 	if !ok {
 		return nil
 	}
-	if m.stockChanged(ctx, s, sealed) {
-		return nil
-	}
 	if !ceilingHolds(s) {
 		m.Term.Open(s.gen.PTY)
 		m.evaluate(ctx, s)
+		return nil
+	}
+	sel, ok := m.selectForCut(ctx, s, cut, sealed)
+	if !ok {
 		return nil
 	}
 	switch cut {
@@ -663,26 +704,30 @@ func (m Maintainer) forcedCut(
 		m.Term.Notice(forcedGoalWarning)
 	}
 	if err := s.gen.Retire(ctx); err != nil {
+		m.closeBinding(ctx, sel)
 		return HandoffError{Journal: s.journal, Step: "stopping the generation", Err: err}
 	}
-	return m.finishHandoff(ctx, s, watcher, cut, sealed)
+	return m.finishHandoff(ctx, s, watcher, cut, sealed, sel)
 }
 
 // finishHandoff continues a cut whose generation stopped and settled, within ctx's budget: it places the stopped
-// version of the journal, restores the session in the cut's successor and records the archive and continuation
-// outcomes, also when a step fails.
+// version of the journal with the cut's pinned stock build sel, restores the session in the cut's successor from
+// that same build and records the archive and continuation outcomes, also when a step fails. The retired
+// generation's binding is released; sel becomes the successor's, or is closed when no successor runs.
 //
-// Example: err := m.finishHandoff(ctx, s, watcher, SealNormal, sealed).
+// Example: err := m.finishHandoff(ctx, s, watcher, SealNormal, sealed, sel).
 func (m Maintainer) finishHandoff(
 	ctx context.Context,
 	s *session,
 	watcher *fsnotify.Watcher,
 	cut SealDecision,
 	sealed ControlMessage,
+	sel *stockbuild.Binding,
 ) error {
 	if err := s.gen.Close(); err != nil {
 		logger.Warnf(ctx, "omp-hosted: closing the pty: %v", err)
 	}
+	s.releaseStock(ctx)
 	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID}
 	if info, err := os.Stat(s.journal); err == nil {
 		id.Version = unmetrecord.VersionOf(info)
@@ -690,11 +735,12 @@ func (m Maintainer) finishHandoff(
 			s.record.Identity.Version = id.Version
 		}
 	}
-	outcome, report, err := m.place(ctx, s.journal)
+	outcome, report, err := m.place(ctx, s.journal, sel)
 	notice := ""
 	switch outcome {
 	case PlacePlaced:
 	case PlaceConflict:
+		m.closeBinding(ctx, sel)
 		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone})
 		return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceConflictError{Reason: report.Reason}}
 	case PlaceNotCompactable:
@@ -711,9 +757,21 @@ func (m Maintainer) finishHandoff(
 	case SealForcedGoal:
 		notice = joinNotice(notice, "omp-hosted: the goal was cut mid-step at 200 MiB and continues from the journal")
 	}
-	continuation, err := m.restore(ctx, s, watcher, cut, sealed, notice)
+	continuation, err := m.restore(ctx, s, watcher, cut, sealed, notice, sel)
 	m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Size: report.Size, Continuation: continuation})
 	return err
+}
+
+// closeBinding closes a cut's binding that no successor took.
+//
+// Example: m.closeBinding(ctx, sel).
+func (m Maintainer) closeBinding(
+	ctx context.Context,
+	b *stockbuild.Binding,
+) {
+	if err := b.Close(); err != nil {
+		logger.Warnf(ctx, "omp-hosted: closing a cut's stock binding: %v", err)
+	}
 }
 
 // sameCut reports whether the sample taken after the seal still supports cut as decided from before: the same
@@ -797,6 +855,7 @@ func (m Maintainer) sample(
 func (m Maintainer) place(
 	ctx context.Context,
 	journal string,
+	sel *stockbuild.Binding,
 ) (PlaceOutcome, PlaceReport, error) {
 	info, err := os.Stat(journal)
 	if err != nil {
@@ -809,8 +868,9 @@ func (m Maintainer) place(
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = time.Until(deadline) / 4
 	}
-	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-omp", m.Host.Stock.Path,
-		"-omp-expect", m.Host.Stock.String(), "-lock-wait", wait.String())
+	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-omp", sel.Path,
+		"-omp-fd", strconv.Itoa(stockbuild.AnchoredFD), "-lock-wait", wait.String())
+	cmd.ExtraFiles = []*os.File{sel.File()}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err = cmd.Run()
@@ -836,7 +896,9 @@ func (m Maintainer) place(
 // armed again. The predecessor's draft and the notice reach the successor's composer and UI (after a goal cut, the
 // draft waits for the first continuation). It returns the goal's continuation outcome.
 //
-// Example: continuation, err := m.restore(ctx, s, watcher, SealNormal, sealed, notice).
+// The successor execs the cut's binding sel, which becomes the session's binding once it started.
+//
+// Example: continuation, err := m.restore(ctx, s, watcher, SealNormal, sealed, notice, sel).
 func (m Maintainer) restore(
 	ctx context.Context,
 	s *session,
@@ -844,16 +906,20 @@ func (m Maintainer) restore(
 	cut SealDecision,
 	sealed ControlMessage,
 	notice string,
+	sel *stockbuild.Binding,
 ) (ContinuationOutcome, error) {
 	successor := SuccessorFor(cut)
 	info, err := os.Stat(s.journal)
 	if err != nil {
+		m.closeBinding(ctx, sel)
 		return ContinuationNone, HandoffError{Journal: s.journal, Step: "reading the placed journal", Err: err}
 	}
-	g, err := m.start(ctx, s.gen.Number+1, successor.Args(m.Host.Runtime, s.journal))
+	g, err := m.start(ctx, s.gen.Number+1, successor.Args(m.Host.Runtime, s.journal), sel)
 	if err != nil {
+		m.closeBinding(ctx, sel)
 		return ContinuationNone, HandoffError{Journal: s.journal, Step: "starting the successor", Err: err}
 	}
+	s.stock = sel
 	predecessor, journal, id, unmet, record := s.gen.Number, s.journal, s.id, s.unmet, s.record
 	s.gen = g
 	fail := func(step string, cause error) (ContinuationOutcome, error) {
@@ -879,7 +945,7 @@ func (m Maintainer) restore(
 			return fail("continuing the goal", GoalRestoreError{GoalID: sealed.GoalID, Reason: "no confirmed resume"})
 		}
 	}
-	if err := m.Host.Stock.Check(); err != nil {
+	if err := sel.Check(); err != nil {
 		return fail("opening the restored session", err)
 	}
 	m.Term.Open(g.PTY)
@@ -934,10 +1000,11 @@ func (m Maintainer) start(
 	ctx context.Context,
 	number int,
 	args []string,
+	stock *stockbuild.Binding,
 ) (*Generation, error) {
 	return StartGeneration(ctx, GenerationSpec{
 		Number: number,
-		Stock:  m.Host.Stock,
+		Stock:  stock,
 		Args:   m.Host.generationArgs(m.Extension, args),
 		Env:    append(os.Environ(), controlEnv+"="+m.Control.Path),
 		Size:   m.Term.Size(),

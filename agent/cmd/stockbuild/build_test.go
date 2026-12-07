@@ -6,10 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
-// script writes an executable shell script at path that prints text.
-func script(
+// install atomically replaces path with an executable shell script printing text, the way an update renames a new
+// file over the old name.
+func install(
 	t *testing.T,
 	path string,
 	text string,
@@ -24,46 +26,72 @@ func script(
 	}
 }
 
-func TestCommandRunsOnlyTheBoundBuild(t *testing.T) {
+// run runs b once and returns its output.
+func run(
+	t *testing.T,
+	b *Binding,
+) (string, error) {
+	t.Helper()
+	cmd, err := b.Command(context.Background())
+	if err != nil {
+		return "", err
+	}
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+func TestBindingRunsItsPinnedFileAcrossRenames(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "omp")
-	script(t, path, "old")
-	b, err := Bind(path)
+	install(t, path, "B")
+	b, err := Select(path)
 	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	install(t, path, "C")
+	out, err := run(t, b)
+	if err != nil || out != "B\n" {
+		t.Fatalf("a rename over the path must not change the pinned build: %q, %v", out, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(t, b); err != nil || out != "B\n" {
+		t.Fatalf("an unlinked path is no change either: %q, %v", out, err)
+	}
+
+	if _, err := Select(path); !errors.As(err, &SelectionError{}) {
+		t.Fatalf("a missing stock is a selection failure, got %v", err)
+	}
+	install(t, path, "C")
+	c, err := Select(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if out, err := run(t, c); err != nil || out != "C\n" {
+		t.Fatalf("a later selection uses the new build: %q, %v", out, err)
+	}
+}
+
+func TestBindingRefusesAModifiedPinnedFile(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "omp")
+	install(t, path, "B")
+	b, err := Select(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, later, later); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd, release, err := b.Command(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	script(t, path, "new") // an update lands after the check, before the exec
-	out, err := cmd.Output()
-	if rerr := release(); rerr != nil {
-		t.Fatal(rerr)
-	}
-	if err != nil || string(out) != "old\n" {
-		t.Fatalf("the checked build must run, got %q, %v", out, err)
-	}
-	if cmd.Args[0] != path {
-		t.Fatalf("argv[0] stays the stock path, got %q", cmd.Args[0])
-	}
-
-	if err := b.Check(); !errors.As(err, &ChangedError{}) {
-		t.Fatalf("a replaced executable is a ChangedError, got %v", err)
-	}
-	if _, _, err := b.Command(context.Background()); !errors.As(err, &ChangedError{}) {
-		t.Fatalf("no command runs a replaced executable, got %v", err)
-	}
-	now, err := Bind(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := now.Check(); err != nil {
-		t.Fatalf("an unchanged build checks: %v", err)
-	}
-	parsed, err := Parse(path, now.String())
-	if err != nil || parsed != now {
-		t.Fatalf("String and Parse round-trip: %+v, %v", parsed, err)
+	if _, err := run(t, b); !errors.As(err, &ModifiedError{}) {
+		t.Fatalf("a modified pinned file is an operational failure, got %v", err)
 	}
 }

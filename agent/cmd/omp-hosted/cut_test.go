@@ -38,6 +38,8 @@ type fakeState struct {
 	// c4 scripts a C4 successor: "" answers nothing; "admitted" journals the tagged continuation and reports its run;
 	// "untagged" reports a run start but journals only an ordinary message; "gated" resumes budget-limited.
 	c4 string
+	// goalID, when set, makes status samples report that goal active.
+	goalID string
 }
 
 // newCutRig starts generation 1 and a fake extension answering per state.
@@ -60,14 +62,14 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 	stock := filepath.Join(dir, "stock")
 	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700))
 	r.m = Maintainer{
-		Host:     Host{Stock: bindStock(t, stock), Archive: "/bin/false"},
+		Host:     Host{Stock: stock, Archive: "/bin/false"},
 		Term:     &Terminal{in: devnull, out: out},
 		Control:  control,
 		UnmetDir: filepath.Join(dir, "unmet"),
 		Budget:   10 * time.Second,
 	}
 	g := startShell(t, `trap 'touch `+dir+`/termed; exit 0' TERM; while [ ! -f `+dir+`/close ]; do sleep 0.05; done`)
-	r.s = &session{gen: g, journal: r.journal, id: "S", oversize: true}
+	r.s = &session{gen: g, journal: r.journal, id: "S", oversize: true, stock: bindStock(t, stock)}
 	r.m.Term.Open(g.PTY)
 	conn, err := net.Dial("unix", control.Path)
 	require.NoError(t, err)
@@ -106,8 +108,12 @@ func (r *cutRig) fake(
 		r.mu.Unlock()
 		switch m.Op {
 		case OpStatus:
+			goal := "inactive"
+			if state.goalID != "" {
+				goal = "active"
+			}
 			send(ControlMessage{Op: OpStatus, Seq: m.Seq, Generation: 1, SessionFile: r.journal, SessionID: "S",
-				Goal: "inactive", Idle: !state.busy, Jobs: &jobs})
+				Goal: goal, GoalID: state.goalID, Idle: !state.busy, Jobs: &jobs})
 		case OpArm:
 			status := "active"
 			if state.c4 == "gated" {

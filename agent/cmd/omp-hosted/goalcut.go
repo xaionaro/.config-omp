@@ -10,6 +10,7 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	"github.com/fsnotify/fsnotify"
+	"omp.local/stockbuild"
 	"omp.local/unmetrecord"
 )
 
@@ -296,7 +297,12 @@ func (m Maintainer) placeAfterExit(
 	s.size = info.Size()
 	ctx, cancel := context.WithTimeout(ctx, m.budget())
 	defer cancel()
-	outcome, report, err := m.place(ctx, s.journal)
+	outcome, report := PlaceFailed, PlaceReport{}
+	sel, err := m.selectStock()
+	if err == nil {
+		outcome, report, err = m.place(ctx, s.journal, sel)
+		m.closeBinding(ctx, sel)
+	}
 	if err != nil {
 		logger.Warnf(ctx, "omp-hosted: placing %s after exit: %v", s.journal, err)
 	}
@@ -337,11 +343,11 @@ const (
 	// Example: `omp config get` failed.
 	unmetReasonModeControlUnknown = "mode control capability unknown; the active goal cannot be fenced"
 
-	// unmetReasonStockChanged is the recorded reason of a cut not taken because stock omp is no longer the bound
-	// build; restarting omp binds the new one.
+	// unmetReasonStockSelection is the recorded reason of a cut not taken because no stock build could be selected
+	// for it; the generation stays and the next maintenance trigger selects afresh.
 	//
-	// Example: `omp update` replaced the executable during the session.
-	unmetReasonStockChanged = "stock omp changed during the session; restart omp to resume maintenance"
+	// Example: an update had removed the stock path for a moment.
+	unmetReasonStockSelection = "stock omp could not be selected for the cut; retrying at the next maintenance trigger"
 )
 
 // settingValue is the part of `omp config get --json` output this host reads.
@@ -355,8 +361,13 @@ type settingValue struct {
 // goalRouteBlocked asks stock, with the session's own --config overlays, for its effective mode-control setting
 // and returns why the active-goal route cannot be taken: disabled, unknown, or "" when stock allows the fence.
 //
-// Example: if reason := m.goalRouteBlocked(ctx); reason != "" { defer with reason }.
-func (m Maintainer) goalRouteBlocked(ctx context.Context) string {
+// The query runs stock build b.
+//
+// Example: if reason := m.goalRouteBlocked(ctx, s.stock); reason != "" { defer with reason }.
+func (m Maintainer) goalRouteBlocked(
+	ctx context.Context,
+	b *stockbuild.Binding,
+) string {
 	var args []string
 	for _, opt := range m.Host.Runtime {
 		if strings.HasPrefix(opt, "--config"+flagValueSeparator) {
@@ -364,7 +375,7 @@ func (m Maintainer) goalRouteBlocked(ctx context.Context) string {
 		}
 	}
 	args = append(args, "config", "get", modeControlKey, "--json")
-	out, err := m.stockOutput(ctx, args...)
+	out, err := stockOutput(ctx, b, args...)
 	var v settingValue
 	switch {
 	case err != nil, json.Unmarshal(out, &v) != nil, v.Key != modeControlKey, v.Value == nil:
@@ -377,45 +388,63 @@ func (m Maintainer) goalRouteBlocked(ctx context.Context) string {
 	}
 }
 
-// stockOutput runs the bound stock build with args and returns its stdout.
+// stockOutput runs stock build b with args and returns its stdout.
 //
-// Example: out, err := m.stockOutput(ctx, "config", "get", key, "--json").
-func (m Maintainer) stockOutput(
+// Example: out, err := stockOutput(ctx, s.stock, "config", "get", key, "--json").
+func stockOutput(
 	ctx context.Context,
+	b *stockbuild.Binding,
 	args ...string,
 ) ([]byte, error) {
-	cmd, release, err := m.Host.Stock.Command(ctx, args...)
+	cmd, err := b.Command(ctx, args...)
 	if err != nil {
 		return nil, err
 	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	err = cmd.Start()
-	if releaseErr := release(); releaseErr != nil {
-		logger.Warnf(ctx, "omp-hosted: closing the checked stock descriptor: %v", releaseErr)
-	}
-	if err != nil {
-		return nil, err
-	}
-	err = cmd.Wait()
+	err = cmd.Run()
 	return out.Bytes(), err
 }
 
-// stockChanged checks, before an irreversible cut, that the stock file is still the bound build; when it is not,
-// the generation stays in place, ingress reopens and the unmet bound is recorded with the reason, so maintenance
-// resumes only after the operator restarts omp on the new build.
+// selectForCut selects the stock build for a cut about to commit: it resolves the stock entry as the launcher does
+// and pins it. For a goal cut on a build other than the running generation's, that build's effective mode control
+// must allow the fence too. When either fails, the generation and journal stay as they are, ingress reopens and
+// the deferral is recorded; the next maintenance trigger selects afresh.
 //
-// Example: if m.stockChanged(ctx, s, sealed) { return }.
-func (m Maintainer) stockChanged(
+// Example: sel, ok := m.selectForCut(ctx, s, cut, sealed).
+func (m Maintainer) selectForCut(
 	ctx context.Context,
 	s *session,
+	cut SealDecision,
 	sealed ControlMessage,
-) bool {
-	err := m.Host.Stock.Check()
-	if err == nil {
-		return false
+) (*stockbuild.Binding, bool) {
+	sel, err := m.selectStock()
+	reason := ""
+	switch {
+	case err != nil:
+		reason = unmetReasonStockSelection + ": " + err.Error()
+	case (cut == SealQuiet || cut == SealForcedGoal) && !sel.Same(s.stock):
+		reason = m.goalRouteBlocked(ctx, sel)
 	}
+	if reason == "" {
+		return sel, true
+	}
+	m.closeBinding(ctx, sel)
 	m.Term.Open(s.gen.PTY)
-	m.deferBusy(ctx, s, sealed, unmetReasonStockChanged+": "+err.Error())
-	return true
+	m.deferBusy(ctx, s, sealed, reason)
+	return nil, false
+}
+
+// selectStock resolves the current stock entry and pins it.
+//
+// Example: sel, err := m.selectStock().
+func (m Maintainer) selectStock() (*stockbuild.Binding, error) {
+	path := m.Host.Stock
+	if m.Host.ResolveStock != nil {
+		var err error
+		if path, err = m.Host.ResolveStock(); err != nil {
+			return nil, stockbuild.SelectionError{Path: path, Err: err}
+		}
+	}
+	return stockbuild.Select(path)
 }
