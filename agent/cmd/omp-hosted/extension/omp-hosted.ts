@@ -73,8 +73,17 @@ interface JournalEntry {
 	type: string;
 	id: string;
 	mode?: string;
-	data?: { goal?: { id?: string; status?: string } };
+	data?: unknown;
 }
+
+/** The goal ID a mode-change entry records, if its data carries one; other entries' data is not inspected. */
+const goalIdOf = (entry: JournalEntry | undefined): string | undefined => {
+	const data = entry?.data;
+	if (!data || typeof data !== "object" || !("goal" in data)) return undefined;
+	const goal = data.goal;
+	if (!goal || typeof goal !== "object" || !("id" in goal) || typeof goal.id !== "string") return undefined;
+	return goal.id;
+};
 
 /** The part of stock's async job snapshot this extension reads (session/agent-session-types.ts). */
 interface JobSnapshot {
@@ -179,7 +188,7 @@ export default function ompHosted(pi: HostedAPI): void {
 		idle: c.isIdle(),
 		jobs: liveJobs(c),
 		goal: c.sessionModes?.getState().goal.status ?? "unknown",
-		goalId: latestGoalRecord(c)?.data?.goal?.id,
+		goalId: goalIdOf(latestGoalRecord(c)),
 		draft: c.hasUI ? c.ui.getEditorText() : "",
 	});
 
@@ -285,7 +294,7 @@ export default function ompHosted(pi: HostedAPI): void {
 			intent.sessionFile === c.sessionManager.getSessionFile() &&
 			intent.sessionId === c.sessionManager.getSessionId() &&
 			record?.mode === GOAL_PAUSED_MODE &&
-			record.data?.goal?.id === intent.goalId &&
+			goalIdOf(record) === intent.goalId &&
 			c.sessionModes !== undefined;
 		if (!matches || !c.sessionModes) {
 			send({ op: "resumed", token: intent.token, ok: false, reason: "intent does not match the paused goal" });
@@ -303,7 +312,7 @@ export default function ompHosted(pi: HostedAPI): void {
 			token: intent.token,
 			ok: result.ok,
 			goal: c.sessionModes.getState().goal.status,
-			entryId: resume?.data?.goal?.id === intent.goalId ? resume.id : undefined,
+			entryId: resume && goalIdOf(resume) === intent.goalId ? resume.id : undefined,
 		});
 		if (!result.ok || !(await confirmed)) {
 			c.ui.notify("omp-hosted: the goal resume was not confirmed in the journal; stopping", "error");
