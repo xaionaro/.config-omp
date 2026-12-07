@@ -887,10 +887,29 @@ func (m Maintainer) place(
 		return PlaceFailed, PlaceReport{}, err
 	}
 	cmd.SysProcAttr = leaf.Attach(&syscall.SysProcAttr{})
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err = cmd.Run()
-	if settleErr := settleLeaf(ctx, leaf); settleErr != nil {
+	// Parent-owned capture: Wait reaps the archiver without waiting for a descendant that inherited its output to
+	// close it; the leaf's settlement, not the streams' EOF, ends the attempt.
+	stdout, stdoutW, err := startCapture(placeStdoutLimit)
+	if err != nil {
+		return PlaceFailed, PlaceReport{}, errors.Join(err, leaf.Close())
+	}
+	stderr, stderrW, err := startCapture(placeStderrLimit)
+	if err != nil {
+		return PlaceFailed, PlaceReport{}, errors.Join(err, stdout.finish(), stdoutW.Close(), leaf.Close())
+	}
+	cmd.Stdout, cmd.Stderr = stdoutW, stderrW
+	err = cmd.Start()
+	if closeErr := errors.Join(stdoutW.Close(), stderrW.Close()); closeErr != nil {
+		logger.Warnf(ctx, "omp-hosted: closing the placement capture's write ends: %v", closeErr)
+	}
+	if err == nil {
+		err = cmd.Wait()
+	}
+	settleErr := settleLeaf(ctx, leaf)
+	if captureErr := errors.Join(stdout.finish(), stderr.finish()); captureErr != nil {
+		logger.Warnf(ctx, "omp-hosted: placement capture: %v", captureErr)
+	}
+	if settleErr != nil {
 		return PlaceFailed, PlaceReport{}, settleErr
 	}
 	var exitErr *exec.ExitError
@@ -900,7 +919,7 @@ func (m Maintainer) place(
 	case errors.As(err, &exitErr):
 		outcome, report, parseErr := ParsePlaceResult(stdout.Bytes(), exitErr.ExitCode())
 		if outcome == PlaceFailed && parseErr == nil {
-			parseErr = PlaceCommandError{Err: err, Stderr: strings.TrimSpace(stderr.String())}
+			parseErr = PlaceCommandError{Err: err, Stderr: strings.TrimSpace(string(stderr.Bytes()))}
 		}
 		return outcome, report, parseErr
 	default:
@@ -1041,7 +1060,8 @@ func (m Maintainer) start(
 
 // settleLeaf ends a placement attempt's family: once the archiver exited, its leaf, the verifier's resumes
 // included, must empty; at the budget's deadline or after settleGrace it is killed, and a family still alive
-// settleGrace later is a FamilyNotSettledError. A settled leaf is removed.
+// settleGrace later, or a kill that fails, is a FamilyNotSettledError. A settled leaf is removed; a removal failure
+// is only logged.
 //
 // Example: if err := settleLeaf(ctx, leaf); err != nil { no successor }.
 func settleLeaf(
@@ -1053,7 +1073,7 @@ func settleLeaf(
 	cancel()
 	if err != nil {
 		if err := leaf.Kill(); err != nil {
-			return err
+			return FamilyNotSettledError{Leaf: leaf.Path, Err: err}
 		}
 		wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleGrace)
 		defer cancel()
@@ -1061,7 +1081,11 @@ func settleLeaf(
 			return FamilyNotSettledError{Leaf: leaf.Path, Err: err}
 		}
 	}
-	return leaf.Close()
+	// The family is gone: failing to remove its empty leaf is cleanup, not custody.
+	if err := leaf.Close(); err != nil {
+		logger.Warnf(ctx, "omp-hosted: removing the settled placement leaf: %v", err)
+	}
+	return nil
 }
 
 // joinClose closes g and returns err, or the close failure when err is nil.

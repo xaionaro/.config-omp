@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -307,4 +308,51 @@ func TestAForcedCutRechecksTheJournalAfterStockSelection(t *testing.T) {
 			require.NoError(t, r.s.gen.Retire(ctx))
 		})
 	}
+}
+
+func TestAPlacementReturnsWhileAnEscapedChildHoldsItsOutput(t *testing.T) {
+	t.Parallel()
+	r := newCutRig(t, fakeState{})
+	t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+	pidFile := filepath.Join(r.dir, "verifier.pid")
+	archive := filepath.Join(r.dir, "archive")
+	// The child keeps the archiver's stdout and stderr open: no redirection.
+	writeExecutable(t, archive, "#!/bin/sh\nsetsid sh -c 'echo $$ > "+pidFile+"; exec sleep 60' &\n"+
+		"while [ ! -s "+pidFile+" ]; do sleep 0.01; done\nexit 1\n")
+	r.m.Host.Archive = archive
+	require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
+	sentinel := exec.Command("sleep", "30")
+	require.NoError(t, sentinel.Start())
+	defer func() { _ = sentinel.Process.Kill(); _ = sentinel.Wait() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	_, _, err := r.m.place(ctx, r.journal, bindStock(t, r.m.Host.Stock))
+
+	assert.Error(t, err)
+	raw, readErr := os.ReadFile(pidFile)
+	require.NoError(t, readErr)
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	require.NoError(t, convErr)
+	assert.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "the escaped child is settled with the attempt")
+	assert.NoError(t, sentinel.Process.Signal(syscall.Signal(0)), "an unrelated process survives")
+}
+
+func TestAPlacementLeafThatCannotBeKilledBlocksTheSuccessor(t *testing.T) {
+	t.Parallel()
+	leaf := testLeaf(t)
+	child := exec.Command("sleep", "30")
+	child.SysProcAttr = leaf.Attach(&syscall.SysProcAttr{})
+	require.NoError(t, child.Start())
+	defer func() { _ = leaf.Kill(); _ = child.Wait(); _ = leaf.Close() }()
+	kill := filepath.Join(leaf.Path, "cgroup.kill")
+	require.NoError(t, os.Chmod(kill, 0o400))
+	defer func() { _ = os.Chmod(kill, 0o600) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	err := settleLeaf(ctx, leaf)
+
+	require.ErrorAs(t, err, &FamilyNotSettledError{}, "a denied kill leaves custody unknown, so no successor runs")
+	require.NoError(t, os.Chmod(kill, 0o600))
 }

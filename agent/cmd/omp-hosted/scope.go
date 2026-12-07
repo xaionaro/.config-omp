@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -180,7 +181,7 @@ func selfCgroup() (string, error) {
 }
 
 // probe starts a process into a fresh leaf, requires it to see itself in that leaf, and requires the leaf empty
-// once it exited.
+// once it exited and its kill control writable.
 //
 // Example: err := scope.probe(ctx).
 func (s *Scope) probe(ctx context.Context) (_err error) {
@@ -199,7 +200,11 @@ func (s *Scope) probe(ctx context.Context) (_err error) {
 	if string(out) != want {
 		return fmt.Errorf("the probe ran in %q, not in %s", strings.TrimSpace(string(out)), leaf.Path)
 	}
-	return leaf.WaitEmpty(ctx)
+	if err := leaf.WaitEmpty(ctx); err != nil {
+		return err
+	}
+	// The kill control must work on this leaf before any family depends on it.
+	return leaf.Kill()
 }
 
 // Leaf is one owned cgroup below the scope, holding exactly one generation's or placement attempt's family.
@@ -268,15 +273,54 @@ func (l *Leaf) Attach(attr *syscall.SysProcAttr) *syscall.SysProcAttr {
 func (l *Leaf) Populated() (bool, error) {
 	var buf [256]byte
 	n, err := l.events.ReadAt(buf[:], 0)
-	if err != nil && n == 0 {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return false, LeafError{Path: l.Path, Step: "read events", Err: err}
 	}
-	for line := range strings.SplitSeq(string(buf[:n]), "\n") {
-		if value, ok := strings.CutPrefix(line, "populated "); ok {
-			return value == "1", nil
-		}
+	populated, err := parsePopulated(buf[:n])
+	if err != nil {
+		return false, LeafError{Path: l.Path, Step: "read events", Err: err}
 	}
-	return false, LeafError{Path: l.Path, Step: "read events", Err: errors.New("no populated field")}
+	return populated, nil
+}
+
+// InvalidEventsError is cgroup.events content without exactly one complete `populated 0` or `populated 1` line.
+//
+// Example: InvalidEventsError{Field: "populated 2"}.
+type InvalidEventsError struct {
+	Field string
+}
+
+// Error names the offending field.
+//
+// Example: `invalid cgroup.events populated field "populated 2"`.
+func (e InvalidEventsError) Error() string {
+	return "invalid cgroup.events populated field " + strconv.Quote(e.Field)
+}
+
+// parsePopulated reads the kernel's population flag from complete cgroup.events lines: exactly one `populated`
+// field, valued 0 or 1, on a newline-terminated line.
+//
+// Example: parsePopulated([]byte("populated 1\nfrozen 0\n")) is (true, nil).
+func parsePopulated(data []byte) (bool, error) {
+	found, populated := false, false
+	complete := string(data)
+	if !strings.HasSuffix(complete, "\n") {
+		return false, InvalidEventsError{Field: complete}
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(complete, "\n"), "\n") {
+		name, value, _ := strings.Cut(line, " ")
+		if name != "populated" {
+			continue
+		}
+		if found || (value != "0" && value != "1") {
+			return false, InvalidEventsError{Field: line}
+		}
+		found, populated = true, value == "1"
+	}
+	if !found {
+		return false, InvalidEventsError{Field: "populated (missing)"}
+	}
+	return populated, nil
 }
 
 // WaitEmpty waits until the kernel reports no live process in the leaf or below it, woken by cgroup.events
