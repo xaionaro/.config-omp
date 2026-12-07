@@ -399,10 +399,10 @@ func TestASubstitutedStoppedJournalIsNeitherPlacedNorRestored(t *testing.T) {
 func TestAnUnprovenPlacementIsNotRestarted(t *testing.T) {
 	t.Parallel()
 	for name, script := range map[string]string{
-		"published, durability unconfirmed": `echo '{"outcome":"failed","published":true,"backup":"/b/x.jsonl"}'; exit 1`,
-		"no report at all":                  `exit 1`,
-		"parseable, not affirmed unchanged": `echo '{"outcome":"failed","published":false}'; exit 1`,
-		"a receipt for another journal":     `echo '{"outcome":"failed","unchanged":true,"path":"/x","session":"S"}'; exit 1`,
+		"published, durability unconfirmed":    `echo '{"outcome":"failed","published":true,"backup":"/b/x.jsonl"}'; exit 1`,
+		"no report at all":                     `exit 1`,
+		"this journal, not affirmed unchanged": archiveArgs + `echo "{\"outcome\":\"failed\",\"path\":\"$p\",\"session\":\"$s\"}"; exit 1`,
+		"a receipt for another journal":        `echo '{"outcome":"failed","unchanged":true,"path":"/x","session":"S"}'; exit 1`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
