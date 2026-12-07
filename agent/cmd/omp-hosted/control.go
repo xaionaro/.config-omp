@@ -52,6 +52,11 @@ const (
 	//
 	// Example: 5 s.
 	controlWriteTimeout = 5 * time.Second
+
+	// controlAnswerTimeout bounds the wait for the answer to one status request.
+	//
+	// Example: 10 s.
+	controlAnswerTimeout = 10 * time.Second
 )
 
 // extensionSource is the stock omp extension each generation loads.
@@ -61,69 +66,135 @@ const (
 //go:embed extension/omp-hosted.ts
 var extensionSource []byte
 
-// Op names one control message.
+// Op names one control message; it crosses the socket as its fixed wire string (opWire).
 //
 // Example: OpStatus.
-type Op string
+type Op int
 
 const (
 	// OpHello is the extension's first report for a session: the journal it writes.
 	//
 	// Example: {"op":"hello","gen":1,"sessionFile":"/h/p/x.jsonl","sessionId":"01a2"}.
-	OpHello Op = "hello"
+	OpHello Op = iota + 1
 	// OpChanged is the extension noticing a state change that may change readiness or the goal mode.
 	//
 	// Example: {"op":"changed","gen":1}.
-	OpChanged Op = "changed"
+	OpChanged
 	// OpStatus is a host request for a fresh sample and the extension's answer.
 	//
 	// Example: {"op":"status","seq":3}.
-	OpStatus Op = "status"
+	OpStatus
 	// OpShutdown asks the generation to shut down through stock's own exit path.
 	//
 	// Example: {"op":"shutdown"}.
-	OpShutdown Op = "shutdown"
+	OpShutdown
 	// OpDraft gives a successor the predecessor's draft and the notice to show.
 	//
 	// Example: {"op":"draft","text":"half-typed","notice":"..."}.
-	OpDraft Op = "draft"
+	OpDraft
 	// OpFence asks for the quiet-point fence of the active goal GoalID; OpFenced answers it.
 	//
 	// Example: {"op":"fence","seq":4,"goalId":"G"}.
-	OpFence Op = "fence"
+	OpFence
 	// OpFenced reports whether the fence holds.
 	//
 	// Example: {"op":"fenced","seq":4,"ok":true,"pauseEntryId":"e1"}.
-	OpFenced Op = "fenced"
+	OpFenced
 	// OpUnfence undoes a fence's own pause, if it is still the goal's newest record.
 	//
 	// Example: {"op":"unfence"}.
-	OpUnfence Op = "unfence"
+	OpUnfence
 	// OpArm gives a C4 successor its one-use intent.
 	//
 	// Example: {"op":"arm","intent":{...}}.
-	OpArm Op = "arm"
+	OpArm
 	// OpResumed is the successor's report that it resumed (or refused) the intent's goal.
 	//
 	// Example: {"op":"resumed","token":"ab12","ok":true,"goal":"active"}.
-	OpResumed Op = "resumed"
+	OpResumed
 	// OpConfirm tells the successor whether its resume is durable in the journal.
 	//
 	// Example: {"op":"confirm","token":"ab12","ok":true}.
-	OpConfirm Op = "confirm"
+	OpConfirm
 	// OpContinuationStarted is the successor's report that a run started with stock's goal-continuation message.
 	//
 	// Example: {"op":"continuationStarted","token":"ab12"}.
-	OpContinuationStarted Op = "continuationStarted"
+	OpContinuationStarted
+	// OpClosed is the host's own event after the last message of a connection; it never crosses the socket.
+	//
+	// Example: ControlMessage{Op: OpClosed, Conn: 3}.
+	OpClosed
 	// OpQuietShutdown asks the extension to recheck the quiet point and request stock's settled shutdown.
 	//
 	// Example: {"op":"quietShutdown","seq":5}.
-	OpQuietShutdown Op = "quietShutdown"
+	OpQuietShutdown
 	// OpShutdownAnswer reports whether stock accepted the quiet shutdown (ok) or it was refused before that point.
 	//
 	// Example: {"op":"shutdownAnswer","seq":5,"ok":true}.
-	OpShutdownAnswer Op = "shutdownAnswer"
+	OpShutdownAnswer
 )
+
+// opWire are the ops' wire strings; OpClosed has none, since it never crosses the socket.
+//
+// Example: opWire[OpStatus] is "status".
+var opWire = map[Op]string{
+	OpHello: "hello", OpChanged: "changed", OpStatus: "status", OpShutdown: "shutdown", OpDraft: "draft",
+	OpFence: "fence", OpFenced: "fenced", OpUnfence: "unfence", OpArm: "arm", OpResumed: "resumed",
+	OpConfirm: "confirm", OpContinuationStarted: "continuationStarted", OpQuietShutdown: "quietShutdown",
+	OpShutdownAnswer: "shutdownAnswer",
+}
+
+// UnknownOpError is an op without a wire string, or a wire string naming no op.
+//
+// Example: UnknownOpError{Wire: "reboot"}.
+type UnknownOpError struct {
+	Op   Op
+	Wire string
+}
+
+// Error names the op or the wire string.
+//
+// Example: `unknown control op "reboot"`.
+func (e UnknownOpError) Error() string {
+	if e.Wire != "" {
+		return "unknown control op " + strconv.Quote(e.Wire)
+	}
+	return "control op " + strconv.Itoa(int(e.Op)) + " has no wire form"
+}
+
+// String returns the op's wire string, or its number for an op that never crosses the socket.
+//
+// Example: OpStatus.String() is "status".
+func (o Op) String() string {
+	if wire, ok := opWire[o]; ok {
+		return wire
+	}
+	return "op(" + strconv.Itoa(int(o)) + ")"
+}
+
+// MarshalText writes the op's wire string.
+//
+// Example: json.Marshal(ControlMessage{Op: OpStatus}) has "op":"status".
+func (o Op) MarshalText() ([]byte, error) {
+	wire, ok := opWire[o]
+	if !ok {
+		return nil, UnknownOpError{Op: o}
+	}
+	return []byte(wire), nil
+}
+
+// UnmarshalText reads a wire string; an unknown one is an UnknownOpError.
+//
+// Example: json.Unmarshal([]byte(`{"op":"hello"}`), &m) sets m.Op to OpHello.
+func (o *Op) UnmarshalText(text []byte) error {
+	for op, wire := range opWire {
+		if wire == string(text) {
+			*o = op
+			return nil
+		}
+	}
+	return UnknownOpError{Wire: string(text)}
+}
 
 // ControlMessage is one control line in either direction; fields not used by an op are empty.
 //
@@ -150,6 +221,8 @@ type ControlMessage struct {
 	Intent *GoalRestoreIntent `json:"intent,omitempty"`
 	// EntryID is the journal entry a resume report names.
 	EntryID string `json:"entryId,omitempty"`
+	// Conn is the host-side epoch of the connection a received message came on; never sent.
+	Conn uint64 `json:"-"`
 }
 
 // Control is the host's end of the control channel: at most one live connection, the current generation's.
@@ -159,9 +232,10 @@ type Control struct {
 	Path     string
 	listener net.Listener
 	events   chan ControlMessage
-	// mu guards conn, the current generation's connection.
-	mu   sync.Mutex
-	conn net.Conn
+	// mu guards conn, the current generation's connection, and epoch, its number.
+	mu    sync.Mutex
+	conn  net.Conn
+	epoch uint64
 }
 
 // ListenControl listens on path and accepts extension connections until ctx ends; a newer connection replaces the
@@ -193,18 +267,18 @@ func (c *Control) accept(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		c.replace(conn)
+		epoch := c.replace(conn)
 		observability.Go(ctx,
 			// read the connection's messages into the event queue until it closes.
-			func(ctx context.Context) { c.read(ctx, conn) },
+			func(ctx context.Context) { c.read(ctx, conn, epoch) },
 		)
 	}
 }
 
-// replace makes conn the current connection, closing the previous one.
+// replace makes conn the current connection, closing the previous one, and returns its epoch.
 //
-// Example: c.replace(conn).
-func (c *Control) replace(conn net.Conn) {
+// Example: epoch := c.replace(conn).
+func (c *Control) replace(conn net.Conn) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn != nil {
@@ -213,15 +287,19 @@ func (c *Control) replace(conn net.Conn) {
 		}
 	}
 	c.conn = conn
+	c.epoch++
+	return c.epoch
 }
 
-// read decodes conn's lines into the event queue; a malformed line is logged and skipped. A full queue blocks the
-// reader rather than dropping a message: answers and hellos are single-shot.
+// read decodes conn's lines into the event queue, stamped with its epoch; a malformed line is logged and skipped. A
+// full queue blocks the reader rather than dropping a message: answers and hellos are single-shot. At the
+// connection's end it is forgotten if still current, and an OpClosed event with its epoch follows its last message.
 //
-// Example: c.read(ctx, conn).
+// Example: c.read(ctx, conn, 3).
 func (c *Control) read(
 	ctx context.Context,
 	conn net.Conn,
+	epoch uint64,
 ) {
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(nil, 1<<20)
@@ -231,6 +309,7 @@ func (c *Control) read(
 			logger.Warnf(ctx, "omp-hosted: malformed control line: %v", err)
 			continue
 		}
+		m.Conn = epoch
 		select {
 		case c.events <- m:
 		case <-ctx.Done():
@@ -240,6 +319,24 @@ func (c *Control) read(
 	if err := scanner.Err(); err != nil && !errors.Is(err, net.ErrClosed) {
 		logger.Warnf(ctx, "omp-hosted: control channel: %v", err)
 	}
+	c.mu.Lock()
+	if c.epoch == epoch {
+		c.conn = nil
+	}
+	c.mu.Unlock()
+	select {
+	case c.events <- ControlMessage{Op: OpClosed, Conn: epoch}:
+	case <-ctx.Done():
+	}
+}
+
+// Epoch returns the current connection's epoch; 0 before the first connection.
+//
+// Example: pending.Conn = c.Epoch().
+func (c *Control) Epoch() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.epoch
 }
 
 // Events delivers the extension's messages.
@@ -249,21 +346,29 @@ func (c *Control) Events() <-chan ControlMessage {
 	return c.events
 }
 
-// Send writes m to the current generation's extension within controlWriteTimeout; without a connection it is a
-// NotConnectedError, which means nothing was sent.
+// Send writes m on connection epoch, which must still be the current one, within controlWriteTimeout or ctx's
+// deadline if sooner; without that connection it is a NotConnectedError, which means nothing was sent.
 //
-// Example: err := c.Send(ControlMessage{Op: OpStatus, Seq: 3}).
-func (c *Control) Send(m ControlMessage) error {
+// Example: err := c.Send(ctx, s.conn, ControlMessage{Op: OpStatus, Seq: 3}).
+func (c *Control) Send(
+	ctx context.Context,
+	epoch uint64,
+	m ControlMessage,
+) error {
 	line, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.conn == nil {
+	if c.conn == nil || c.epoch != epoch {
 		return NotConnectedError{Op: m.Op}
 	}
-	if err := c.conn.SetWriteDeadline(time.Now().Add(controlWriteTimeout)); err != nil {
+	deadline := time.Now().Add(controlWriteTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := c.conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	_, err = c.conn.Write(append(line, '\n'))
@@ -294,5 +399,5 @@ type NotConnectedError struct {
 //
 // Example: `no extension connected for "shutdown"`.
 func (e NotConnectedError) Error() string {
-	return "no extension connected for " + strconv.Quote(string(e.Op))
+	return "no extension connected for " + strconv.Quote(e.Op.String())
 }

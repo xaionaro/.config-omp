@@ -181,9 +181,25 @@ type session struct {
 	// switched is a hello of the current generation that arrived while a cut waited for another answer; Run
 	// applies it as soon as the wait ends.
 	switched *ControlMessage
+	// conn is the control connection epoch the generation's extension reported on; only it is sent to or heard.
+	conn uint64
+	// lastSeq numbers requests monotonically, so a late answer never matches a later request.
+	lastSeq int
+	// dirty is a readiness change seen while a status request was pending; its answer is followed by a fresh one.
+	dirty bool
+	// seqDeadline is when the pending status request s.seq is given up.
+	seqDeadline time.Time
 	// stock is the pinned executable the current generation was started from; the mode-control query of an
 	// active goal runs it.
 	stock *stockbuild.Binding
+}
+
+// newSeq returns the next request number.
+//
+// Example: target.Seq = s.newSeq().
+func (s *session) newSeq() int {
+	s.lastSeq++
+	return s.lastSeq
 }
 
 // releaseStock closes the current generation's binding and any pending cut's.
@@ -307,6 +323,8 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 			if err := m.onMessage(ctx, s, watcher, msg); err != nil {
 				return m.abandon(ctx, s, err)
 			}
+		case <-statusDeadline(s):
+			m.statusExpired(ctx, s)
 		case ev := <-watcher.Events:
 			if ev.Name == s.journal {
 				m.evaluate(ctx, s)
@@ -347,7 +365,14 @@ func (m Maintainer) onMessage(
 	watcher *fsnotify.Watcher,
 	msg ControlMessage,
 ) error {
-	if msg.Generation != s.gen.Number {
+	if msg.Op == OpClosed {
+		if msg.Conn == s.conn {
+			s.seq, s.dirty = 0, false
+			m.bridgeUnavailable(ctx, s, "the bridge disconnected")
+		}
+		return nil
+	}
+	if msg.Generation != s.gen.Number || (msg.Conn != s.conn && msg.Op != OpHello) {
 		return nil
 	}
 	switch msg.Op {
@@ -365,7 +390,16 @@ func (m Maintainer) onMessage(
 			return nil
 		}
 		s.seq = 0
-		return m.decide(ctx, s, watcher, msg)
+		dirty := s.dirty
+		s.dirty = false
+		if err := m.decide(ctx, s, watcher, msg); err != nil {
+			return err
+		}
+		// A change seen while this sample was pending may postdate it: sample again rather than lose that wake.
+		if dirty && s.oversize && s.closing == nil {
+			m.requestStatus(ctx, s)
+		}
+		return nil
 	case OpShutdownAnswer:
 		m.lateCloseAnswer(ctx, s, msg)
 		return nil
@@ -393,7 +427,7 @@ func (m Maintainer) lateCloseAnswer(
 	}
 	s.dropClosing(ctx)
 	if c.Cut == SealQuiet {
-		m.send(ctx, ControlMessage{Op: OpUnfence})
+		m.send(ctx, s, ControlMessage{Op: OpUnfence})
 	}
 }
 
@@ -419,7 +453,8 @@ func (m Maintainer) attach(
 		}
 	}
 	s.dropClosing(ctx)
-	*s = session{gen: s.gen, journal: hello.SessionFile, id: hello.SessionID, stock: s.stock}
+	*s = session{gen: s.gen, journal: hello.SessionFile, id: hello.SessionID, stock: s.stock, conn: hello.Conn,
+		lastSeq: s.lastSeq}
 	if s.journal == "" {
 		return
 	}
@@ -463,21 +498,58 @@ func (m Maintainer) requestStatus(
 	ctx context.Context,
 	s *session,
 ) {
-	s.seq++
-	if err := m.Control.Send(ControlMessage{Op: OpStatus, Seq: s.seq}); err != nil {
+	if s.seq != 0 {
+		s.dirty = true
+		return
+	}
+	s.seq = s.newSeq()
+	s.seqDeadline = time.Now().Add(controlAnswerTimeout)
+	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpStatus, Seq: s.seq}); err != nil {
 		s.seq = 0
 		logger.Warnf(ctx, "omp-hosted: status request: %v", err)
+		m.bridgeUnavailable(ctx, s, "the bridge cannot be reached: "+err.Error())
+	}
+}
+
+// statusExpired gives up a status request that got no answer by its deadline: the bridge is reported unavailable
+// and the next real change asks again.
+//
+// Example: case <-statusTimer: m.statusExpired(ctx, s).
+func (m Maintainer) statusExpired(
+	ctx context.Context,
+	s *session,
+) {
+	if s.seq == 0 {
+		return
+	}
+	s.seq, s.dirty = 0, false
+	m.bridgeUnavailable(ctx, s, "the bridge did not answer a status request")
+}
+
+// bridgeUnavailable reports a lost or unresponsive bridge: an oversize journal is recorded as an unmet bound with the
+// reason, since nothing can cut it; nothing is signaled and no target is guessed.
+//
+// Example: m.bridgeUnavailable(ctx, s, "the bridge disconnected").
+func (m Maintainer) bridgeUnavailable(
+	ctx context.Context,
+	s *session,
+	reason string,
+) {
+	logger.Warnf(ctx, "omp-hosted: %s", reason)
+	if s.oversize && s.journal != "" {
+		m.deferBusy(ctx, s, ControlMessage{}, unmetReasonBridge+": "+reason)
 	}
 }
 
 // send sends m, logging a failure: for requests whose answer nothing awaits.
 //
-// Example: m.send(ctx, ControlMessage{Op: OpUnfence}).
+// Example: m.send(ctx, s, ControlMessage{Op: OpUnfence}).
 func (m Maintainer) send(
 	ctx context.Context,
+	s *session,
 	msg ControlMessage,
 ) {
-	if err := m.Control.Send(msg); err != nil {
+	if err := m.Control.Send(ctx, s.conn, msg); err != nil {
 		logger.Warnf(ctx, "omp-hosted: %s request: %v", msg.Op, err)
 	}
 }
@@ -587,7 +659,7 @@ func (m Maintainer) quietCut(
 	case errors.As(err, &notSent), answer != nil && !answer.OK:
 		m.closeBinding(ctx, sel)
 		if cut == SealQuiet {
-			m.send(ctx, ControlMessage{Op: OpUnfence})
+			m.send(ctx, s, ControlMessage{Op: OpUnfence})
 		}
 	case answer != nil:
 		s.closing = &quietClose{Cut: cut, Sealed: sealed, Seq: seq, State: closeCommitted, Stock: sel}
@@ -609,10 +681,10 @@ func (m Maintainer) quietShutdown(
 	s *session,
 	target ControlMessage,
 ) (int, *ControlMessage, error) {
-	s.seq++
-	seq := s.seq
+	seq := s.newSeq()
+	s.seq = seq
 	target.Seq = seq
-	if err := m.Control.Send(target); err != nil {
+	if err := m.Control.Send(ctx, s.conn, target); err != nil {
 		s.seq = 0
 		return seq, nil, err
 	}
@@ -849,10 +921,12 @@ func (m Maintainer) sample(
 	ctx context.Context,
 	s *session,
 ) (ControlMessage, error) {
-	m.requestStatus(ctx, s)
-	seq := s.seq
-	if seq == 0 {
-		return ControlMessage{}, NotConnectedError{Op: OpStatus}
+	// A sample owns a fresh request: an earlier pending one, if any, is superseded.
+	seq := s.newSeq()
+	s.seq = seq
+	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpStatus, Seq: seq}); err != nil {
+		s.seq = 0
+		return ControlMessage{}, err
 	}
 	msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpStatus && msg.Seq == seq })
 	s.seq = 0
@@ -989,7 +1063,7 @@ func (m Maintainer) restore(
 	m.Term.Open(g.PTY)
 	if sealed.Draft != "" || notice != "" {
 		draft := ControlMessage{Op: OpDraft, Text: sealed.Draft, Notice: notice}
-		if err := m.Control.Send(draft); err != nil {
+		if err := m.Control.Send(ctx, s.conn, draft); err != nil {
 			m.Term.Notice(notice)
 		}
 	}
@@ -1225,4 +1299,14 @@ type GenerationExitedError struct {
 // Example: "generation 2 exited".
 func (e GenerationExitedError) Error() string {
 	return "generation " + strconv.Itoa(e.Number) + " exited"
+}
+
+// statusDeadline fires when the pending status request s.seq is due; nil, which never fires, when none is pending.
+//
+// Example: case <-statusDeadline(s).
+func statusDeadline(s *session) <-chan time.Time {
+	if s.seq == 0 {
+		return nil
+	}
+	return time.After(time.Until(s.seqDeadline))
 }

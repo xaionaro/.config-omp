@@ -88,16 +88,16 @@ func (m Maintainer) fence(
 	s *session,
 	goalID string,
 ) bool {
-	s.seq++
-	seq := s.seq
-	if err := m.Control.Send(ControlMessage{Op: OpFence, Seq: seq, GoalID: goalID}); err != nil {
+	seq := s.newSeq()
+	s.seq = seq
+	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpFence, Seq: seq, GoalID: goalID}); err != nil {
 		s.seq = 0
 		return false
 	}
 	msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpFenced && msg.Seq == seq })
 	s.seq = 0
 	if err != nil {
-		m.send(ctx, ControlMessage{Op: OpUnfence})
+		m.send(ctx, s, ControlMessage{Op: OpUnfence})
 		return false
 	}
 	return msg.OK
@@ -125,7 +125,7 @@ func (m Maintainer) continueGoal(
 	if err != nil {
 		return ContinuationFailed
 	}
-	if err := m.Control.Send(ControlMessage{Op: OpArm, Intent: &intent}); err != nil {
+	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpArm, Intent: &intent}); err != nil {
 		return ContinuationFailed
 	}
 	resumed, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpResumed && msg.Token == intent.Token })
@@ -139,7 +139,7 @@ func (m Maintainer) continueGoal(
 		status, found, err = ResumeRecord(s.journal, offset, goalID, resumed.EntryID)
 		return found, err
 	})
-	if err := m.Control.Send(ControlMessage{Op: OpConfirm, Token: intent.Token, OK: durable}); err != nil || !durable {
+	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpConfirm, Token: intent.Token, OK: durable}); err != nil || !durable {
 		return ContinuationFailed
 	}
 	if status == goalBudgetLimited {
@@ -354,6 +354,11 @@ const (
 	// for it; the generation stays and the next maintenance trigger selects afresh.
 	//
 	// Example: an update had removed the stock path for a moment.
+	// unmetReasonBridge is the recorded reason of an oversize journal whose bridge is lost or not answering.
+	//
+	// Example: the extension disconnected after an update.
+	unmetReasonBridge = "the hosted bridge is unavailable"
+
 	unmetReasonStockSelection = "stock omp could not be selected for the cut; retrying at the next maintenance trigger"
 )
 

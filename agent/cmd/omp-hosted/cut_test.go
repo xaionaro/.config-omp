@@ -79,6 +79,7 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 	select {
 	case hello := <-control.Events():
 		require.Equal(t, OpHello, hello.Op)
+		r.s.conn = hello.Conn
 	case <-time.After(5 * time.Second):
 		t.Fatal("the fake extension did not connect")
 	}
