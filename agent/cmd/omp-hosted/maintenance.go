@@ -865,11 +865,11 @@ func (m Maintainer) place(
 	cmd.SysProcAttr = leaf.Attach(&syscall.SysProcAttr{})
 	// Parent-owned capture: Wait reaps the archiver without waiting for a descendant that inherited its output to
 	// close it; the leaf's settlement, not the streams' EOF, ends the attempt.
-	stdout, stdoutW, err := startCapture(placeStdoutLimit)
+	stdout, stdoutW, err := startCapture(ctx, placeStdoutLimit)
 	if err != nil {
 		return PlaceFailed, PlaceReport{}, errors.Join(err, leaf.Close())
 	}
-	stderr, stderrW, err := startCapture(placeStderrLimit)
+	stderr, stderrW, err := startCapture(ctx, placeStderrLimit)
 	if err != nil {
 		return PlaceFailed, PlaceReport{}, errors.Join(err, stdout.finish(), stdoutW.Close(), leaf.Close())
 	}
@@ -891,9 +891,9 @@ func (m Maintainer) place(
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
-		return ParsePlaceResult(stdout.Bytes(), 0)
+		return ParsePlaceResult(stdout.Report(), 0)
 	case errors.As(err, &exitErr):
-		outcome, report, parseErr := ParsePlaceResult(stdout.Bytes(), exitErr.ExitCode())
+		outcome, report, parseErr := ParsePlaceResult(stdout.Report(), exitErr.ExitCode())
 		if outcome == PlaceFailed && parseErr == nil {
 			parseErr = PlaceCommandError{Err: err, Stderr: strings.TrimSpace(string(stderr.Bytes()))}
 		}

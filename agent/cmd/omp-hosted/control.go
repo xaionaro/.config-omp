@@ -175,24 +175,35 @@ func (o *Op) UnmarshalText(text []byte) error {
 //
 // Example: ControlMessage{Op: OpStatus, Seq: 3}.
 type ControlMessage struct {
-	Op          Op     `json:"op"`
-	Seq         int    `json:"seq,omitempty"`
-	Generation  int    `json:"gen,omitempty"`
+	// Op is the message kind; an unknown wire op fails decoding (UnknownOpError).
+	Op Op `json:"op"`
+	// Seq pairs a status reply with its query.
+	Seq int `json:"seq,omitempty"`
+	// Generation is the sender's generation number (OMP_HOSTED_GEN).
+	Generation int `json:"gen,omitempty"`
+	// SessionFile and SessionID are the session the sender has open.
 	SessionFile string `json:"sessionFile,omitempty"`
 	SessionID   string `json:"sessionId,omitempty"`
-	Pending     bool   `json:"pending,omitempty"`
-	Compacting  bool   `json:"compacting,omitempty"`
-	Idle        bool   `json:"idle,omitempty"`
+	// Pending, Compacting and Idle are the readiness facts of a status sample.
+	Pending    bool `json:"pending,omitempty"`
+	Compacting bool `json:"compacting,omitempty"`
+	Idle       bool `json:"idle,omitempty"`
 	// Jobs is always sent by the extension, so a missing field never reads as zero live jobs.
 	Jobs   *int               `json:"jobs,omitempty"`
-	Goal   string             `json:"goal,omitempty"`
-	GoalID string             `json:"goalId,omitempty"`
-	Draft  string             `json:"draft,omitempty"`
-	Text   string             `json:"text,omitempty"`
-	Notice string             `json:"notice,omitempty"`
-	OK     bool               `json:"ok,omitempty"`
-	Reason string             `json:"reason,omitempty"`
-	Token  string             `json:"token,omitempty"`
+	// Goal is stock's goal status text, read through ParseGoalStatus; GoalID names that goal.
+	Goal   string `json:"goal,omitempty"`
+	GoalID string `json:"goalId,omitempty"`
+	// Draft is the unsent editor text of a sample; Text is a draft the host hands back to a successor.
+	Draft string `json:"draft,omitempty"`
+	Text  string `json:"text,omitempty"`
+	// Notice is text for the user's terminal.
+	Notice string `json:"notice,omitempty"`
+	// OK and Reason are a resumed report's result and, on refusal, its cause.
+	OK     bool   `json:"ok,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	// Token names the goal-restore intent a message belongs to.
+	Token string `json:"token,omitempty"`
+	// Intent is the goal-restore intent an arm message carries.
 	Intent *GoalRestoreIntent `json:"intent,omitempty"`
 	// LeafID is the current branch leaf a status sample reports: the history a cut's successor must extend.
 	LeafID string `json:"leafId,omitempty"`

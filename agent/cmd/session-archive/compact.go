@@ -320,11 +320,15 @@ type evalProbe bool
 //
 // Example: json.Unmarshal(array, &[]evalProbe{}) calls it once per element.
 func (p *evalProbe) UnmarshalJSON(data []byte) error {
-	var b contentBlock
+	// The fields are compared in the decoder's own bytes; no string is allocated per block.
+	var b struct {
+		Type fieldIs[toolCallWord] `json:"type"`
+		Name fieldIs[evalWord]     `json:"name"`
+	}
 	if err := json.Unmarshal(data, &b); err != nil {
 		return err
 	}
-	*p = evalProbe(b.Type == contentToolCall && b.Name == evalToolName)
+	*p = evalProbe(b.Type.ok && b.Name.ok)
 	return nil
 }
 
@@ -796,4 +800,56 @@ func writeCandidate(
 		return err
 	}
 	return plan.Write(src, dst, limit)
+}
+
+// fieldIs decodes a JSON string field to whether it equals W's word, comparing the encoded bytes in place; only an
+// escaped string is decoded. A non-string value fails as decoding into a string would.
+//
+// Example: var f fieldIs[evalWord]; json.Unmarshal([]byte(`"eval"`), &f) sets f.ok.
+type fieldIs[W word] struct {
+	ok bool
+}
+
+// word names the literal a fieldIs compares with.
+//
+// Example: evalWord{}.text() is "eval".
+type word interface {
+	text() string
+}
+
+// toolCallWord is contentToolCall as a word.
+//
+// Example: fieldIs[toolCallWord].
+type toolCallWord struct{}
+
+// text returns contentToolCall.
+//
+// Example: "toolCall".
+func (toolCallWord) text() string { return contentToolCall }
+
+// evalWord is evalToolName as a word.
+//
+// Example: fieldIs[evalWord].
+type evalWord struct{}
+
+// text returns evalToolName.
+//
+// Example: "eval".
+func (evalWord) text() string { return evalToolName }
+
+// UnmarshalJSON compares data, an encoded string, with W's word.
+//
+// Example: json.Unmarshal([]byte(`"toolCall"`), &f).
+func (f *fieldIs[W]) UnmarshalJSON(data []byte) error {
+	var w W
+	if len(data) >= 2 && data[0] == '"' && !slices.Contains(data, '\\') {
+		f.ok = string(data[1:len(data)-1]) == w.text()
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	f.ok = s == w.text()
+	return nil
 }

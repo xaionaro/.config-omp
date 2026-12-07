@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
 	"time"
+
+	"github.com/xaionaro-go/observability"
 )
 
 const (
@@ -27,7 +30,7 @@ const (
 // capture reads one child stream through a pipe the parent owns, keeping at most limit bytes and recording whether
 // more came; it drains concurrently, so a writer never blocks on a full pipe.
 //
-// Example: out, w, err := startCapture(1 << 20); cmd.Stdout = w.
+// Example: out, w, err := startCapture(ctx, 1<<20); cmd.Stdout = w.
 type capture struct {
 	r         *os.File
 	data      []byte
@@ -40,21 +43,24 @@ type capture struct {
 // startCapture starts draining a fresh pipe and returns it with the write end for the child; the caller closes its
 // own copy of the write end once the child started.
 //
-// Example: out, w, err := startCapture(placeStdoutLimit).
-func startCapture(limit int) (*capture, *os.File, error) {
+// Example: out, w, err := startCapture(ctx, placeStdoutLimit).
+func startCapture(
+	ctx context.Context,
+	limit int,
+) (*capture, *os.File, error) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return nil, nil, err
 	}
 	c := &capture{r: r, limit: limit, done: make(chan struct{})}
-	go c.drain()
+	observability.Go(ctx, c.drain)
 	return c, w, nil
 }
 
 // drain reads until EOF or a closed reader, keeping the first limit bytes.
 //
-// Example: go c.drain().
-func (c *capture) drain() {
+// Example: observability.Go(ctx, c.drain).
+func (c *capture) drain(context.Context) {
 	defer close(c.done)
 	buf := make([]byte, 32<<10)
 	for {
@@ -90,7 +96,17 @@ func (c *capture) finish() error {
 
 // Bytes returns what was kept; valid after finish.
 //
-// Example: ParsePlaceResult(out.Bytes(), 0).
+// Example: log(err.Bytes()).
 func (c *capture) Bytes() []byte {
+	return c.data
+}
+
+// Report returns the stream as one whole report, valid after finish: a stream cut off at the limit is none.
+//
+// Example: ParsePlaceResult(out.Report(), 0).
+func (c *capture) Report() []byte {
+	if c.truncated {
+		return nil
+	}
 	return c.data
 }

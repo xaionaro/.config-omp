@@ -85,9 +85,10 @@ func (t *Terminal) Open(ptmx *os.File) {
 	t.target.Store(ptmx)
 }
 
-// Seal stops routing keystrokes. A keystroke write still in progress is cut short (its pty gets a past write
-// deadline) and Seal returns once that writer has returned, so no further byte reaches the sealed pty; only the
-// bytes in flight at that moment, and bytes typed while sealed, are discarded.
+// Seal stops routing keystrokes. A keystroke write still in progress is cut short (its pty, kept pollable, gets
+// a past write deadline) and Seal returns once that writer has returned, so no further byte reaches the sealed pty;
+// only the bytes in flight at that moment, and bytes typed while sealed, are discarded. A deadline that cannot be set
+// is a SealError: the fence does not hold, and no cut may rely on it.
 //
 // Example: t.Seal() before sampling the goal state for a handoff.
 func (t *Terminal) Seal() error {
