@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"omp.local/stockbuild"
 )
 
 func TestParsePlaceResult(t *testing.T) {
@@ -50,7 +51,7 @@ func startShell(t *testing.T, script string) *Generation {
 	t.Helper()
 	sh, err := exec.LookPath("sh")
 	require.NoError(t, err)
-	g, err := StartGeneration(context.Background(), GenerationSpec{Number: 1, Binary: sh, Args: []string{"-c", script}}, io.Discard)
+	g, err := StartGeneration(context.Background(), GenerationSpec{Number: 1, Stock: bindStock(t, sh), Args: []string{"-c", script}}, io.Discard)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = g.Close() })
 	return g
@@ -89,4 +90,15 @@ func TestNoticeComposition(t *testing.T) {
 	assert.Equal(t, forcedSealNotice, joinNotice("", forcedSealNotice))
 	got := joinNotice("bound unmet", forcedSealNotice)
 	assert.True(t, strings.HasPrefix(got, "bound unmet; "), "both notices reach the user")
+}
+
+// bindStock binds the executable at path as the session's stock build.
+func bindStock(
+	t *testing.T,
+	path string,
+) stockbuild.Build {
+	t.Helper()
+	b, err := stockbuild.Bind(path)
+	require.NoError(t, err)
+	return b
 }

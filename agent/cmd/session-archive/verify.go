@@ -17,7 +17,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/facebookincubator/go-belt/tool/logger"
 	"golang.org/x/sys/unix"
+	"omp.local/stockbuild"
 )
 
 const (
@@ -83,6 +85,10 @@ type ResumeVerifier interface {
 // Example: OmpResumeVerifier{Binary: "omp", Scratch: s.Scratch()}.Verify(ctx, orig, cand).
 type OmpResumeVerifier struct {
 	Binary string
+	// Build, when set, is the bound stock build: every resume runs exactly that file version, and a verification is
+	// credited only if the file is still that build afterwards; a change is a stockbuild.ChangedError, never a
+	// rejection.
+	Build *stockbuild.Build
 	// Scratch holds the private scratch dir; it is on the backup filesystem so copies can be reflinks.
 	Scratch string
 }
@@ -119,6 +125,11 @@ func (v OmpResumeVerifier) Verify(
 			return rejection, err
 		}
 		responses[i] = resp
+	}
+	if v.Build != nil {
+		if err := v.Build.Check(); err != nil {
+			return "", err
+		}
 	}
 
 	var differing []string
@@ -216,23 +227,34 @@ func (v OmpResumeVerifier) resume(
 	ctx, cancel := context.WithTimeout(ctx, resumeTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, v.Binary,
+	args := []string{
 		"--mode", "rpc", "--resume", transcript, "--session-dir", sessionDir,
 		"--offline", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--no-title", "--no-context-files",
-	)
+	}
+	cmd, release := exec.CommandContext(ctx, v.Binary, args...), func() error { return nil }
+	if v.Build != nil {
+		var err error
+		if cmd, release, err = v.Build.Command(ctx, args...); err != nil {
+			return nil, "", err
+		}
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = childWaitDelay
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, "", err
+		return nil, "", errors.Join(err, release())
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, "", err
+		return nil, "", errors.Join(err, release())
 	}
-	if err := cmd.Start(); err != nil {
-		return nil, "", OmpStartError{Binary: v.Binary, err: err}
+	startErr := cmd.Start()
+	if err := release(); err != nil {
+		logger.Warnf(ctx, "closing the checked stock descriptor: %v", err)
+	}
+	if startErr != nil {
+		return nil, "", OmpStartError{Binary: v.Binary, err: startErr}
 	}
 
 	responses, protocolErr := sendAndRead(stdin, stdout)

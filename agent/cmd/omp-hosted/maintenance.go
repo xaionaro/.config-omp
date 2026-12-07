@@ -530,6 +530,9 @@ func (m Maintainer) quietCut(
 	if !ok {
 		return
 	}
+	if m.stockChanged(ctx, s, sealed) {
+		return
+	}
 	if cut == SealQuiet && !m.fence(ctx, s, sealed.GoalID) {
 		m.Term.Open(s.gen.PTY)
 		return
@@ -643,6 +646,9 @@ func (m Maintainer) forcedCut(
 	defer cancel()
 	sealed, ok := m.sealAndConfirm(ctx, s, cut, before)
 	if !ok {
+		return nil
+	}
+	if m.stockChanged(ctx, s, sealed) {
 		return nil
 	}
 	if !ceilingHolds(s) {
@@ -803,8 +809,8 @@ func (m Maintainer) place(
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = time.Until(deadline) / 4
 	}
-	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-omp", m.Host.Stock,
-		"-lock-wait", wait.String())
+	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-omp", m.Host.Stock.Path,
+		"-omp-expect", m.Host.Stock.String(), "-lock-wait", wait.String())
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err = cmd.Run()
@@ -873,6 +879,9 @@ func (m Maintainer) restore(
 			return fail("continuing the goal", GoalRestoreError{GoalID: sealed.GoalID, Reason: "no confirmed resume"})
 		}
 	}
+	if err := m.Host.Stock.Check(); err != nil {
+		return fail("opening the restored session", err)
+	}
 	m.Term.Open(g.PTY)
 	if sealed.Draft != "" || notice != "" {
 		draft := ControlMessage{Op: OpDraft, Text: sealed.Draft, Notice: notice,
@@ -929,7 +938,7 @@ func (m Maintainer) start(
 ) (*Generation, error) {
 	return StartGeneration(ctx, GenerationSpec{
 		Number: number,
-		Binary: m.Host.Stock,
+		Stock:  m.Host.Stock,
 		Args:   m.Host.generationArgs(m.Extension, args),
 		Env:    append(os.Environ(), controlEnv+"="+m.Control.Path),
 		Size:   m.Term.Size(),

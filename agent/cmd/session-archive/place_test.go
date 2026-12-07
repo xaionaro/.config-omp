@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"omp.local/stockbuild"
 )
 
 // hostedPath returns rel below the env's hosted sessions root, creating its parent.
@@ -292,4 +293,23 @@ func TestPlaceActsOnlyOnTheStoppedVersion(t *testing.T) {
 		assert.NotEqual(t, placeNotCompactable, res.Outcome, "an operational failure never claims irreducibility")
 		assert.Equal(t, sum, fileSum(t, path), "the original stays")
 	})
+}
+
+func TestVerifierRefusesAChangedStockBuild(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	stock := filepath.Join(dir, "omp")
+	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+	build, err := stockbuild.Bind(stock)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(stock+".new", []byte("#!/bin/sh\nexit 2\n"), 0o700))
+	require.NoError(t, os.Rename(stock+".new", stock))
+	journal := filepath.Join(dir, "x.jsonl")
+	require.NoError(t, os.WriteFile(journal, []byte("{}\n"), 0o600))
+
+	rejection, err := OmpResumeVerifier{Binary: stock, Build: &build, Scratch: filepath.Join(dir, "s")}.
+		Verify(context.Background(), journal, journal)
+
+	require.ErrorAs(t, err, &stockbuild.ChangedError{}, "a different build is an operational failure")
+	assert.Empty(t, rejection, "never a verdict about the journal")
 }

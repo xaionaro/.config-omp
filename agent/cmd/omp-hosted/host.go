@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/xaionaro-go/observability"
+	"omp.local/stockbuild"
 )
 
 const (
@@ -29,8 +30,8 @@ const (
 //
 // Example: code, err := Host{Stock: stock, Archive: archive, Runtime: rt, Args: args, SessionDir: dir}.Run(ctx).
 type Host struct {
-	// Stock is the resolved stock omp binary every generation and the verifier run.
-	Stock string
+	// Stock is the bound stock omp build every generation, the verifier and the mode-control query run.
+	Stock stockbuild.Build
 	// Archive is the session-archive binary that places journals.
 	Archive string
 	// Runtime are the user's runtime options a successor repeats, normalized by Enroll.

@@ -33,6 +33,7 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	logrusimpl "github.com/facebookincubator/go-belt/tool/logger/implementation/logrus"
+	"omp.local/stockbuild"
 )
 
 const (
@@ -117,7 +118,11 @@ func runOmp(
 		}
 		return 1, syscall.Exec(stock, append([]string{stockName}, args...), os.Environ())
 	}
-	h := Host{Stock: stock, Archive: plan.Archive, Runtime: plan.Enrollment.Runtime, Args: args, SessionDir: plan.SessionDir}
+	build, err := stockbuild.Bind(stock)
+	if err != nil {
+		return 1, err
+	}
+	h := Host{Stock: build, Archive: plan.Archive, Runtime: plan.Enrollment.Runtime, Args: args, SessionDir: plan.SessionDir}
 	return h.Run(ctx)
 }
 

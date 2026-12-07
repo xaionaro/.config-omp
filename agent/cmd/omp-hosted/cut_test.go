@@ -57,11 +57,11 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 	stock := filepath.Join(dir, "stock")
 	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700))
 	r.m = Maintainer{
-		Host:     Host{Stock: stock, Archive: "/bin/false"},
+		Host:     Host{Stock: bindStock(t, stock), Archive: "/bin/false"},
 		Term:     &Terminal{in: devnull, out: out},
 		Control:  control,
 		UnmetDir: filepath.Join(dir, "unmet"),
-		Budget:   2 * time.Second,
+		Budget:   10 * time.Second,
 	}
 	g := startShell(t, `trap 'touch `+dir+`/termed; exit 0' TERM; while [ ! -f `+dir+`/close ]; do sleep 0.05; done`)
 	r.s = &session{gen: g, journal: r.journal, id: "S", oversize: true}
@@ -236,6 +236,7 @@ func TestQuietCloseWithoutAnswerIsNeitherRefusalNorCommitment(t *testing.T) {
 	t.Run("no answer within the budget", func(t *testing.T) {
 		t.Parallel()
 		r := newCutRig(t, fakeState{silentClose: true})
+		r.m.Budget = time.Second // the wait for an answer that never comes ends at the budget
 		g := r.s.gen
 		require.NoError(t, r.decide(t, false, maintenanceSize+1))
 

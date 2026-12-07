@@ -71,6 +71,7 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	logrusimpl "github.com/facebookincubator/go-belt/tool/logger/implementation/logrus"
+	"omp.local/stockbuild"
 	"omp.local/unmetrecord"
 )
 
@@ -198,9 +199,11 @@ func run(
 	switch cmd {
 	case subcommandPlace:
 		f := placeFlags{
-			Path:     fset.String("path", "", "the stopped hosted journal to bound"),
-			Expect:   fset.String("expect", "", "the stopped version dev:ino:size:mtime-ns; place acts only on it"),
-			Omp:      fset.String("omp", ompBinary, "the omp build the verifier resumes with (the launcher's stock binary)"),
+			Path:   fset.String("path", "", "the stopped hosted journal to bound"),
+			Expect: fset.String("expect", "", "the stopped version dev:ino:size:mtime-ns; place acts only on it"),
+			Omp:    fset.String("omp", ompBinary, "the omp build the verifier resumes with (the launcher's stock binary)"),
+			OmpExpect: fset.String("omp-expect", "",
+				"the bound stock build dev:ino:size:mtime-ns:ctime-ns; the verifier runs exactly it"),
 			LockWait: fset.Duration("lock-wait", defaultPlaceLockWait, "how long to wait for a running archive run"),
 		}
 		if err := parseFlags(fset, args[1:]); err != nil {
@@ -210,7 +213,11 @@ func run(
 		if *f.Path == "" || !ok {
 			return UsageError{Problem: missingFlagProblem, Name: "path and -expect"}
 		}
-		return runPlace(ctx, roots, f, expect, out)
+		build, err := stockbuild.Parse(*f.Omp, *f.OmpExpect)
+		if err != nil {
+			return UsageError{Problem: missingFlagProblem, Name: "omp-expect"}
+		}
+		return runPlace(ctx, roots, f, expect, build, out)
 	case subcommandHostedDir:
 		cwd := fset.String("cwd", "", "the project dir omp runs in")
 		if err := parseFlags(fset, args[1:]); err != nil {
@@ -247,10 +254,12 @@ type storeFlags struct {
 //
 // Example: *f.Path is the journal to bound.
 type placeFlags struct {
-	Path     *string
-	Expect   *string
-	Omp      *string
-	LockWait *time.Duration
+	Path   *string
+	Expect *string
+	Omp    *string
+	// OmpExpect is the bound stock build, as stockbuild.Build.String writes it.
+	OmpExpect *string
+	LockWait  *time.Duration
 }
 
 // ParseStoppedVersion reads a stopped version written as dev:ino:size:mtime-ns; ok is false for any other text.
@@ -349,12 +358,13 @@ func runArchiveDuty(
 // other than placed is a PlaceOutcomeError after the line is written. An error writes no line: the launcher then
 // knows only that placement failed, never that the original is unchanged.
 //
-// Example: err := runPlace(ctx, roots, f, expect, os.Stdout).
+// Example: err := runPlace(ctx, roots, f, expect, build, os.Stdout).
 func runPlace(
 	ctx context.Context,
 	roots storeFlags,
 	f placeFlags,
 	expect StoppedVersion,
+	build stockbuild.Build,
 	out io.Writer,
 ) (_err error) {
 	lock, err := AcquireRunLockWait(ctx, os.Getenv("XDG_RUNTIME_DIR"), *f.LockWait)
@@ -367,7 +377,9 @@ func runPlace(
 	if err != nil {
 		return err
 	}
-	res, err := newArchiver(store, *f.Omp, false, defaultMinAge).Place(ctx, *f.Path, expect)
+	a := newArchiver(store, *f.Omp, false, defaultMinAge)
+	a.Verifier = OmpResumeVerifier{Binary: build.Path, Build: &build, Scratch: store.Scratch()}
+	res, err := a.Place(ctx, *f.Path, expect)
 	if err != nil {
 		return err
 	}

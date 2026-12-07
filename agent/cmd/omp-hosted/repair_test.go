@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"omp.local/stockbuild"
 )
 
 func TestPlanLaunchPassesThroughBeforeHostedPrerequisites(t *testing.T) {
@@ -126,7 +127,7 @@ func TestGoalRouteFollowsStockModeControl(t *testing.T) {
 			argsFile := filepath.Join(dir, "args")
 			stock := filepath.Join(dir, "omp")
 			require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\necho \"$@\" > "+argsFile+"\necho '"+tc.reply+"'\n"), 0o700))
-			m := Maintainer{Host: Host{Stock: stock, Runtime: []string{"--model=m", "--config=/op.yml"}}}
+			m := Maintainer{Host: Host{Stock: bindStock(t, stock), Runtime: []string{"--model=m", "--config=/op.yml"}}}
 
 			assert.Equal(t, tc.reason, m.goalRouteBlocked(context.Background()))
 			args, err := os.ReadFile(argsFile)
@@ -142,7 +143,7 @@ func TestDisabledModeControlLeavesAnActiveGoalRunning(t *testing.T) {
 	r := newCutRig(t, fakeState{})
 	stock := filepath.Join(r.dir, "omp-config")
 	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\necho '{\"key\":\"extensionHandlers.modeControl\",\"value\":false}'\n"), 0o700))
-	r.m.Host.Stock = stock
+	r.m.Host.Stock = bindStock(t, stock)
 	require.NoError(t, os.Truncate(r.journal, ceilingSize))
 	ctx := context.Background()
 	r.m.evaluate(ctx, r.s)
@@ -158,4 +159,25 @@ func TestDisabledModeControlLeavesAnActiveGoalRunning(t *testing.T) {
 	require.NotNil(t, r.s.record)
 	assert.Equal(t, unmetReasonModeControlDisabled, r.s.record.Reason, "the unmet bound names the reason")
 	require.NoError(t, r.s.gen.Retire(ctx))
+}
+
+func TestStockUpdateDefersTheCutAndBlocksTheSuccessor(t *testing.T) {
+	t.Parallel()
+	r := newCutRig(t, fakeState{})
+	stock := r.m.Host.Stock.Path
+	require.NoError(t, os.WriteFile(stock+".new", []byte("#!/bin/sh\nexec sleep 300\n# new build\n"), 0o700))
+	require.NoError(t, os.Rename(stock+".new", stock))
+
+	require.NoError(t, r.decide(t, false, maintenanceSize+1))
+
+	r.assertUntouched(t)
+	require.NotNil(t, r.s.record)
+	assert.Contains(t, r.s.record.Reason, unmetReasonStockChanged, "the cut waits for a restart on the new build")
+
+	require.NoError(t, os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600))
+	<-r.s.gen.Exited()
+	r.m.Term.Seal()
+	_, err := r.m.restore(context.Background(), r.s, nil, SealNormal, ControlMessage{}, "")
+	require.ErrorAs(t, err, &stockbuild.ChangedError{}, "no successor runs a different build")
+	assert.Nil(t, r.m.Term.target.Load(), "and nothing gets ingress")
 }

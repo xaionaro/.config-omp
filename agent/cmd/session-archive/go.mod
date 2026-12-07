@@ -22,3 +22,7 @@ require (
 require omp.local/unmetrecord v0.0.0
 
 replace omp.local/unmetrecord => ../unmetrecord
+
+require omp.local/stockbuild v0.0.0
+
+replace omp.local/stockbuild => ../stockbuild

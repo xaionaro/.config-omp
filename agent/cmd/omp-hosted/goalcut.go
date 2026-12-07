@@ -1,10 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -265,6 +265,12 @@ const (
 	//
 	// Example: `omp config get` failed.
 	unmetReasonModeControlUnknown = "mode control capability unknown; the active goal cannot be fenced"
+
+	// unmetReasonStockChanged is the recorded reason of a cut not taken because stock omp is no longer the bound
+	// build; restarting omp binds the new one.
+	//
+	// Example: `omp update` replaced the executable during the session.
+	unmetReasonStockChanged = "stock omp changed during the session; restart omp to resume maintenance"
 )
 
 // settingValue is the part of `omp config get --json` output this host reads.
@@ -287,7 +293,7 @@ func (m Maintainer) goalRouteBlocked(ctx context.Context) string {
 		}
 	}
 	args = append(args, "config", "get", modeControlKey, "--json")
-	out, err := exec.CommandContext(ctx, m.Host.Stock, args...).Output()
+	out, err := m.stockOutput(ctx, args...)
 	var v settingValue
 	switch {
 	case err != nil, json.Unmarshal(out, &v) != nil, v.Key != modeControlKey, v.Value == nil:
@@ -298,4 +304,47 @@ func (m Maintainer) goalRouteBlocked(ctx context.Context) string {
 	default:
 		return ""
 	}
+}
+
+// stockOutput runs the bound stock build with args and returns its stdout.
+//
+// Example: out, err := m.stockOutput(ctx, "config", "get", key, "--json").
+func (m Maintainer) stockOutput(
+	ctx context.Context,
+	args ...string,
+) ([]byte, error) {
+	cmd, release, err := m.Host.Stock.Command(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	err = cmd.Start()
+	if releaseErr := release(); releaseErr != nil {
+		logger.Warnf(ctx, "omp-hosted: closing the checked stock descriptor: %v", releaseErr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	err = cmd.Wait()
+	return out.Bytes(), err
+}
+
+// stockChanged checks, before an irreversible cut, that the stock file is still the bound build; when it is not,
+// the generation stays in place, ingress reopens and the unmet bound is recorded with the reason, so maintenance
+// resumes only after the operator restarts omp on the new build.
+//
+// Example: if m.stockChanged(ctx, s, sealed) { return }.
+func (m Maintainer) stockChanged(
+	ctx context.Context,
+	s *session,
+	sealed ControlMessage,
+) bool {
+	err := m.Host.Stock.Check()
+	if err == nil {
+		return false
+	}
+	m.Term.Open(s.gen.PTY)
+	m.deferBusy(ctx, s, sealed, unmetReasonStockChanged+": "+err.Error())
+	return true
 }
