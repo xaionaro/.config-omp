@@ -2150,7 +2150,7 @@ func TestColdArchivalReconcilesOnlyItsExactEpisode(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t)
-			path := writeBigJournal(t, e, "p/big.jsonl", "")
+			path := writeHostedJournal(t, e, "p/big.jsonl", "", old) // only hosted journals have episodes
 			info, err := os.Stat(path)
 			require.NoError(t, err)
 			version := unmetrecord.VersionOf(info) // as the host records it
@@ -2184,7 +2184,7 @@ func TestUnusedReconcilesOnlyCommittedExactEpisodes(t *testing.T) {
 	t.Run("an exact episode resolves after the move", func(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t)
-		path := e.write(t, "p/x.jsonl", header("X"), old)
+		path := writeHostedJournal(t, e, "p/x.jsonl", "", old) // only hosted journals have episodes
 		info, err := os.Stat(path)
 		require.NoError(t, err)
 		unmet := t.TempDir()

@@ -102,7 +102,8 @@ type Store struct {
 	// Unsupported are existing session roots no duty may move anything in (on another filesystem than Backup, or the
 	// hosted root nested with the sessions root); every duty reports them.
 	Unsupported []UnsupportedRootError
-	// excluded are the session roots the duties skip: absent ones (nothing to keep bounded) and Unsupported ones.
+	// excluded are the roles (namespaces) of the session roots the duties skip: absent ones (nothing to keep bounded)
+	// and Unsupported ones. A role, not a path: a hosted root aliasing the sessions root excludes only hosting.
 	excluded []string
 	// absent are the session roots that do not exist.
 	absent []string
@@ -126,7 +127,7 @@ func (s Store) roots() []sessionRoot {
 		{Dir: s.Sessions, Namespace: sessionsDirName},
 		{Dir: s.Hosted, Namespace: hostedSessionsDirName},
 	}
-	return slices.DeleteFunc(all, func(r sessionRoot) bool { return slices.Contains(s.excluded, r.Dir) })
+	return slices.DeleteFunc(all, func(r sessionRoot) bool { return slices.Contains(s.excluded, r.Namespace) })
 }
 
 // observedRoots returns every existing session root for safety discovery (ancestry), including those no duty may move
@@ -154,7 +155,7 @@ func (s Store) observedRoots() []sessionRoot {
 // Example: r, ok := s.rootOf(s.Hosted + "/p/x.jsonl"); r.Namespace is hostedSessionsDirName.
 func (s Store) rootOf(path string) (sessionRoot, bool) {
 	for _, r := range s.roots() {
-		if path != r.Dir && pathWithin(path, r.Dir) {
+		if path != r.Dir && pathWithin(path, r.Dir) && !s.belowNestedRoot(r, path) {
 			return r, true
 		}
 	}
@@ -195,17 +196,18 @@ func NewStore(
 	if pathWithin(s.Hosted, s.Sessions) || pathWithin(s.Sessions, s.Hosted) {
 		s.Unsupported = append(s.Unsupported,
 			UnsupportedRootError{Dir: s.Hosted, Err: RootNestingError{Hosted: s.Hosted, Sessions: s.Sessions}})
-		s.excluded = append(s.excluded, s.Hosted)
+		s.excluded = append(s.excluded, hostedSessionsDirName)
 	}
 	// Each existing session root must share the backup's filesystem, so its moves stay atomic renames; an absent root
 	// has nothing to move and no device to require.
-	for _, dir := range []string{s.Sessions, s.Hosted} {
+	for _, r := range []sessionRoot{{Dir: s.Sessions, Namespace: sessionsDirName}, {Dir: s.Hosted, Namespace: hostedSessionsDirName}} {
+		dir := r.Dir
 		present, err := existingDir(dir)
 		if err != nil {
 			return Store{}, err
 		}
 		if !present {
-			s.excluded = append(s.excluded, dir)
+			s.excluded = append(s.excluded, r.Namespace)
 			s.absent = append(s.absent, dir)
 			continue
 		}
@@ -216,7 +218,7 @@ func NewStore(
 		if !same {
 			s.Unsupported = append(s.Unsupported,
 				UnsupportedRootError{Dir: dir, Err: RootFilesystemError{Backup: s.Backup, Sessions: dir}})
-			s.excluded = append(s.excluded, dir)
+			s.excluded = append(s.excluded, r.Namespace)
 		}
 	}
 	return s, nil
@@ -454,7 +456,7 @@ func (s Store) ListGroups() ([]Group, error) {
 				errs = append(errs, err)
 				continue
 			}
-			groups = append(groups, projectGroups...)
+			groups = append(groups, slices.DeleteFunc(projectGroups, s.ambiguousGroup)...)
 		}
 	}
 	return groups, errors.Join(errs...)
@@ -479,10 +481,33 @@ func (s Store) RelistGroup(key GroupKey) (Group, error) {
 	if err != nil {
 		return Group{}, err
 	}
-	if len(groups) != 1 {
+	if len(groups) != 1 || s.ambiguousGroup(groups[0]) {
 		return Group{}, GroupGoneError{Name: key.Name, Project: key.Project}
 	}
 	return groups[0], nil
+}
+
+// ambiguousGroup reports whether g, a move unit, holds or lies below a session root nested in the root it was listed
+// from: its files belong to neither store unambiguously, so the whole unit stays where it is. Unrelated groups,
+// even in the same project, are unaffected.
+//
+// Example: groups = slices.DeleteFunc(groups, s.ambiguousGroup).
+func (s Store) ambiguousGroup(g Group) bool {
+	for _, r := range []sessionRoot{{Dir: s.Sessions}, {Dir: s.Hosted}} {
+		other := s.Hosted
+		if r.Dir == s.Hosted {
+			other = s.Sessions
+		}
+		if other == r.Dir || !pathWithin(other, r.Dir) || !pathWithin(g.Key.Project, r.Dir) {
+			continue
+		}
+		for _, m := range g.Members {
+			if pathWithin(other, m) || pathWithin(m, other) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // listProjectGroups groups a project directory's entries by GroupKey; with only non-nil, it returns that group alone.
@@ -1065,4 +1090,20 @@ func (s Store) nestedRoot(
 	path string,
 ) bool {
 	return path != r.Dir && (path == s.Sessions || path == s.Hosted)
+}
+
+// belowNestedRoot reports whether path lies in the other configured session root, which is nested strictly inside
+// r: such a file belongs to r's store ambiguously and is never r's to move or map.
+//
+// Example: if s.belowNestedRoot(r, path) { not r's }.
+func (s Store) belowNestedRoot(
+	r sessionRoot,
+	path string,
+) bool {
+	for _, other := range []string{s.Sessions, s.Hosted} {
+		if other != r.Dir && pathWithin(other, r.Dir) && pathWithin(path, other) {
+			return true
+		}
+	}
+	return false
 }

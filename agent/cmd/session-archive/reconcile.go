@@ -32,7 +32,8 @@ func recordVersion(v fileVersion) unmetrecord.Version {
 }
 
 // captureEpisode reads, before an archival's final guard, the episode of journal's unmet-bound record; "" when
-// there is no record (nothing will be written then) or it cannot be read, which is logged.
+// journal is not a hosted journal (only omp-hosted keeps episodes, and only for its own store), when there is no
+// record (nothing will be written then) or when it cannot be read, which is logged.
 //
 // Example: episode := a.captureEpisode(ctx, t.Entry.Path).
 func (a Archiver) captureEpisode(
@@ -40,6 +41,9 @@ func (a Archiver) captureEpisode(
 	journal string,
 ) string {
 	if a.UnmetDir == "" {
+		return ""
+	}
+	if r, ok := a.Store.rootOf(journal); !ok || r.Namespace != hostedSessionsDirName {
 		return ""
 	}
 	episode, _, err := unmetrecord.EpisodeOf(a.UnmetDir, journal)

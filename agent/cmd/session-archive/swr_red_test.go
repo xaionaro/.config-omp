@@ -155,3 +155,19 @@ func TestSWRRow4ACompletedRefusalIsReceiptedUnchanged(t *testing.T) {
 	assert.Equal(t, stopped(t, path).String(), res.Checked)
 	assert.NotEmpty(t, res.Backup, "the independent backup is reported")
 }
+
+func TestSWRRow6ANestedHostedFileIsNoStockFile(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	nested := filepath.Join(e.Sessions, "proj", "a", "hosted")
+	require.NoError(t, os.MkdirAll(filepath.Join(nested, "q"), 0o700))
+	require.NoError(t, os.Symlink(nested, filepath.Join(e.AgentDir, hostedSessionsDirName)))
+	s, err := NewStore(e.AgentDir, e.Backup)
+	require.NoError(t, err)
+
+	_, ok := s.rootOf(filepath.Join(nested, "q", "x.jsonl"))
+
+	assert.False(t, ok, "a file below the nested hosted root maps to no movable root")
+	_, ok = s.rootOf(filepath.Join(e.Sessions, "proj", "b.jsonl"))
+	assert.True(t, ok, "an unaffected stock file still does")
+}
