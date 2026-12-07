@@ -1,6 +1,7 @@
 package unmetrecord
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -189,5 +190,23 @@ func TestReconcileNeedsACapturedEpisode(t *testing.T) {
 
 	if err != nil || changed {
 		t.Fatalf("changed=%v err=%v: a cold outcome without its captured episode resolves nothing", changed, err)
+	}
+}
+
+func TestAnUnknownStateIsADecodeError(t *testing.T) {
+	t.Parallel()
+	for _, data := range []string{
+		`{"state":"bogus","episode":"e"}`,
+		`{"state":"outstanding","kind":"resolved:bogus","episode":"e"}`,
+	} {
+		var r Record
+		if err := json.Unmarshal([]byte(data), &r); err == nil {
+			t.Errorf("%s decoded as %+v", data, r)
+		}
+	}
+	var r Record
+	if err := json.Unmarshal([]byte(`{"state":"retired","kind":"resolved:quiet","episode":"e"}`), &r); err != nil ||
+		r.State != Retired || r.Kind != KindQuiet {
+		t.Fatalf("a known record: %+v %v", r, err)
 	}
 }
