@@ -59,6 +59,11 @@ const (
 	// Example: {"mode":"goal"}.
 	goalActiveMode = "goal"
 
+	// goalPausedMode is stock's journal mode of a paused goal (goals/runtime.ts persist "goal_paused").
+	//
+	// Example: {"mode":"goal_paused"}.
+	goalPausedMode = "goal_paused"
+
 	// intentTokenBytes is the size of an intent's random token.
 	//
 	// Example: 16 bytes, 32 hex digits.
@@ -124,6 +129,8 @@ type GoalRestoreIntent struct {
 	Cut         SealDecision `json:"cut"`
 	// StoppedLeaf is the branch leaf the predecessor stopped at; the successor resumes only on that branch.
 	StoppedLeaf string `json:"stoppedLeaf"`
+	// Accounting is the goal's accounting at StoppedLeaf; stock's startup pause keeps it unchanged.
+	Accounting GoalAccounting `json:"accounting"`
 }
 
 // NewGoalRestoreIntent makes an intent with a fresh random token.
@@ -160,6 +167,7 @@ type journalEntry struct {
 		Goal struct {
 			ID     string `json:"id"`
 			Status string `json:"status"`
+			GoalAccounting
 		} `json:"goal"`
 	} `json:"data"`
 }
@@ -302,4 +310,51 @@ type GoalRestoreError struct {
 // Example: `goal "G" not resumed: no durable resume record`.
 func (e GoalRestoreError) Error() string {
 	return "goal " + strconv.Quote(e.GoalID) + " not resumed: " + e.Reason
+}
+
+// GoalAccounting is a goal's budget accounting as stock records it in its mode entries; the numbers keep their
+// JSON spelling, so the extension compares exactly what stock wrote.
+//
+// Example: GoalAccounting{TokensUsed: "10", TimeUsedSeconds: "2", TokenBudget: "100"}.
+type GoalAccounting struct {
+	TokensUsed      json.Number `json:"tokensUsed,omitempty"`
+	TimeUsedSeconds json.Number `json:"timeUsedSeconds,omitempty"`
+	TokenBudget     json.Number `json:"tokenBudget,omitempty"`
+}
+
+// AccountingAt returns the accounting of goalID's newest goal mode entry on the branch ending at leaf.
+//
+// Example: acc, found, err := AccountingAt(journal, "p", "G").
+func AccountingAt(
+	journal string,
+	leaf string,
+	goalID string,
+) (GoalAccounting, bool, error) {
+	type node struct {
+		parent string
+		goal   bool
+		acc    GoalAccounting
+	}
+	nodes := map[string]node{}
+	if _, err := scanAfter(journal, 0, func(e journalEntry) bool {
+		n := node{parent: e.ParentID}
+		if e.Type == modeChangeEntry && (e.Mode == goalActiveMode || e.Mode == goalPausedMode) && e.Data.Goal.ID == goalID {
+			n.goal, n.acc = true, e.Data.Goal.GoalAccounting
+		}
+		nodes[e.ID] = n
+		return false
+	}); err != nil {
+		return GoalAccounting{}, false, err
+	}
+	for id, steps := leaf, 0; id != "" && steps <= len(nodes); steps++ {
+		n, ok := nodes[id]
+		if !ok {
+			break
+		}
+		if n.goal {
+			return n.acc, true, nil
+		}
+		id = n.parent
+	}
+	return GoalAccounting{}, false, nil
 }

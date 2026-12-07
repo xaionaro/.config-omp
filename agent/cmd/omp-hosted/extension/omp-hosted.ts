@@ -73,12 +73,15 @@ interface GoalRestoreIntent {
 	goalId: string;
 	/** The branch leaf the predecessor stopped at. */
 	stoppedLeaf: string;
+	/** The goal's accounting at the stopped leaf; the startup pause must carry exactly these values. */
+	accounting: GoalAccounting;
 }
 
 /** A journal entry as the session manager returns it; only the fields this extension reads. */
 interface JournalEntry {
 	type: string;
 	id: string;
+	parentId?: string | null;
 	customType?: string;
 	mode?: string;
 	data?: unknown;
@@ -118,7 +121,7 @@ interface HostedContext {
 	};
 	sessionModes?: {
 		getState(): { goal: { status: string } };
-		set(request: { mode: "goal"; action: "pause" | "resume" }): Promise<{ ok: boolean }>;
+		set(request: { mode: "goal"; action: "pause" | "resume" }): Promise<{ ok: boolean; changed?: boolean }>;
 	};
 }
 
@@ -148,6 +151,24 @@ function latestGoalRecord(c: HostedContext): JournalEntry | undefined {
 	return undefined;
 }
 
+/** A goal's budget accounting: what stock's native pause keeps unchanged. */
+interface GoalAccounting {
+	tokensUsed?: number;
+	timeUsedSeconds?: number;
+	tokenBudget?: number;
+}
+
+/** The accounting a goal mode entry records. */
+function accountingOf(entry: JournalEntry): GoalAccounting {
+	const goal = (entry.data as { goal?: GoalAccounting } | undefined)?.goal;
+	return { tokensUsed: goal?.tokensUsed, timeUsedSeconds: goal?.timeUsedSeconds, tokenBudget: goal?.tokenBudget };
+}
+
+/** Whether two accountings are the same values. */
+function sameAccounting(a: GoalAccounting, b: GoalAccounting): boolean {
+	return a.tokensUsed === b.tokensUsed && a.timeUsedSeconds === b.timeUsedSeconds && a.tokenBudget === b.tokenBudget;
+}
+
 /** Work that would be cut by a stop now: running async jobs and results still owed to the session; -1 unknown. */
 function liveJobs(c: HostedContext): number {
 	const snapshot = c.getAsyncJobSnapshot();
@@ -167,6 +188,9 @@ export default function ompHosted(pi: HostedAPI): void {
 	/** The armed C4 intent, consumed by its single use; resolves the command's wait for it. */
 	let armed: GoalRestoreIntent | undefined;
 	let consumed = false;
+	/** The branch leaf at this generation's first session_start, before stock's own startup reconciliation. */
+	let startupLeaf: string | undefined;
+	let started = false;
 	let onArm: ((intent: GoalRestoreIntent) => void) | undefined;
 	/** Ends the wait for an intent when the launcher's connection closes. */
 	let onArmAbort: (() => void) | undefined;
@@ -257,6 +281,10 @@ export default function ompHosted(pi: HostedAPI): void {
 	/** Reports the session this generation now writes. */
 	const hello = (_event: unknown, c: HostedContext): void => {
 		ctx = c;
+		if (!started) {
+			started = true;
+			startupLeaf = c.sessionManager.getBranch().at(-1)?.id;
+		}
 		if (!socket) connect();
 		// The journal's identity as observed now, live; a journal not yet written has none.
 		const file = c.sessionManager.getSessionFile();
@@ -302,13 +330,20 @@ export default function ompHosted(pi: HostedAPI): void {
 			return;
 		}
 		await c.waitForIdle();
+		// Stock's native startup pause: the paused record of this goal directly on the stopped leaf, which this
+		// generation started at, now the branch leaf, with the stopped accounting unchanged.
 		const record = latestGoalRecord(c);
+		const branch = c.sessionManager.getBranch();
 		const matches =
 			intent.sessionFile === c.sessionManager.getSessionFile() &&
 			intent.sessionId === c.sessionManager.getSessionId() &&
-			c.sessionManager.getBranch().some((e) => e.id === intent.stoppedLeaf) &&
-			record?.mode === GOAL_PAUSED_MODE &&
+			startupLeaf === intent.stoppedLeaf &&
+			record !== undefined &&
+			record.mode === GOAL_PAUSED_MODE &&
+			record.parentId === intent.stoppedLeaf &&
+			branch.at(-1)?.id === record.id &&
 			goalIdOf(record) === intent.goalId &&
+			sameAccounting(accountingOf(record), intent.accounting) &&
 			c.sessionModes !== undefined;
 		if (!matches || !c.sessionModes) {
 			send({ op: "resumed", token: intent.token, ok: false, reason: "intent does not match the paused goal" });
@@ -321,14 +356,21 @@ export default function ompHosted(pi: HostedAPI): void {
 		const confirmed = confirmation.promise;
 		const result = await c.sessionModes.set({ mode: "goal", action: "resume" });
 		const resume = latestGoalRecord(c);
+		// Only a change that wrote this goal's active record on the startup pause is the resume.
+		const resumed =
+			result.ok &&
+			result.changed === true &&
+			resume?.mode === "goal" &&
+			resume.parentId === record.id &&
+			goalIdOf(resume) === intent.goalId;
 		send({
 			op: "resumed",
 			token: intent.token,
-			ok: result.ok,
+			ok: resumed,
 			goal: c.sessionModes.getState().goal.status,
 			entryId: resume && goalIdOf(resume) === intent.goalId ? resume.id : undefined,
 		});
-		if (!result.ok || !(await confirmed)) {
+		if (!resumed || !(await confirmed)) {
 			c.ui.notify("omp-hosted: the goal resume was not confirmed in the journal; stopping", "error");
 			c.shutdown();
 			return;

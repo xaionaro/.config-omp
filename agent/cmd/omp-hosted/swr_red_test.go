@@ -241,3 +241,23 @@ func TestSWRRow1AMissingHelloIsReportedAndTheSessionRunsOn(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(out), "bridge did not report", "the missing bridge is reported")
 }
+
+func TestSWRRow3AccountingIsReadOnTheStoppedBranch(t *testing.T) {
+	t.Parallel()
+	journal := journalWith(t,
+		`{"type":"mode_change","id":"g0","parentId":null,"mode":"goal","data":{"goal":{"id":"G","status":"active","tokensUsed":5}}}`,
+		`{"type":"mode_change","id":"a","parentId":"g0","mode":"goal","data":{"goal":{"id":"G","status":"active","tokensUsed":10,"timeUsedSeconds":2.5,"tokenBudget":100}}}`,
+		`{"type":"mode_change","id":"b","parentId":"g0","mode":"goal","data":{"goal":{"id":"G","status":"active","tokensUsed":99}}}`,
+		`{"type":"message","id":"x","parentId":"a","message":{"role":"user"}}`,
+	)
+
+	acc, found, err := AccountingAt(journal, "x", "G")
+
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, GoalAccounting{TokensUsed: "10", TimeUsedSeconds: "2.5", TokenBudget: "100"}, acc,
+		"the stopped branch's newest record, not a sibling's or the latest line")
+	_, found, err = AccountingAt(journal, "x", "other")
+	require.NoError(t, err)
+	assert.False(t, found, "another goal has no accounting here")
+}

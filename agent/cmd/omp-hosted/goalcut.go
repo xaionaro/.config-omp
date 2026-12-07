@@ -124,6 +124,12 @@ func (m Maintainer) continueGoal(
 		return ContinuationFailed
 	}
 	intent.StoppedLeaf = stoppedLeaf
+	// The stopped goal's accounting, read on its own branch in the stopped journal; without it nothing is armed.
+	accounting, found, err := AccountingAt(s.journal, stoppedLeaf, goalID)
+	if err != nil || !found {
+		return ContinuationFailed
+	}
+	intent.Accounting = accounting
 	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpArm, Intent: &intent}); err != nil {
 		return ContinuationFailed
 	}

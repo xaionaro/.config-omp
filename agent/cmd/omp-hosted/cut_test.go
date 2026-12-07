@@ -294,9 +294,10 @@ func TestGoalContinuationNeedsTheTaggedNativeTurn(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), r.m.Budget)
 			defer cancel()
 
+			r.appendJournal(`{"type":"mode_change","id":"p","mode":"goal","data":{"goal":{"id":"G","status":"active","tokensUsed":10}}}`)
 			info, err := os.Stat(r.journal)
 			require.NoError(t, err)
-			got := r.m.continueGoal(ctx, r.s, nil, 0, SealQuiet, "G", "p", identityOf(info), 0)
+			got := r.m.continueGoal(ctx, r.s, nil, 0, SealQuiet, "G", "p", identityOf(info), info.Size())
 
 			assert.Equal(t, tc.want, got, "a generic run start next to a resume record is not admission")
 			require.NoError(t, r.s.gen.Retire(context.Background()))
