@@ -43,7 +43,7 @@ const (
 // Example: g, err := StartGeneration(ctx, spec); defer g.Close().
 type Generation struct {
 	// Number counts generations of this launcher run from 1.
-	Number int
+	Number GenerationNumber
 	// PTY is the pty master the launcher proxies.
 	PTY *os.File
 	cmd *exec.Cmd
@@ -64,7 +64,7 @@ type Generation struct {
 //
 // Example: GenerationSpec{Number: 1, Stock: sel, Args: args, Env: os.Environ()}.
 type GenerationSpec struct {
-	Number int
+	Number GenerationNumber
 	// Stock is the pinned stock executable the generation execs; the caller keeps owning it.
 	Stock *stockbuild.Binding
 	Args  []string
@@ -91,7 +91,7 @@ func StartGeneration(
 	if err != nil {
 		return nil, GenerationStartError{Binary: spec.Stock.Path, Err: err}
 	}
-	cmd.Env = append(append([]string(nil), spec.Env...), generationEnv+"="+strconv.Itoa(spec.Number))
+	cmd.Env = append(append([]string(nil), spec.Env...), generationEnv+"="+strconv.Itoa(int(spec.Number)))
 	ptmx, err := pty.StartWithAttrs(cmd, spec.Size, spec.Leaf.Attach(&syscall.SysProcAttr{Setsid: true, Setctty: true}))
 	if err != nil {
 		return nil, GenerationStartError{Binary: spec.Stock.Path, Err: err}

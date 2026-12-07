@@ -255,11 +255,13 @@ func inheritSize(
 	if err != nil {
 		return err
 	}
+	// The window size the outer terminal has, in rows and columns and in pixels.
+	winsize := unix.Winsize{Row: size.Rows, Col: size.Cols, Xpixel: size.X, Ypixel: size.Y}
 	var ioctlErr error
-	if err := raw.Control(func(fd uintptr) {
-		ioctlErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ,
-			&unix.Winsize{Row: size.Rows, Col: size.Cols, Xpixel: size.X, Ypixel: size.Y})
-	}); err != nil {
+	if err := raw.Control(
+		// set the window size through the raw descriptor, leaving the master's mode as it is.
+		func(fd uintptr) { ioctlErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, &winsize) },
+	); err != nil {
 		return err
 	}
 	return ioctlErr

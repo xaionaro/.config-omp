@@ -110,7 +110,7 @@ type Readiness struct {
 
 // quiet reports a sample with nothing a stop would cut: no queued input, no compaction, no turn and no live job.
 //
-// Example: if r.quiet() { fence the goal }.
+// Example: if r.quiet() { cut the active goal here }.
 func (r Readiness) quiet() bool {
 	return !r.Pending && !r.Compacting && r.Idle && r.Jobs == 0
 }
@@ -143,8 +143,8 @@ const (
 	//
 	// Example: a session mid-turn at 150 MiB.
 	SealDefer
-	// SealQuiet fences an active goal at a quiet point with stock's pause and cuts there; the successor continues
-	// the same goal.
+	// SealQuiet cuts an active goal at a quiet point; stock's own startup pause holds it in the successor, which
+	// resumes and continues the same goal.
 	//
 	// Example: an active goal between turns at 150 MiB.
 	SealQuiet
@@ -156,7 +156,7 @@ const (
 )
 
 // DecideSeal decides from a fresh readiness sample and the journal's trigger. An unknown goal status never cuts. A
-// quiet session is cut at once (an active goal through its pause fence); a busy one is deferred, its bound reported
+// quiet session is cut at once (an active goal resumed in its successor); a busy one is deferred, its bound reported
 // unmet, until a quiet point or the ceiling, where it is cut mid-turn.
 //
 // Example: d := DecideSeal(r, TriggerFor(size)).

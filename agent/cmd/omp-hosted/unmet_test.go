@@ -142,7 +142,7 @@ func TestResumeRecordNamesTheExactNewEntryOnTheStoppedBranch(t *testing.T) {
 		"no reported entry":                              {"", "G", "L", false},
 		"the reported entry, another goal":               {"r", "OTHER", "L", false},
 	} {
-		status, found, err := ResumeRecord(journal, anchor, offset, tc.goal, tc.entry, tc.leaf)
+		status, found, err := ResumeRecord(journal, anchor, offset, GoalID(tc.goal), EntryID(tc.entry), EntryID(tc.leaf))
 		require.NoError(t, err, name)
 		assert.Equal(t, tc.found, found, name)
 		if found {
@@ -190,7 +190,7 @@ func TestHostRecordClaimsOnlyWhatWasProven(t *testing.T) {
 	assert.Equal(t, UnmetOutstanding, got.State, "a placed journal whose successor failed proves nothing")
 	assert.Empty(t, got.Kind)
 	assert.Equal(t, "placed", got.Archive, "the archive fact stays beside it")
-	assert.Equal(t, string(ContinuationFailed), got.Continuation)
+	assert.Equal(t, ContinuationFailed.String(), got.Continuation)
 
 	other := *u
 	other.Episode = unmetrecord.NewEpisode()

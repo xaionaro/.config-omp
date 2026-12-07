@@ -183,7 +183,7 @@ type session struct {
 	gen *Generation
 	// journal and id are what the generation's extension last reported it writes.
 	journal string
-	id      string
+	id      SessionID
 	// version is the journal's version when its size was last read; a cut needs the same file at decision time,
 	// and an unmet-bound record carries it for the cold owner.
 	version unmetrecord.Version
@@ -192,7 +192,7 @@ type session struct {
 	trigger  SizeTrigger
 	size     int64
 	// seq is the sequence number of the status request whose answer is awaited; 0 for none.
-	seq int
+	seq RequestSeq
 	// unmet marks a journal whose bound this run cannot meet (irreducible or a failed placement): it is reported
 	// once and not retried, so maintenance never loops.
 	unmet bool
@@ -202,9 +202,9 @@ type session struct {
 	// applies it as soon as the wait ends.
 	switched *ControlMessage
 	// conn is the control connection epoch the generation's extension reported on; only it is sent to or heard.
-	conn uint64
+	conn StreamEpoch
 	// lastSeq numbers requests monotonically, so a late answer never matches a later request.
-	lastSeq int
+	lastSeq RequestSeq
 	// dirty is a readiness change seen while a status request was pending; its answer is followed by a fresh one.
 	dirty bool
 	// foreign marks a journal outside this project's hosted store (stock's session picker can open one): stock keeps
@@ -224,7 +224,7 @@ type session struct {
 // newSeq returns the next request number.
 //
 // Example: target.Seq = s.newSeq().
-func (s *session) newSeq() int {
+func (s *session) newSeq() RequestSeq {
 	s.lastSeq++
 	return s.lastSeq
 }
@@ -596,7 +596,7 @@ func (m Maintainer) leafAdvanced(
 	if before.LeafID == "" {
 		return false
 	}
-	branch := map[string]struct{}{before.LeafID: {}}
+	branch := map[EntryID]struct{}{before.LeafID: {}}
 	found, err := scanAfter(s.journal, s.decidedSize, func(e journalEntry) bool {
 		if _, ok := branch[e.ParentID]; ok {
 			branch[e.ID] = struct{}{}
@@ -613,7 +613,7 @@ func (m Maintainer) leafAdvanced(
 // await waits for the current generation's message matching match; a hello from that generation (a session
 // switch) ends the wait as a SessionSwitchedError and is kept for Run.
 //
-// Example: msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpFenced }).
+// Example: msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpResumed }).
 func (m Maintainer) await(
 	ctx context.Context,
 	s *session,
@@ -743,7 +743,7 @@ func (m Maintainer) finishHandoff(
 		logger.Warnf(ctx, "omp-hosted: closing the pty: %v", err)
 	}
 	s.releaseStock(ctx)
-	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID}
+	id := JournalIdentity{Generation: int(s.gen.Number), Journal: s.journal, SessionID: string(s.id), GoalID: string(sealed.GoalID)}
 	stopped, err := stoppedTarget(s)
 	if err != nil {
 		m.closeBinding(ctx, sel)
@@ -909,7 +909,7 @@ func (m Maintainer) place(
 	ctx context.Context,
 	journal string,
 	stopped unmetrecord.Version,
-	sessionID string,
+	sessionID SessionID,
 	sel *stockbuild.Binding,
 ) (PlaceOutcome, PlaceReport, error) {
 	expect := strconv.FormatUint(stopped.Dev, 10) + ":" + strconv.FormatUint(stopped.Ino, 10) + ":" +
@@ -919,7 +919,7 @@ func (m Maintainer) place(
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = time.Until(deadline) / 4
 	}
-	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-session", sessionID,
+	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-session", string(sessionID),
 		"-omp", sel.Path,
 		"-omp-fd", strconv.Itoa(stockbuild.AnchoredFD), "-omp-witness", sel.Witness(), "-lock-wait", wait.String())
 	cmd.ExtraFiles = []*os.File{sel.File()}
@@ -1027,7 +1027,7 @@ func (m Maintainer) restore(
 	if successor == SuccessorGoalRestore {
 		continuation = m.continueGoal(ctx, s, watcher, predecessor, cut, sealed.GoalID, sealed.LeafID, identityOf(info), info.Size())
 		if continuation == ContinuationFailed {
-			return fail("continuing the goal", GoalRestoreError{GoalID: sealed.GoalID, Reason: "no confirmed resume"})
+			return fail("continuing the goal", GoalRestoreError{GoalID: string(sealed.GoalID), Reason: "no confirmed resume"})
 		}
 	}
 	if err := sel.Check(); err != nil {
@@ -1090,11 +1090,11 @@ func (m Maintainer) abandon(
 // Example: g, err := m.start(ctx, 2, []string{"--restore", path}).
 func (m Maintainer) start(
 	ctx context.Context,
-	number int,
+	number GenerationNumber,
 	args []string,
 	stock *stockbuild.Binding,
 ) (*Generation, error) {
-	leaf, err := m.Host.Scope.Leaf("gen-" + strconv.Itoa(number))
+	leaf, err := m.Host.Scope.Leaf("gen-" + strconv.Itoa(int(number)))
 	if err != nil {
 		return nil, err
 	}
@@ -1299,14 +1299,14 @@ func (e PlaceReportError) Unwrap() error {
 //
 // Example: GenerationExitedError{Number: 2}.
 type GenerationExitedError struct {
-	Number int
+	Number GenerationNumber
 }
 
 // Error names the generation.
 //
 // Example: "generation 2 exited".
 func (e GenerationExitedError) Error() string {
-	return "generation " + strconv.Itoa(e.Number) + " exited"
+	return "generation " + strconv.Itoa(int(e.Number)) + " exited"
 }
 
 // statusDeadline fires when the pending status request s.seq is due; nil, which never fires, when none is pending.
@@ -1431,10 +1431,10 @@ func placementReceipt(
 	outcome PlaceOutcome,
 	report PlaceReport,
 	journal string,
-	sessionID string,
+	sessionID SessionID,
 	stopped unmetrecord.Version,
 ) (unmetrecord.Version, bool) {
-	if !report.Known || report.Path != journal || report.Session != sessionID {
+	if !report.Known || report.Path != journal || report.Session != string(sessionID) {
 		return unmetrecord.Version{}, false
 	}
 	if checked, err := unmetrecord.ParseVersion(report.Checked); err != nil || checked != stopped {

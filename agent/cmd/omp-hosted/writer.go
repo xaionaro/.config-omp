@@ -72,7 +72,7 @@ func (m Maintainer) rebind(
 	held, err := writerHolds(s.gen.Pid(), fileIdentity{Dev: v.Dev, Ino: v.Ino})
 	if err == nil && held {
 		id, err := headerSession(s.journal)
-		if err == nil && id == s.id {
+		if err == nil && SessionID(id) == s.id {
 			return true
 		}
 	}

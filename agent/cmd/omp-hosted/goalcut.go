@@ -16,9 +16,9 @@ import (
 )
 
 // Active-goal maintenance (the drain-free C4 amendment): below the ceiling a busy active goal is never cut; its
-// journal waits, reported as an unmet bound, until the goal reaches a quiet point, where stock's own pause fences it,
-// or until 200 MiB, the only mid-turn cut. Either cut continues the same goal in a C4 successor whose resume the
-// launcher confirms in the journal before ingress reopens. Records resolve only on what actually happened.
+// journal waits, reported as an unmet bound, until the goal reaches a quiet point or 200 MiB, the only mid-turn cut.
+// The cut stops the generation by signal; stock's own startup pause holds the goal in the C4 successor, which
+// resumes it on the stopped branch; the launcher confirms that resume in the journal before ingress reopens. Records resolve only on what actually happened.
 
 const (
 	// forcedGoalWarning is shown before the only mid-turn cut of an active goal.
@@ -83,9 +83,9 @@ func (m Maintainer) deferBusy(
 	}
 	goalID := ""
 	if ParseGoalStatus(status.Goal) == GoalActive {
-		goalID = status.GoalID
+		goalID = string(status.GoalID)
 	}
-	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: goalID, Version: s.version}
+	id := JournalIdentity{Generation: int(s.gen.Number), Journal: s.journal, SessionID: string(s.id), GoalID: goalID, Version: s.version}
 	if reason == "" {
 		reason = waitReason(id)
 	}
@@ -112,10 +112,10 @@ func (m Maintainer) continueGoal(
 	ctx context.Context,
 	s *session,
 	watcher *fsnotify.Watcher,
-	predecessor int,
+	predecessor GenerationNumber,
 	cut SealDecision,
-	goalID string,
-	stoppedLeaf string,
+	goalID GoalID,
+	stoppedLeaf EntryID,
 	anchor fileIdentity,
 	offset int64,
 ) ContinuationOutcome {
@@ -191,8 +191,8 @@ func (m Maintainer) awaitAdmission(
 	s *session,
 	watcher *fsnotify.Watcher,
 	offset int64,
-	resumeID string,
-	token string,
+	resumeID EntryID,
+	token IntentToken,
 	anchor fileIdentity,
 ) bool {
 	// The turn report names its message by fingerprint; the journal must hold exactly one such tagged message on the
@@ -349,7 +349,7 @@ func (m Maintainer) placeAfterExit(
 		if r.proves() {
 			return
 		}
-		id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id,
+		id := JournalIdentity{Generation: int(s.gen.Number), Journal: s.journal, SessionID: string(s.id),
 			Version: unmetrecord.VersionOf(info)}
 		record, err := EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size, "exited over the bound")
 		if err != nil {
@@ -364,7 +364,7 @@ func (m Maintainer) placeAfterExit(
 }
 
 const (
-	// modeControlKey is stock's setting that lets extensions change modes, the goal fence's capability.
+	// modeControlKey is stock's setting that lets extensions change modes, which the successor's goal resume needs.
 	//
 	// Example: omp config get extensionHandlers.modeControl --json.
 	modeControlKey = "extensionHandlers.modeControl"
@@ -379,20 +379,16 @@ const (
 	// Example: "interactive".
 	interactiveMode = "interactive"
 
-	// unmetReasonModeControlDisabled is the recorded reason of an active goal stock does not let the fence pause.
+	// unmetReasonModeControlDisabled is the recorded reason of an active goal stock would not let the successor resume.
 	//
 	// Example: extensionHandlers.modeControl is false in the operator's config.
-	unmetReasonModeControlDisabled = "mode control disabled; the active goal cannot be fenced"
+	unmetReasonModeControlDisabled = "mode control disabled; the active goal cannot be resumed after a cut"
 
-	// unmetReasonModeControlUnknown is the recorded reason of an active goal whose fence capability cannot be read.
+	// unmetReasonModeControlUnknown is the recorded reason of an active goal whose resume capability cannot be read.
 	//
 	// Example: `omp config get` failed.
-	unmetReasonModeControlUnknown = "mode control capability unknown; the active goal cannot be fenced"
+	unmetReasonModeControlUnknown = "mode control capability unknown; the active goal cannot be resumed after a cut"
 
-	// unmetReasonStockSelection is the recorded reason of a cut not taken because no stock build could be selected
-	// for it; the generation stays and the next maintenance trigger selects afresh.
-	//
-	// Example: an update had removed the stock path for a moment.
 	// unmetReasonBridge is the recorded reason of an oversize journal whose bridge is lost or not answering.
 	//
 	// Example: the extension disconnected after an update.
@@ -410,7 +406,7 @@ type settingValue struct {
 }
 
 // goalRouteBlocked asks stock, with the session's own --config overlays, for its effective mode-control setting
-// and returns why the active-goal route cannot be taken: disabled, unknown, or "" when stock allows the fence.
+// and returns why the active-goal route cannot be taken: disabled, unknown, or "" when stock allows the resume.
 //
 // The query runs stock build b.
 //
@@ -493,7 +489,7 @@ func stockOutput(
 
 // selectForCut selects the stock build for a cut about to commit: it resolves the stock entry as the launcher does
 // and pins it. For a goal cut on a build other than the running generation's, that build's effective mode control
-// must allow the fence too. When either fails, the generation and journal stay as they are, ingress reopens and
+// must allow the resume too. When either fails, the generation and journal stay as they are, ingress reopens and
 // the deferral is recorded; the next maintenance trigger selects afresh.
 //
 // Example: sel, ok := m.selectForCut(ctx, s, cut, sealed).

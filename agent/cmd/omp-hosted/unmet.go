@@ -106,27 +106,41 @@ func canonicalJournal(journal string) string {
 // ContinuationOutcome is what became of the goal after a goal cut.
 //
 // Example: ContinuationAdmitted.
-type ContinuationOutcome string
+type ContinuationOutcome uint8
 
 const (
 	// ContinuationNone is no goal continuation attempted.
 	//
 	// Example: a restart resolution.
-	ContinuationNone ContinuationOutcome = ""
+	ContinuationNone ContinuationOutcome = iota
 	// ContinuationAdmitted is the same goal's first native continuation turn started on the resumed branch: the
 	// tagged goal-continuation message journaled and its run started. It claims no provider success.
 	//
 	// Example: the successor journaled goal-continuation after its resume entry and started that run.
-	ContinuationAdmitted ContinuationOutcome = "admitted"
+	ContinuationAdmitted
 	// ContinuationGated is the same goal resumed into stock's budget gate, with no run claimed.
 	//
 	// Example: a spent token budget.
-	ContinuationGated ContinuationOutcome = "gated"
+	ContinuationGated
 	// ContinuationFailed is an activation that failed or stayed ambiguous; it is never retried.
 	//
 	// Example: no durable resume record.
-	ContinuationFailed ContinuationOutcome = "failed"
+	ContinuationFailed
 )
+
+// continuationNames are the outcomes' record spellings; ContinuationNone is written as nothing.
+//
+// Example: continuationNames[ContinuationGated] is "gated".
+var continuationNames = map[ContinuationOutcome]string{
+	ContinuationNone: "", ContinuationAdmitted: "admitted", ContinuationGated: "gated", ContinuationFailed: "failed",
+}
+
+// String returns c's record spelling.
+//
+// Example: ContinuationAdmitted.String() is "admitted".
+func (c ContinuationOutcome) String() string {
+	return continuationNames[c]
+}
 
 // Resolution is the observed result of an attempt to end a wait.
 //
@@ -237,7 +251,7 @@ func (u *UnmetBound) Resolve(
 ) error {
 	return u.edit(dir, func(rec *unmetrecord.Record) {
 		// Only this attempt's own facts: its archive and continuation results, and a location or size it observed.
-		rec.Archive, rec.Continuation = r.Archive.String(), string(r.Continuation)
+		rec.Archive, rec.Continuation = r.Archive.String(), r.Continuation.String()
 		if r.Location != "" {
 			rec.Location = r.Location
 		}

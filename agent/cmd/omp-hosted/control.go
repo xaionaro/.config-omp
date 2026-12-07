@@ -181,12 +181,12 @@ type ControlMessage struct {
 	// Op is the message kind; an unknown wire op fails decoding (UnknownOpError).
 	Op Op `json:"op"`
 	// Seq pairs a status reply with its query.
-	Seq int `json:"seq,omitempty"`
+	Seq RequestSeq `json:"seq,omitempty"`
 	// Generation is the sender's generation number (OMP_HOSTED_GEN).
-	Generation int `json:"gen,omitempty"`
+	Generation GenerationNumber `json:"gen,omitempty"`
 	// SessionFile and SessionID are the session the sender has open.
-	SessionFile string `json:"sessionFile,omitempty"`
-	SessionID   string `json:"sessionId,omitempty"`
+	SessionFile string    `json:"sessionFile,omitempty"`
+	SessionID   SessionID `json:"sessionId,omitempty"`
 	// Pending, Compacting and Idle are the readiness facts of a status sample.
 	Pending    bool `json:"pending,omitempty"`
 	Compacting bool `json:"compacting,omitempty"`
@@ -195,7 +195,7 @@ type ControlMessage struct {
 	Jobs *int `json:"jobs,omitempty"`
 	// Goal is stock's goal status text, read through ParseGoalStatus; GoalID names that goal.
 	Goal   string `json:"goal,omitempty"`
-	GoalID string `json:"goalId,omitempty"`
+	GoalID GoalID `json:"goalId,omitempty"`
 	// Draft is the unsent editor text of a sample; Text is a draft the host hands back to a successor.
 	Draft string `json:"draft,omitempty"`
 	Text  string `json:"text,omitempty"`
@@ -205,13 +205,13 @@ type ControlMessage struct {
 	OK     bool   `json:"ok,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	// Token names the goal-restore intent a message belongs to.
-	Token string `json:"token,omitempty"`
+	Token IntentToken `json:"token,omitempty"`
 	// Intent is the goal-restore intent an arm message carries.
 	Intent *GoalRestoreIntent `json:"intent,omitempty"`
 	// LeafID is the current branch leaf a status sample reports: the history a cut's successor must extend.
-	LeafID string `json:"leafId,omitempty"`
+	LeafID EntryID `json:"leafId,omitempty"`
 	// EntryID is the journal entry a resume report names.
-	EntryID string `json:"entryId,omitempty"`
+	EntryID EntryID `json:"entryId,omitempty"`
 	// Timestamp and Digest fingerprint the native continuation message a continuationStarted report's turn carried:
 	// stock's message timestamp (ms) and the SHA-256 hex of its text.
 	Timestamp int64  `json:"timestamp,omitempty"`
@@ -220,7 +220,7 @@ type ControlMessage struct {
 	// exists.
 	FileID string `json:"fileId,omitempty"`
 	// Conn is the host-side epoch of the connection a received message came on; never sent.
-	Conn uint64 `json:"-"`
+	Conn StreamEpoch `json:"-"`
 }
 
 // Control is the host's end of the control channel: at most one live connection, the current generation's.
@@ -233,7 +233,7 @@ type Control struct {
 	// mu guards conn, the current generation's connection, and epoch, its number.
 	mu    sync.Mutex
 	conn  net.Conn
-	epoch uint64
+	epoch StreamEpoch
 }
 
 // ListenControl listens on path and accepts extension connections until ctx ends; a newer connection replaces the
@@ -276,7 +276,7 @@ func (c *Control) accept(ctx context.Context) {
 // replace makes conn the current connection, closing the previous one, and returns its epoch.
 //
 // Example: epoch := c.replace(conn).
-func (c *Control) replace(conn net.Conn) uint64 {
+func (c *Control) replace(conn net.Conn) StreamEpoch {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn != nil {
@@ -297,7 +297,7 @@ func (c *Control) replace(conn net.Conn) uint64 {
 func (c *Control) read(
 	ctx context.Context,
 	conn net.Conn,
-	epoch uint64,
+	epoch StreamEpoch,
 ) {
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(nil, 1<<20)
@@ -337,7 +337,7 @@ func (c *Control) Events() <-chan ControlMessage {
 // Example: err := c.Send(ctx, s.conn, ControlMessage{Op: OpStatus, Seq: 3}).
 func (c *Control) Send(
 	ctx context.Context,
-	epoch uint64,
+	epoch StreamEpoch,
 	m ControlMessage,
 ) error {
 	line, err := json.Marshal(m)
@@ -390,10 +390,45 @@ func (e NotConnectedError) Error() string {
 // forget drops the current connection if it is still the one with epoch.
 //
 // Example: c.forget(epoch) once its reader ends.
-func (c *Control) forget(epoch uint64) {
+func (c *Control) forget(epoch StreamEpoch) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.epoch == epoch {
 		c.conn = nil
 	}
 }
+
+// GenerationNumber numbers a hosted session's stock generations from 1; the extension reports it as "gen".
+//
+// Example: GenerationNumber(2) is the first successor.
+type GenerationNumber int
+
+// StreamEpoch numbers the control connections the host accepted; 0 is none. It never goes on the wire.
+//
+// Example: s.conn == msg.Conn.
+type StreamEpoch uint64
+
+// RequestSeq numbers a session's status requests monotonically; an answer carries its request's number.
+//
+// Example: ControlMessage{Op: OpStatus, Seq: 3}.
+type RequestSeq int
+
+// IntentToken is a goal-restore intent's random token; every message of that handoff carries it.
+//
+// Example: IntentToken("9f2c...").
+type IntentToken string
+
+// SessionID is stock's session ID, as its journal header and the extension report it.
+//
+// Example: SessionID("01a2b3c4-...").
+type SessionID string
+
+// GoalID is stock's goal ID.
+//
+// Example: GoalID("g-1").
+type GoalID string
+
+// EntryID is a journal entry's ID: a branch leaf, a resume record.
+//
+// Example: EntryID("a1b2c3d4").
+type EntryID string

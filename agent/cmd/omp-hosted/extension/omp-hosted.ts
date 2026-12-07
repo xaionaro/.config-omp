@@ -1,11 +1,11 @@
 /**
  * omp-hosted's view into a hosted omp generation. The launcher (agent/cmd/omp-hosted) loads this file into every
  * generation it starts and talks to it over the private unix socket named by OMP_HOSTED_CONTROL, one JSON object per
- * line. The extension reports and relays: it tells the launcher which journal the session writes, notices state
- * changes, answers status requests with a fresh sample, fences an active goal at a quiet point with stock's own
- * pause, shuts the generation down through stock's own exit path, restores the predecessor's draft as editable text
- * and shows notices. It never submits input. Outside a launcher-started generation (no OMP_HOSTED_CONTROL) it does
- * nothing.
+ * line. The extension reports and relays: it tells the launcher which journal the session writes (with the file's
+ * identity), notices state changes, answers status requests with a fresh sample, resumes once, in a C4 successor,
+ * the goal stock's startup pause holds when it matches the stopped goal exactly, reports that goal's first native
+ * continuation turn, restores the predecessor's draft as editable text and shows notices. It never submits input.
+ * Outside a launcher-started generation (no OMP_HOSTED_CONTROL) it does nothing.
  */
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";

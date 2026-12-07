@@ -122,15 +122,15 @@ func (s Successor) Args(
 //
 // Example: intent, err := NewGoalRestoreIntent(1, 2, journal, sessionID, goalID, SealQuiet).
 type GoalRestoreIntent struct {
-	Token       string       `json:"token"`
-	Predecessor int          `json:"predecessor"`
-	Successor   int          `json:"successor"`
-	Journal     string       `json:"sessionFile"`
-	SessionID   string       `json:"sessionId"`
-	GoalID      string       `json:"goalId"`
-	Cut         SealDecision `json:"cut"`
+	Token       IntentToken      `json:"token"`
+	Predecessor GenerationNumber `json:"predecessor"`
+	Successor   GenerationNumber `json:"successor"`
+	Journal     string           `json:"sessionFile"`
+	SessionID   SessionID        `json:"sessionId"`
+	GoalID      GoalID           `json:"goalId"`
+	Cut         SealDecision     `json:"cut"`
 	// StoppedLeaf is the branch leaf the predecessor stopped at; the successor resumes only on that branch.
-	StoppedLeaf string `json:"stoppedLeaf"`
+	StoppedLeaf EntryID `json:"stoppedLeaf"`
 	// Accounting is the goal's accounting at StoppedLeaf; stock's startup pause keeps it unchanged.
 	Accounting GoalAccounting `json:"accounting"`
 }
@@ -139,11 +139,11 @@ type GoalRestoreIntent struct {
 //
 // Example: intent, err := NewGoalRestoreIntent(1, 2, "/h/p/x.jsonl", "S", "G", SealForcedGoal).
 func NewGoalRestoreIntent(
-	predecessor int,
-	successor int,
+	predecessor GenerationNumber,
+	successor GenerationNumber,
 	journal string,
-	sessionID string,
-	goalID string,
+	sessionID SessionID,
+	goalID GoalID,
 	cut SealDecision,
 ) (GoalRestoreIntent, error) {
 	token := make([]byte, intentTokenBytes)
@@ -151,7 +151,7 @@ func NewGoalRestoreIntent(
 		return GoalRestoreIntent{}, err
 	}
 	return GoalRestoreIntent{
-		Token: hex.EncodeToString(token), Predecessor: predecessor, Successor: successor,
+		Token: IntentToken(hex.EncodeToString(token)), Predecessor: predecessor, Successor: successor,
 		Journal: journal, SessionID: sessionID, GoalID: goalID, Cut: cut,
 	}, nil
 }
@@ -160,14 +160,14 @@ func NewGoalRestoreIntent(
 //
 // Example: {"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}.
 type journalEntry struct {
-	Type       string `json:"type"`
-	ID         string `json:"id"`
-	ParentID   string `json:"parentId"`
-	Mode       string `json:"mode"`
-	CustomType string `json:"customType"`
+	Type       string  `json:"type"`
+	ID         EntryID `json:"id"`
+	ParentID   EntryID `json:"parentId"`
+	Mode       string  `json:"mode"`
+	CustomType string  `json:"customType"`
 	Data       struct {
 		Goal struct {
-			ID     string `json:"id"`
+			ID     GoalID `json:"id"`
 			Status string `json:"status"`
 			GoalAccounting
 		} `json:"goal"`
@@ -219,9 +219,9 @@ func ResumeRecord(
 	journal string,
 	anchor fileIdentity,
 	offset int64,
-	goalID string,
-	entryID string,
-	stoppedLeaf string,
+	goalID GoalID,
+	entryID EntryID,
+	stoppedLeaf EntryID,
 ) (string, bool, error) {
 	if entryID == "" || stoppedLeaf == "" {
 		return "", false, nil
@@ -234,7 +234,7 @@ func ResumeRecord(
 		return "", false, JournalReplacedError{Journal: journal}
 	}
 	status := ""
-	parents := map[string]string{}
+	parents := map[EntryID]EntryID{}
 	found, err := scanAfter(journal, offset, func(e journalEntry) bool {
 		parents[e.ID] = e.ParentID
 		if e.ID != entryID || e.Type != modeChangeEntry || e.Mode != goalActiveMode || e.Data.Goal.ID != goalID {
@@ -281,10 +281,10 @@ func (e JournalReplacedError) Error() string {
 func ContinuationWitnessed(
 	journal string,
 	offset int64,
-	resumeID string,
+	resumeID EntryID,
 	turn TurnFingerprint,
 ) (bool, error) {
-	branch := map[string]struct{}{}
+	branch := map[EntryID]struct{}{}
 	matches := 0
 	_, err := scanAfter(journal, offset, func(e continuationEntry) bool {
 		_, onBranch := branch[e.ParentID]
@@ -336,8 +336,8 @@ func (turn TurnFingerprint) matches(e continuationEntry) bool {
 // Example: {"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation","content":"go","timestamp":"2026-12-07T10:00:00.000Z"}.
 type continuationEntry struct {
 	Type       string          `json:"type"`
-	ID         string          `json:"id"`
-	ParentID   string          `json:"parentId"`
+	ID         EntryID         `json:"id"`
+	ParentID   EntryID         `json:"parentId"`
 	CustomType string          `json:"customType"`
 	Timestamp  string          `json:"timestamp"`
 	Content    json.RawMessage `json:"content"`
@@ -373,15 +373,15 @@ type GoalAccounting struct {
 // Example: acc, found, err := AccountingAt(journal, "p", "G").
 func AccountingAt(
 	journal string,
-	leaf string,
-	goalID string,
+	leaf EntryID,
+	goalID GoalID,
 ) (GoalAccounting, bool, error) {
 	type node struct {
-		parent string
+		parent EntryID
 		goal   bool
 		acc    GoalAccounting
 	}
-	nodes := map[string]node{}
+	nodes := map[EntryID]node{}
 	if _, err := scanAfter(journal, 0, func(e journalEntry) bool {
 		n := node{parent: e.ParentID}
 		if e.Type == modeChangeEntry && (e.Mode == goalActiveMode || e.Mode == goalPausedMode) && e.Data.Goal.ID == goalID {

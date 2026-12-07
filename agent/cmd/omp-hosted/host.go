@@ -64,11 +64,7 @@ func (h Host) Run(ctx context.Context) (_ int, _err error) {
 	if err != nil {
 		return 1, err
 	}
-	defer func() {
-		if err := os.RemoveAll(runtime); err != nil && _err == nil {
-			_err = err
-		}
-	}()
+	defer func() { _err = errors.Join(_err, os.RemoveAll(runtime)) }()
 	extension := filepath.Join(runtime, extensionFileName)
 	if err := os.WriteFile(extension, extensionSource, privateFilePerm); err != nil {
 		return 1, err

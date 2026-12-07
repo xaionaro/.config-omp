@@ -1,11 +1,11 @@
 // Command omp-hosted runs interactive stock omp sessions so that their journals stay bounded without changing omp:
 // the shell alias `omp='omp-hosted run'` enrolls a terminal session, which then runs as a sequence of stock omp
 // generations on a pty the launcher owns, in a private per-project session store. Past 100 MiB the launcher waits
-// for a quiet point, lets stock close the generation, has `session-archive place` replace the stopped journal by a
-// verified compaction (the original kept in ~/tmp/backup/omp-agent) and continues the same session on the same
-// terminal; a busy session is cut only at 200 MiB, and a bound it cannot meet is reported as unmet. Every other
-// invocation (print, RPC, subcommands, no terminal, explicit external stores) passes through to stock omp
-// unchanged, without needing the archiver.
+// for a quiet point, seals terminal input and stops the generation by signal, has `session-archive place` replace
+// the stopped journal by a verified compaction (the original kept in ~/tmp/backup/omp-agent) and continues the same
+// session on the same terminal; a busy session is cut only at 200 MiB, and a bound it cannot meet is reported as
+// unmet. Every other invocation (print, RPC, subcommands, no terminal, explicit external stores) passes through to
+// stock omp unchanged, without needing the archiver.
 //
 // Usage:
 //

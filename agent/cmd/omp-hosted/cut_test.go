@@ -132,7 +132,7 @@ func (r *cutRig) fake(
 				goal = "active"
 			}
 			send(ControlMessage{Op: OpStatus, Seq: m.Seq, Generation: 1, SessionFile: r.journal, SessionID: "S",
-				Goal: goal, GoalID: state.goalID, Idle: !busy, Jobs: &jobs, LeafID: "p"})
+				Goal: goal, GoalID: GoalID(state.goalID), Idle: !busy, Jobs: &jobs, LeafID: "p"})
 		case OpArm:
 			status := "active"
 			if state.c4 == "gated" {

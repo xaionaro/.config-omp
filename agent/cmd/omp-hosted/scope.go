@@ -192,11 +192,11 @@ func (s *Scope) probe(ctx context.Context) (_err error) {
 	cmd.SysProcAttr = leaf.Attach(&syscall.SysProcAttr{})
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("start a probe in %s: %w", leaf.Path, err)
+		return ScopeProbeError{Leaf: leaf.Path, Err: err}
 	}
 	want := cgroupV2Prefix + strings.TrimPrefix(leaf.Path, cgroupRoot) + "\n"
 	if string(out) != want {
-		return fmt.Errorf("the probe ran in %q, not in %s", strings.TrimSpace(string(out)), leaf.Path)
+		return ScopeProbeError{Leaf: leaf.Path, RanIn: strings.TrimSpace(string(out))}
 	}
 	if err := leaf.WaitEmpty(ctx); err != nil {
 		return err
@@ -369,4 +369,30 @@ func (l *Leaf) Close() error {
 		err = errors.Join(err, LeafError{Path: l.Path, Step: "remove", Err: rmErr})
 	}
 	return err
+}
+
+// ScopeProbeError is a leaf whose probe could not start, or ran in another cgroup than the leaf.
+//
+// Example: ScopeProbeError{Leaf: "/sys/fs/cgroup/.../probe", RanIn: "0::/user.slice"}.
+type ScopeProbeError struct {
+	Leaf  string
+	RanIn string
+	Err   error
+}
+
+// Error names the leaf and what went wrong.
+//
+// Example: `the probe ran in "0::/user.slice", not in /sys/fs/cgroup/.../probe`.
+func (e ScopeProbeError) Error() string {
+	if e.Err != nil {
+		return "start a probe in " + e.Leaf + ": " + e.Err.Error()
+	}
+	return "the probe ran in " + strconv.Quote(e.RanIn) + ", not in " + e.Leaf
+}
+
+// Unwrap returns the start failure, if any.
+//
+// Example: errors.Is(err, exec.ErrNotFound).
+func (e ScopeProbeError) Unwrap() error {
+	return e.Err
 }
