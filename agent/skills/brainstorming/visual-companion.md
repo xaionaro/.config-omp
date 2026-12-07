@@ -14,7 +14,7 @@ The server watches a directory for HTML files and serves the newest one to the b
 
 ## Starting a Session
 
-In omp, run `scripts/start-server.sh --project-dir /path/to/project --foreground` as a named service with ready log `server-started`. Use that event’s startup JSON. Keep the service name for [cleanup](#cleaning-up).
+In omp, run `bash "$HOME/.omp/agent/skills/brainstorming/scripts/start-server.sh" --project-dir /path/to/project --foreground` as a named service with ready log `server-started`. Use that event’s startup JSON. Keep the service name for [cleanup](#cleaning-up).
 
 Startup JSON:
 
