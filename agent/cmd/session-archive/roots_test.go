@@ -68,7 +68,7 @@ func TestRootsAreValidatedOnlyWhereTheyExist(t *testing.T) {
 
 		require.NoError(t, err, "the stock duty stays available")
 		require.Len(t, s.Unsupported, 1)
-		assert.Equal(t, filepath.Join(agent, hostedSessionsDirName), s.Unsupported[0].Sessions)
+		assert.Equal(t, filepath.Join(agent, hostedSessionsDirName), s.Unsupported[0].Dir)
 		assert.Equal(t, []sessionRoot{{Dir: sessions, Namespace: sessionsDirName}}, s.roots())
 	})
 	t.Run("a root that exists but is no directory is an error", func(t *testing.T) {
@@ -79,5 +79,50 @@ func TestRootsAreValidatedOnlyWhereTheyExist(t *testing.T) {
 		_, err := NewStore(agent, filepath.Join(base, "backup"))
 
 		assert.Error(t, err, "never treated as absent")
+	})
+}
+
+func TestHostingNeedsAHostedRootOnTheBackupDevice(t *testing.T) {
+	t.Parallel()
+	setup := func(t *testing.T, hostedTarget func(base, sessions string) string) Store {
+		t.Helper()
+		agent, base := splitDeviceAgent(t)
+		sessions := filepath.Join(base, "sessions")
+		require.NoError(t, os.Mkdir(sessions, 0o700))
+		require.NoError(t, os.Symlink(sessions, filepath.Join(agent, sessionsDirName)))
+		if hostedTarget != nil {
+			target := hostedTarget(base, sessions)
+			require.NoError(t, os.MkdirAll(target, 0o700))
+			require.NoError(t, os.Symlink(target, filepath.Join(agent, hostedSessionsDirName)))
+		}
+		s, err := NewStore(agent, filepath.Join(base, "backup"))
+		require.NoError(t, err, "the stock duty stays available in every case")
+		return s
+	}
+	t.Run("absent and on the agent's other device", func(t *testing.T) {
+		t.Parallel()
+		_, err := setup(t, nil).HostedRoot()
+		assert.ErrorAs(t, err, &HostedDeviceError{}, "enrollment is refused, never created off the backup device")
+	})
+	t.Run("a distinct sibling of the sessions root", func(t *testing.T) {
+		t.Parallel()
+		s := setup(t, func(base, _ string) string { return filepath.Join(base, "hosted-sessions") })
+		root, err := s.HostedRoot()
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(filepath.Dir(s.Sessions), "hosted-sessions"), root)
+		assert.Len(t, s.roots(), 2, "both stores are kept bounded, each once")
+	})
+	t.Run("nested in the sessions root", func(t *testing.T) {
+		t.Parallel()
+		s := setup(t, func(_, sessions string) string { return filepath.Join(sessions, "hosted") })
+		_, err := s.HostedRoot()
+		assert.ErrorAs(t, err, &RootNestingError{})
+		assert.Len(t, s.roots(), 1, "the nested store is not walked a second time")
+	})
+	t.Run("the sessions root itself", func(t *testing.T) {
+		t.Parallel()
+		s := setup(t, func(_, sessions string) string { return sessions })
+		_, err := s.HostedRoot()
+		assert.ErrorAs(t, err, &RootNestingError{})
 	})
 }

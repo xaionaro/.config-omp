@@ -144,10 +144,8 @@ func (a Archiver) Place(
 	if err := a.Validate(); err != nil {
 		return PlaceResult{}, err
 	}
-	for _, e := range a.Store.Unsupported {
-		if e.Sessions == a.Store.Hosted {
-			return PlaceResult{}, e
-		}
+	if _, err := a.Store.HostedRoot(); err != nil {
+		return PlaceResult{}, err
 	}
 	if r, ok := a.Store.rootOf(path); !ok || r.Dir != a.Store.Hosted || !canonical(path) {
 		return PlaceResult{}, NotHostedError{Path: path, Hosted: a.Store.Hosted}

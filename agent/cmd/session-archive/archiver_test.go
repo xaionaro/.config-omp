@@ -750,7 +750,7 @@ func TestAnExistingRootOnAnotherFilesystemIsReportedAndNotMoved(t *testing.T) {
 	s, err := NewStore(e.AgentDir, "/proc/session-archive-test/backup")
 	require.NoError(t, err)
 	require.Len(t, s.Unsupported, 1)
-	assert.Equal(t, s.Sessions, s.Unsupported[0].Sessions, "the existing sessions root is named")
+	assert.Equal(t, s.Sessions, s.Unsupported[0].Dir, "the existing sessions root is named")
 	assert.Empty(t, s.roots(), "no duty walks a root whose moves would not be atomic renames")
 }
 

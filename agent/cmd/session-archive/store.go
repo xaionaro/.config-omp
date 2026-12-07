@@ -99,9 +99,9 @@ type Store struct {
 	Blobs string
 	// Backup is the absolute backup root.
 	Backup string
-	// Unsupported are existing session roots on another filesystem than Backup: no duty moves anything in them, and
-	// every duty reports them.
-	Unsupported []RootFilesystemError
+	// Unsupported are existing session roots no duty may move anything in (on another filesystem than Backup, or the
+	// hosted root nested with the sessions root); every duty reports them.
+	Unsupported []UnsupportedRootError
 	// excluded are the session roots the duties skip: absent ones (nothing to keep bounded) and Unsupported ones.
 	excluded []string
 }
@@ -149,7 +149,7 @@ func NewStore(
 ) (Store, error) {
 	var s Store
 	var err error
-	if s.AgentDir, err = resolveExisting(agentDir); err != nil {
+	if s.AgentDir, err = resolveMaybeMissing(agentDir); err != nil {
 		return Store{}, RootError{Root: rootAgentDir, Path: agentDir, Err: err}
 	}
 	if s.Sessions, err = resolveMaybeMissing(filepath.Join(agentDir, sessionsDirName)); err != nil {
@@ -169,6 +169,12 @@ func NewStore(
 			return Store{}, RootOverlapError{Backup: s.Backup, Dir: dir}
 		}
 	}
+	// A hosted root equal to or nested with the sessions root would be walked twice as two stores.
+	if pathWithin(s.Hosted, s.Sessions) || pathWithin(s.Sessions, s.Hosted) {
+		s.Unsupported = append(s.Unsupported,
+			UnsupportedRootError{Dir: s.Hosted, Err: RootNestingError{Hosted: s.Hosted, Sessions: s.Sessions}})
+		s.excluded = append(s.excluded, s.Hosted)
+	}
 	// Each existing session root must share the backup's filesystem, so its moves stay atomic renames; an absent root
 	// has nothing to move and no device to require.
 	for _, dir := range []string{s.Sessions, s.Hosted} {
@@ -185,7 +191,8 @@ func NewStore(
 			return Store{}, err
 		}
 		if !same {
-			s.Unsupported = append(s.Unsupported, RootFilesystemError{Backup: s.Backup, Sessions: dir})
+			s.Unsupported = append(s.Unsupported,
+				UnsupportedRootError{Dir: dir, Err: RootFilesystemError{Backup: s.Backup, Sessions: dir}})
 			s.excluded = append(s.excluded, dir)
 		}
 	}
@@ -254,17 +261,6 @@ func deviceOf(path string) (uint64, error) {
 		return 0, &fs.PathError{Op: "stat", Path: path, Err: err}
 	}
 	return st.Dev, nil
-}
-
-// resolveExisting returns path absolute with symlinks resolved; path must exist.
-//
-// Example: resolveExisting("~/.omp/agent/sessions") is "/mnt/nvme0n1/home/u/.omp/agent/sessions".
-func resolveExisting(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Abs(resolved)
 }
 
 // resolveMaybeMissing returns path made absolute with symlinks resolved in its longest existing prefix, so a root
@@ -860,6 +856,81 @@ func (e RootError) Error() string {
 // Example: errors.Is(err, fs.ErrNotExist).
 func (e RootError) Unwrap() error {
 	return e.Err
+}
+
+// UnsupportedRootError is an existing session root the duties skip, with why.
+//
+// Example: UnsupportedRootError{Dir: "/a/hosted-sessions", Err: RootFilesystemError{...}}.
+type UnsupportedRootError struct {
+	Dir string
+	Err error
+}
+
+// Error names the root and the cause.
+//
+// Example: `session root "/a/hosted-sessions" is not kept bounded: ...`.
+func (e UnsupportedRootError) Error() string {
+	return "session root " + strconv.Quote(e.Dir) + " is not kept bounded: " + e.Err.Error()
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.As(err, &RootFilesystemError{}).
+func (e UnsupportedRootError) Unwrap() error {
+	return e.Err
+}
+
+// RootNestingError is a hosted sessions root equal to or nested with omp's sessions root.
+//
+// Example: RootNestingError{Hosted: "/s/hosted", Sessions: "/s"}.
+type RootNestingError struct {
+	Hosted   string
+	Sessions string
+}
+
+// Error names both roots.
+//
+// Example: `hosted sessions root "/s/hosted" and sessions root "/s" contain each other`.
+func (e RootNestingError) Error() string {
+	return "hosted sessions root " + strconv.Quote(e.Hosted) + " and sessions root " + strconv.Quote(e.Sessions) +
+		" contain each other"
+}
+
+// HostedDeviceError is an absent hosted sessions root that would be created on another filesystem than the backup
+// root, so its journals could not be moved by atomic rename.
+//
+// Example: HostedDeviceError{Hosted: "/a/hosted-sessions", Backup: "/b"}.
+type HostedDeviceError struct {
+	Hosted string
+	Backup string
+}
+
+// Error names both roots and the remedy.
+//
+// Example: `hosted sessions root "/a/hosted-sessions" would be created off the backup filesystem "/b"; ...`.
+func (e HostedDeviceError) Error() string {
+	return "hosted sessions root " + strconv.Quote(e.Hosted) + " would be created off the backup filesystem " +
+		strconv.Quote(e.Backup) + "; provision it as a symlink to a directory on that filesystem (install.sh does)"
+}
+
+// HostedRoot returns the hosted sessions root for hosting: it must not be unsupported and, when it does not exist
+// yet, must be created on the backup's filesystem.
+//
+// Example: root, err := s.HostedRoot().
+func (s Store) HostedRoot() (string, error) {
+	for _, e := range s.Unsupported {
+		if e.Dir == s.Hosted {
+			return "", e
+		}
+	}
+	same, err := sameFilesystem(s.Hosted, s.Backup)
+	if err != nil {
+		return "", err
+	}
+	if !same {
+		return "", HostedDeviceError{Hosted: s.Hosted, Backup: s.Backup}
+	}
+	return s.Hosted, nil
 }
 
 // RootOverlapError is a backup root and Dir (agent dir, sessions root or blob store) that contain each other.

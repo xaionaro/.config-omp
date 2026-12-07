@@ -229,11 +229,14 @@ func run(
 		if *cwd == "" {
 			return UsageError{Problem: missingFlagProblem, Name: "cwd"}
 		}
-		hosted, err := resolveMaybeMissing(filepath.Join(*roots.AgentDir, hostedSessionsDirName))
+		store, err := NewStore(*roots.AgentDir, *roots.Backup)
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(out, Store{Hosted: hosted}.HostedProjectDir(*cwd))
+		if _, err := store.HostedRoot(); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, store.HostedProjectDir(*cwd))
 		return err
 	default:
 		dryRun := fset.Bool("dry-run", false, "log planned actions and change nothing")
