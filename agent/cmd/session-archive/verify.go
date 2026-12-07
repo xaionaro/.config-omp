@@ -348,14 +348,15 @@ func takeResumedFile(
 	return "", nil
 }
 
-// cloneFile makes dst a reflink of src (FICLONE), or a byte copy when the filesystem cannot reflink.
+// cloneFile makes dst a reflink of src (FICLONE), or a byte copy when the filesystem cannot reflink. src is opened
+// without following a final symlink or blocking, and only as a regular file (openRegular).
 //
 // Example: err := cloneFile("/s/p/x.jsonl", "/b/.session-archive-tmp/verify-1/0.jsonl").
 func cloneFile(
 	src string,
 	dst string,
 ) (_err error) {
-	in, err := os.Open(src)
+	in, _, err := openRegular(src)
 	if err != nil {
 		return err
 	}

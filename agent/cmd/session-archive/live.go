@@ -186,40 +186,44 @@ func (c LiveCheck) ScopeLive(
 			return "", err
 		}
 	}
-	var leaseWhy Reason
-	if report.Busy() {
-		leaseWhy = Reason(fmt.Sprintf("live: lease held %v unknown %v", report.Held, report.Unknown))
-	}
-	if leaseWhy != "" && (anyTarget(report.Held, isTarget) || anyTarget(report.Unknown, isTarget)) {
-		return leaseWhy, nil
+	leaseBusy := report.Busy()
+	if leaseBusy && (anyTarget(report.Held, isTarget) || anyTarget(report.Unknown, isTarget)) {
+		return leaseReason(report), nil
 	}
 	if len(target.Paths)+len(descendants.Paths) == 0 {
-		return ancestorReason(leaseWhy), nil
+		if leaseBusy {
+			return reasonAncestor + leaseReason(report), nil
+		}
+		return "", nil
 	}
 	open, err := openPaths()
 	if err != nil {
 		return "", err
 	}
 	if p, busy := firstOpen(target.Paths, open); busy {
-		return Reason(fmt.Sprintf("live: %q is open", p)), nil
+		return openReason(p), nil
 	}
-	if leaseWhy != "" {
-		return ancestorReason(leaseWhy), nil
+	if leaseBusy {
+		return reasonAncestor + leaseReason(report), nil
 	}
 	if p, busy := firstOpen(descendants.Paths, open); busy {
-		return ancestorReason(Reason(fmt.Sprintf("live: %q is open", p))), nil
+		return reasonAncestor + openReason(p), nil
 	}
 	return "", nil
 }
 
-// ancestorReason marks why, a descendant-only blocker, as the protection of an ancestor; "" stays "".
+// leaseReason is the Reason for a busy lease report.
 //
-// Example: ancestorReason("live: lease held [C] unknown []").
-func ancestorReason(why Reason) Reason {
-	if why == "" {
-		return ""
-	}
-	return reasonAncestor + why
+// Example: leaseReason(report) is "live: lease held [C] unknown []".
+func leaseReason(r LeaseReport) Reason {
+	return Reason(fmt.Sprintf("live: lease held %v unknown %v", r.Held, r.Unknown))
+}
+
+// openReason is the Reason for a path some process has open.
+//
+// Example: openReason("/s/p/x.jsonl") is `live: "/s/p/x.jsonl" is open`.
+func openReason(path string) Reason {
+	return Reason(fmt.Sprintf("live: %q is open", path))
 }
 
 // anyTarget reports whether any of ids is attributed to the target side.
@@ -229,7 +233,12 @@ func anyTarget(
 	ids []SessionID,
 	isTarget map[SessionID]bool,
 ) bool {
-	return slices.ContainsFunc(ids, func(id SessionID) bool { return isTarget[id] })
+	for _, id := range ids {
+		if isTarget[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // firstOpen returns the first of paths that is open, if any.
@@ -256,7 +265,7 @@ func (c LiveCheck) FileLive(path string) (Reason, error) {
 		return "", err
 	}
 	if _, busy := open[path]; busy {
-		return Reason(fmt.Sprintf("live: %q is open", path)), nil
+		return openReason(path), nil
 	}
 	return "", nil
 }

@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -61,13 +60,6 @@ func isCandidateName(name string) bool {
 	return err == nil && ok
 }
 
-// isShrinkBackupName reports whether name is an omp-shrinker backup name.
-//
-// Example: isShrinkBackupName("x.jsonl.shrink-1.bak") is true.
-func isShrinkBackupName(name string) bool {
-	return strings.Contains(name, shrinkBackupMarker) && strings.HasSuffix(name, shrinkBackupSuffix)
-}
-
 // replaceOutcome is the result of trying to replace a transcript with a verified candidate.
 //
 // Example: replaceMoveOnly when the gate rejects the candidate.
@@ -88,19 +80,20 @@ const (
 	replaceMoveOnly
 )
 
-// bigTarget is one oversized file found by `big`, classified (classifyFile) as the version it records.
+// bigTarget is one oversized file found by `big`: the observed entry and its classification (classifyEntry) as
+// that version.
 //
-// Example: bigTarget{Path: "/s/p/x.jsonl", Class: c, Version: v}.
+// Example: bigTarget{Entry: groupEntry{Path: "/s/p/x.jsonl", Version: v}, Class: h}.
 type bigTarget struct {
-	Path    string
-	Class   fileClass
-	Version fileVersion
+	Entry groupEntry
+	Class fileClass
 }
 
 // Big archives every session file above a.BigLimit below a project dir of the sessions root: a transcript that is
 // not live is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to the backup root, or
 // only moved when its candidate is rejected; every other file is moved. An invalid config (Validate) is an error. A
-// liveness failure returns at once; an unreadable subtree is skipped.
+// liveness failure returns at once; an unreadable subtree is skipped, and a file that changed while it was
+// classified is logged and left for the next run.
 //
 // Example: err := a.Big(ctx).
 func (a Archiver) Big(ctx context.Context) error {
@@ -108,11 +101,14 @@ func (a Archiver) Big(ctx context.Context) error {
 		return err
 	}
 	logger.Infof(ctx, "big: scanning %q", a.Store.Sessions)
-	finder := bigTargetFinder{ctx: ctx, root: a.Store.Sessions, limit: a.BigLimit}
+	finder := bigTargetFinder{root: a.Store.Sessions, limit: a.BigLimit}
 	errs := []error{filepath.WalkDir(a.Store.Sessions, finder.visit)}
 	errs = append(errs, finder.entries.errs...)
+	for _, p := range finder.changed {
+		logSkip(ctx, p, reasonChanged)
+	}
 	for _, t := range finder.targets {
-		err := keepItemError(ctx, t.Path, a.archiveBig(ctx, t))
+		err := keepItemError(ctx, t.Entry.Path, a.archiveBig(ctx, t))
 		errs = append(errs, err)
 		if errors.As(err, &LivenessError{}) {
 			break
@@ -122,21 +118,21 @@ func (a Archiver) Big(ctx context.Context) error {
 }
 
 // bigTargetFinder collects every regular file larger than limit below a project dir with its Store classification
-// (classifyFile) of the version it stat'ed; the archiver's candidate temps are no targets, and files directly in the
-// sessions root are not session files. Unreadable entries are recorded and skipped.
+// (classifyEntry) of the version it stat'ed; the archiver's candidate temps are no targets, and files directly in
+// the sessions root are not session files. Files that changed while classified are recorded in changed, unreadable
+// entries in entries.
 //
 // Example: filepath.WalkDir(root, f.visit).
 type bigTargetFinder struct {
-	ctx     context.Context
 	root    string
 	limit   int64
 	targets []bigTarget
+	changed []string
 	entries entryErrors
 }
 
 // visit is the finder's WalkDir visitor; the cheap type, root and size exclusions come before any content read.
-// Vanished paths are skipped silently, a file that changed while it was classified is logged and left for the next
-// run, and unreadable ones are recorded and skipped.
+// Vanished paths are skipped silently, changed ones recorded for the next run, unreadable ones recorded and skipped.
 //
 // Example: filepath.WalkDir(root, f.visit).
 func (f *bigTargetFinder) visit(
@@ -161,17 +157,18 @@ func (f *bigTargetFinder) visit(
 	if err != nil {
 		return f.entries.skip(path, d, err)
 	}
-	class, err := classifyFile(path, true, &v)
+	e := groupEntry{Path: path, Version: v}
+	class, err := classifyEntry(e)
 	why, err := asChanged(err)
 	switch {
 	case err != nil:
 		return f.entries.skip(path, d, err)
 	case why != "":
-		logSkip(f.ctx, path, why)
+		f.changed = append(f.changed, path)
 		return nil
 	}
-	if class.role != roleCandidate {
-		f.targets = append(f.targets, bigTarget{Path: path, Class: class, Version: v})
+	if class != roleCandidate {
+		f.targets = append(f.targets, bigTarget{Entry: e, Class: class})
 	}
 	return nil
 }
@@ -184,39 +181,40 @@ func (f *bigTargetFinder) visit(
 // that omp reads a compaction as the original, and the commit tool rebuilds the change journal's agent attribution
 // from every record against the git working tree.
 //
-// Example: err := a.archiveBig(ctx, bigTarget{Path: p, Class: c, Version: v}).
+// Example: err := a.archiveBig(ctx, bigTarget{Entry: e, Class: h}).
 func (a Archiver) archiveBig(
 	ctx context.Context,
 	t bigTarget,
 ) error {
-	now, err := statVersion(t.Path)
+	now, err := statVersion(t.Entry.Path)
 	if err != nil {
 		return err
 	}
-	if now != t.Version {
-		logSkip(ctx, t.Path, reasonChanged)
+	if now != t.Entry.Version {
+		logSkip(ctx, t.Entry.Path, reasonChanged)
 		return nil
 	}
-	if a.Now.Sub(t.Version.ModTime()) < activeWindow {
-		logSkip(ctx, t.Path, Reason(fmt.Sprintf("active: modified within %v", activeWindow)))
+	if a.Now.Sub(t.Entry.Version.ModTime()) < activeWindow {
+		logSkip(ctx, t.Entry.Path, Reason(fmt.Sprintf("active: modified within %v", activeWindow)))
 		return nil
 	}
 	why, err := a.bigLive(ctx, t, false)
 	if err != nil || why != "" {
-		logSkip(ctx, t.Path, why)
+		logSkip(ctx, t.Entry.Path, why)
 		return err
 	}
-	backup, err := a.Store.SessionBackupPath(t.Path)
+	backup, err := a.Store.SessionBackupPath(t.Entry.Path)
 	if err != nil {
 		return err
 	}
 	if a.DryRun {
-		n, err := a.preserveBlobs(ctx, []string{t.Path})
-		if err != nil {
+		n, why, err := a.preserveTargetBlobs(ctx, t)
+		if err != nil || why != "" {
+			logSkip(ctx, t.Entry.Path, why)
 			return err
 		}
-		logger.Infof(ctx, "would archive %s (%d bytes) to %s, preserving %d blob names", t.Path, t.Version.Size,
-			backup, n)
+		logger.Infof(ctx, "would archive %s (%d bytes) to %s, preserving %d blob names", t.Entry.Path,
+			t.Entry.Version.Size, backup, n)
 		return nil
 	}
 	if _, transcript := t.Class.Transcript(); !transcript {
@@ -236,9 +234,25 @@ func (a Archiver) archiveBig(
 	}
 }
 
+// preserveTargetBlobs preserves the blobs t references (preserveBlobs) and returns how many names it preserved, or
+// reasonChanged when t is no longer the version the finder classified.
+//
+// Example: n, why, err := a.preserveTargetBlobs(ctx, t).
+func (a Archiver) preserveTargetBlobs(
+	ctx context.Context,
+	t bigTarget,
+) (int, Reason, error) {
+	n, err := a.preserveBlobs(ctx, []groupEntry{t.Entry})
+	if why, err := asChanged(err); err != nil || why != "" {
+		return 0, why, err
+	}
+	return n, "", nil
+}
+
 // tryReplace builds the transcript's candidate, runs the omp gate on it and publishes it. A rejected candidate
-// (structure that cannot be cut, or the gate's verdict) yields replaceMoveOnly; any of the tool's own failures, also
-// alongside a rejection, is an error and the item waits for the next run.
+// (structure that cannot be cut, or the gate's verdict) yields replaceMoveOnly; a transcript that changed since the
+// finder classified it yields replaceSkipped; any of the tool's own failures, also alongside a rejection, is an error
+// and the item waits for the next run.
 //
 // Example: outcome, err := a.tryReplace(ctx, t, backup).
 func (a Archiver) tryReplace(
@@ -246,19 +260,20 @@ func (a Archiver) tryReplace(
 	t bigTarget,
 	backup string,
 ) (replaceOutcome, error) {
-	candidate, rejection, err := buildCandidate(t.Path)
-	if err != nil {
-		return 0, err
+	candidate, rejection, err := buildCandidate(t.Entry)
+	if why, err := asChanged(err); err != nil || why != "" {
+		logSkip(ctx, t.Entry.Path, why)
+		return replaceSkipped, err
 	}
 	if rejection == "" {
-		rejection, err = a.Verifier.Verify(ctx, t.Path, candidate)
+		rejection, err = a.Verifier.Verify(ctx, t.Entry.Path, candidate)
 	}
 	if err != nil || rejection != "" {
 		removeJoin(&err, candidate)
 		if err != nil {
 			return 0, err
 		}
-		logger.Warnf(ctx, "no replacement for %s, moving it only: %s", t.Path, rejection)
+		logger.Warnf(ctx, "no replacement for %s, moving it only: %s", t.Entry.Path, rejection)
 		return replaceMoveOnly, nil
 	}
 	outcome, err := a.publishCandidate(ctx, t, candidate, backup)
@@ -280,30 +295,31 @@ func (a Archiver) moveBig(
 	t bigTarget,
 	backup string,
 ) error {
-	n, err := a.preserveBlobs(ctx, []string{t.Path})
-	if err != nil {
+	n, why, err := a.preserveTargetBlobs(ctx, t)
+	if err != nil || why != "" {
+		logSkip(ctx, t.Entry.Path, why)
 		return err
 	}
 	_, transcript := t.Class.Transcript()
-	why, err := a.targetBlocker(ctx, t, transcript)
+	why, err = a.targetBlocker(ctx, t, transcript)
 	if err != nil || why != "" {
-		logSkip(ctx, t.Path, why)
+		logSkip(ctx, t.Entry.Path, why)
 		return err
 	}
-	dst, err := a.Mover.Move(t.Path, backup)
+	dst, err := a.Mover.Move(t.Entry.Path, backup)
 	if err != nil {
 		return err
 	}
-	logger.Infof(ctx, "moved %s -> %s, preserved %d blob names", t.Path, dst, n)
+	logger.Infof(ctx, "moved %s -> %s, preserved %d blob names", t.Entry.Path, dst, n)
 	return nil
 }
 
 // bigLive returns why t is in use, or "": only open descriptors for a shrink backup, which omp never opens or
-// leases; its whole group for any other file. An ordinary file needs the group's lease because omp appends the
-// change journal from the process that holds the session and opens it per record, so open descriptors cannot show
-// it in use, and moving it while the session runs orphans the change chain of every path the session already
-// touched; the live session also reads its local:// artifacts back. includeAncestry adds every session that reaches
-// t through parentSession (groupLive).
+// leases; its whole group for a transcript or ordinary file. An ordinary file needs the group's lease because omp
+// appends the change journal from the process that holds the session and opens it per record, so open descriptors
+// cannot show it in use, and moving it while the session runs orphans the change chain of every path the session
+// already touched; the live session also reads its local:// artifacts back. includeAncestry adds every session that
+// reaches t through parentSession (groupLive).
 //
 // Example: why, err := a.bigLive(ctx, t, false).
 func (a Archiver) bigLive(
@@ -311,13 +327,33 @@ func (a Archiver) bigLive(
 	t bigTarget,
 	includeAncestry bool,
 ) (Reason, error) {
-	switch t.Class.role {
-	case roleShrinkBackup:
-		return a.Live.FileLive(t.Path)
-	case roleEligible:
-		return a.groupLive(ctx, t.Path, includeAncestry)
+	switch class := t.Class.(type) {
+	case transcriptHeader:
+		return a.groupLive(ctx, t.Entry.Path, includeAncestry)
+	case fileRole:
+		return a.roleLive(ctx, t.Entry.Path, class, includeAncestry)
 	default:
-		return "", UnknownValueError{Kind: fileRoleEnum, Value: int(t.Class.role)}
+		return "", UnknownClassError{Path: t.Entry.Path}
+	}
+}
+
+// roleLive is bigLive for a target without a session header: open descriptors only for a shrink backup, the whole
+// group for an ordinary file; any other role is no `big` target.
+//
+// Example: why, err := a.roleLive(ctx, "/s/p/x.jsonl.shrink-1.bak", roleShrinkBackup, false).
+func (a Archiver) roleLive(
+	ctx context.Context,
+	path string,
+	role fileRole,
+	includeAncestry bool,
+) (Reason, error) {
+	switch role {
+	case roleShrinkBackup:
+		return a.Live.FileLive(path)
+	case roleOrdinary:
+		return a.groupLive(ctx, path, includeAncestry)
+	default:
+		return "", UnknownValueError{Kind: fileRoleEnum, Value: int(role)}
 	}
 }
 
@@ -370,33 +406,30 @@ func (a Archiver) targetBlocker(
 	if err != nil || why != "" {
 		return why, err
 	}
-	now, err := statVersion(t.Path)
+	now, err := statVersion(t.Entry.Path)
 	if err != nil {
 		return "", err
 	}
-	if now != t.Version {
+	if now != t.Entry.Version {
 		return reasonChanged, nil
 	}
 	return "", nil
 }
 
-// buildCandidate writes the tail-keep compaction of transcript path into a new temp file beside it, with the
-// original's permission bits, fsynced; it keeps its creation mtime until publish so the stale sweep's age test
-// protects it. A structure that cannot be cut is a rejection value, never an error; every I/O failure, a failed
-// close or temp removal included, is an error. On any rejection or error the temp file is removed and "" returned.
+// buildCandidate writes the tail-keep compaction of the observed transcript e into a new temp file beside it, with
+// the original's permission bits, fsynced; it keeps its creation mtime until publish so the stale sweep's age test
+// protects it. The transcript is read only while it is still its observed version (openEntry), else a
+// VersionChangedError. A structure that cannot be cut is a rejection value, never an error; every I/O failure, a
+// failed close or temp removal included, is an error. On any rejection or error the temp file is removed and ""
+// returned.
 //
-// Example: candidate, rejection, err := buildCandidate("/s/p/x.jsonl").
-func buildCandidate(path string) (string, Reason, error) {
-	src, err := os.Open(path)
+// Example: candidate, rejection, err := buildCandidate(t.Entry).
+func buildCandidate(e groupEntry) (string, Reason, error) {
+	src, err := openEntry(e)
 	if err != nil {
 		return "", "", err
 	}
-	info, err := src.Stat()
-	if err != nil {
-		closeJoin(&err, src)
-		return "", "", err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), candidatePattern(filepath.Base(path)))
+	tmp, err := os.CreateTemp(filepath.Dir(e.Path), candidatePattern(filepath.Base(e.Path)))
 	if err != nil {
 		closeJoin(&err, src)
 		return "", "", err
@@ -407,7 +440,7 @@ func buildCandidate(path string) (string, Reason, error) {
 		rejection, err = Reason(err.Error()), nil
 	}
 	if err == nil && rejection == "" {
-		err = tmp.Chmod(info.Mode().Perm())
+		err = tmp.Chmod(fs.FileMode(e.Version.Mode).Perm())
 	}
 	if err == nil && rejection == "" {
 		err = tmp.Sync()
@@ -432,36 +465,38 @@ func (a Archiver) publishCandidate(
 	candidate string,
 	backup string,
 ) (replaceOutcome, error) {
-	n, err := a.preserveBlobs(ctx, []string{t.Path})
+	n, why, err := a.preserveTargetBlobs(ctx, t)
 	if err != nil {
 		return 0, err
 	}
-	why, err := a.targetBlocker(ctx, t, false)
+	if why == "" {
+		why, err = a.targetBlocker(ctx, t, false)
+	}
 	if err != nil {
 		return 0, err
 	}
 	if why != "" {
-		logSkip(ctx, t.Path, why)
+		logSkip(ctx, t.Entry.Path, why)
 		return replaceSkipped, nil
 	}
-	dst, err := a.Mover.Link(t.Path, backup)
+	dst, err := a.Mover.Link(t.Entry.Path, backup)
 	if err != nil {
 		return 0, err
 	}
-	if err := os.Chtimes(candidate, time.Time{}, t.Version.ModTime()); err != nil {
+	if err := os.Chtimes(candidate, time.Time{}, t.Entry.Version.ModTime()); err != nil {
 		return 0, err
 	}
-	if err := os.Rename(candidate, t.Path); err != nil {
+	if err := os.Rename(candidate, t.Entry.Path); err != nil {
 		return 0, err
 	}
-	if err := syncDir(filepath.Dir(t.Path)); err != nil {
+	if err := syncDir(filepath.Dir(t.Entry.Path)); err != nil {
 		return replaceDone, err
 	}
-	info, err := os.Stat(t.Path)
+	info, err := os.Stat(t.Entry.Path)
 	if err != nil {
 		return replaceDone, err
 	}
-	logger.Infof(ctx, "replaced %s (%d -> %d bytes), original at %s, preserved %d blob names", t.Path, t.Version.Size,
-		info.Size(), dst, n)
+	logger.Infof(ctx, "replaced %s (%d -> %d bytes), original at %s, preserved %d blob names", t.Entry.Path,
+		t.Entry.Version.Size, info.Size(), dst, n)
 	return replaceDone, nil
 }

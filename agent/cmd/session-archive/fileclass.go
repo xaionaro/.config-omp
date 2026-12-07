@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -64,8 +65,7 @@ func statVersion(path string) (fileVersion, error) {
 	return versionOf(path, info)
 }
 
-// fileRole is what a store file is to this tool, by type and name; an eligible file is classified further by its
-// header (fileClass.Transcript).
+// fileRole is what a store file without a session header is to this tool, by type and name.
 //
 // Example: roleShrinkBackup for "x.jsonl.shrink-1.bak".
 type fileRole int
@@ -83,31 +83,47 @@ const (
 	//
 	// Example: "x.jsonl.shrink-1.bak".
 	roleShrinkBackup
-	// roleEligible is every other regular file: a transcript if its header says so, whatever its name, else an
-	// ordinary file.
+	// roleOrdinary is every other regular file whose header names no session, whatever its name.
 	//
-	// Example: "x.jsonl", "notes.txt", "m.txt" holding a session header.
-	roleEligible
+	// Example: "<stem>/changes.jsonl", "notes.txt".
+	roleOrdinary
 )
 
-// fileClass is the Store's one classification of a store file, shared by ancestry, group scope and `big`. Only an
-// eligible file carries a header, and it is a transcript exactly when that header has an id, so no transcript tag
-// can exist without its header.
+// fileClass is the Store's one classification of a store file, shared by ancestry, group scope and `big`: exactly
+// one alternative, a fileRole without a header or a transcriptHeader, which only a file whose header names a session
+// yields.
 //
-// Example: c, err := classifyFile(path, true, &v); h, ok := c.Transcript().
-type fileClass struct {
-	role   fileRole
-	header transcriptHeader
+// Example: c, err := classifyEntry(e); h, ok := c.Transcript().
+type fileClass interface {
+	// Transcript returns the session header when the file is a transcript.
+	//
+	// Example: if h, ok := c.Transcript(); ok { ids = append(ids, h.ID) }.
+	Transcript() (transcriptHeader, bool)
 }
 
-// Transcript returns the session header when the file is a transcript.
+// Transcript reports that a file with a role is no transcript.
 //
-// Example: if h, ok := c.Transcript(); ok { ids = append(ids, h.ID) }.
-func (c fileClass) Transcript() (transcriptHeader, bool) {
-	return c.header, c.role == roleEligible && c.header.ID != ""
+// Example: roleOrdinary.Transcript() is (transcriptHeader{}, false).
+func (r fileRole) Transcript() (transcriptHeader, bool) {
+	return transcriptHeader{}, false
+}
+
+// Transcript returns h itself: a header classifies its file as a transcript.
+//
+// Example: h.Transcript() is (h, true).
+func (h transcriptHeader) Transcript() (transcriptHeader, bool) {
+	return h, true
+}
+
+// isShrinkBackupName reports whether name is an omp-shrinker backup name.
+//
+// Example: isShrinkBackupName("x.jsonl.shrink-1.bak") is true.
+func isShrinkBackupName(name string) bool {
+	return strings.Contains(name, shrinkBackupMarker) && strings.HasSuffix(name, shrinkBackupSuffix)
 }
 
 // roleOf classifies a file by its type and name alone; the candidate rule takes precedence over the shrink rule.
+// roleOrdinary means its content decides.
 //
 // Example: roleOf(true, "x.jsonl.shrink-1.bak") is roleShrinkBackup.
 func roleOf(
@@ -122,47 +138,124 @@ func roleOf(
 	case isShrinkBackupName(name):
 		return roleShrinkBackup
 	default:
-		return roleEligible
+		return roleOrdinary
 	}
 }
 
-// classifyFile classifies path, a regular file when regular is true. An eligible file is opened and its header read
-// by the bounded header decision (readHeader); with want, the opened file must still be that version first, else a
-// VersionChangedError, never ordinary content. Uncertain reads and I/O errors, a vanished file included, are errors.
+// classifyEntry classifies an observed entry; its recorded version is the type witness, and a file whose content
+// decides is read only while it is still that version (openEntry).
 //
-// Example: c, err := classifyFile("/s/q/m.txt", true, nil).
-func classifyFile(
+// Example: c, err := classifyEntry(groupEntry{Path: "/s/q/m.txt", Version: v}).
+func classifyEntry(e groupEntry) (fileClass, error) {
+	role := roleOf(e.Version.IsRegular(), filepath.Base(e.Path))
+	if role != roleOrdinary {
+		return role, nil
+	}
+	f, err := openEntry(e)
+	if err != nil {
+		return nil, err
+	}
+	return classifyOpened(f, e.Path)
+}
+
+// classifyVertex classifies an ancestry vertex, a file the sessions walk saw as regular; its content is read only if
+// the opened file is regular (openRegular).
+//
+// Example: c, err := classifyVertex("/s/q/m.txt").
+func classifyVertex(path string) (fileClass, error) {
+	role := roleOf(true, filepath.Base(path))
+	if role != roleOrdinary {
+		return role, nil
+	}
+	f, _, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	return classifyOpened(f, path)
+}
+
+// classifyOpened classifies the opened regular file path by the bounded header decision (readHeader) and closes it:
+// its header when that names a session, else roleOrdinary. Uncertain reads and I/O errors are errors, never an
+// ordinary file.
+//
+// Example: c, err := classifyOpened(f, "/s/q/m.txt").
+func classifyOpened(
+	f *os.File,
 	path string,
-	regular bool,
-	want *fileVersion,
 ) (_ fileClass, _err error) {
-	role := roleOf(regular, filepath.Base(path))
-	if role != roleEligible {
-		return fileClass{role: role}, nil
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return fileClass{}, err
-	}
 	defer closeJoin(&_err, f)
-	if want != nil {
-		info, err := f.Stat()
-		if err != nil {
-			return fileClass{}, err
-		}
-		got, err := versionOf(path, info)
-		if err != nil {
-			return fileClass{}, err
-		}
-		if got != *want {
-			return fileClass{}, VersionChangedError{Path: path}
-		}
-	}
 	h, err := readHeader(f, path)
-	if err != nil {
-		return fileClass{}, err
+	switch {
+	case err != nil:
+		return nil, err
+	case h.ID == "":
+		return roleOrdinary, nil
+	default:
+		return h, nil
 	}
-	return fileClass{role: role, header: h}, nil
+}
+
+// openEntry opens e.Path for reading only while it is still e.Version, which also proves it regular. The open never
+// follows a final symlink and never blocks (openNoFollow); on a mismatch the descriptor is closed at once and the
+// result is the bare VersionChangedError, or the Close failure if closing failed.
+//
+// Example: f, err := openEntry(e); defer f.Close().
+func openEntry(e groupEntry) (*os.File, error) {
+	f, v, err := openNoFollow(e.Path)
+	if err != nil {
+		return nil, err
+	}
+	if v == e.Version {
+		return f, nil
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	return nil, VersionChangedError{Path: e.Path}
+}
+
+// openRegular opens path for reading when it is a regular file, for a read whose path has no recorded version (an
+// ancestry vertex, a clone or blob copy source), and returns the descriptor's version. Anything else is closed at
+// once and is a NonRegularError, or the Close failure if closing failed.
+//
+// Example: in, v, err := openRegular("/s/p/x.jsonl").
+func openRegular(path string) (*os.File, fileVersion, error) {
+	f, v, err := openNoFollow(path)
+	if err != nil {
+		return nil, fileVersion{}, err
+	}
+	if v.IsRegular() {
+		return f, v, nil
+	}
+	if err := f.Close(); err != nil {
+		return nil, fileVersion{}, err
+	}
+	return nil, fileVersion{}, NonRegularError{Path: path, Mode: v.Mode}
+}
+
+// openNoFollow opens path read-only without following a final symlink (ELOOP) and returns the descriptor's own
+// version, read by one fstat, so what is read is what is checked; nothing stats or reopens the path. O_NONBLOCK makes
+// the open itself return at once for a FIFO without a writer, which a blocking open would wait for (fifo(7)); it has
+// no effect on a regular file (open(2)), the only kind callers go on to read, and Go's os.OpenFile already puts the
+// descriptor into non-blocking mode for its poller. A failed fstat closes the descriptor, joining a Close failure.
+//
+// Example: f, v, err := openNoFollow("/s/p/x.jsonl").
+func openNoFollow(path string) (*os.File, fileVersion, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fileVersion{}, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		closeJoin(&err, f)
+		return nil, fileVersion{}, err
+	}
+	v, err := versionOf(path, info)
+	if err != nil {
+		closeJoin(&err, f)
+		return nil, fileVersion{}, err
+	}
+	return f, v, nil
 }
 
 // StatTypeError is a file whose stat result carries no syscall.Stat_t, so its version cannot be compared.
@@ -177,6 +270,35 @@ type StatTypeError struct {
 // Example: `stat "/s/p/x.jsonl": no syscall.Stat_t`.
 func (e StatTypeError) Error() string {
 	return "stat " + strconv.Quote(e.Path) + ": no syscall.Stat_t"
+}
+
+// NonRegularError is a path read as a regular file that is not one, such as a FIFO or device swapped in.
+//
+// Example: NonRegularError{Path: "/s/p/x.jsonl", Mode: syscall.S_IFIFO | 0o600}.
+type NonRegularError struct {
+	Path string
+	Mode uint32
+}
+
+// Error names the path and its mode in octal.
+//
+// Example: `"/s/p/x.jsonl" is not a regular file (mode 10600)`.
+func (e NonRegularError) Error() string {
+	return strconv.Quote(e.Path) + " is not a regular file (mode " + strconv.FormatUint(uint64(e.Mode), 8) + ")"
+}
+
+// UnknownClassError is a fileClass alternative a consumer does not handle, a programming error.
+//
+// Example: UnknownClassError{Path: "/s/p/x.jsonl"}.
+type UnknownClassError struct {
+	Path string
+}
+
+// Error names the path.
+//
+// Example: `unknown file class of "/s/p/x.jsonl"`.
+func (e UnknownClassError) Error() string {
+	return "unknown file class of " + strconv.Quote(e.Path)
 }
 
 // VersionChangedError is a file that is no longer the version a decision was taken on.

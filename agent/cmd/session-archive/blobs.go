@@ -94,31 +94,34 @@ func blobNameHash(name string) (BlobHash, bool) {
 	return BlobHash(m[1]), true
 }
 
-// blobRefs returns every blob hash referenced by the regular files at paths, streaming each file in fixed-size
-// chunks.
+// blobRefs returns every blob hash referenced by the regular files among entries, each read only while it is still
+// its observed version (openEntry) and streamed in fixed-size chunks. A changed file is a VersionChangedError.
 //
-// Example: refs, err := blobRefs([]string{"/s/p/x.jsonl", "/s/p/x/local/a.md"}).
-func blobRefs(paths []string) (map[BlobHash]struct{}, error) {
+// Example: refs, err := blobRefs(entries).
+func blobRefs(entries []groupEntry) (map[BlobHash]struct{}, error) {
 	refs := map[BlobHash]struct{}{}
-	for _, p := range paths {
-		if err := addFileBlobRefs(p, refs); err != nil {
+	for _, e := range entries {
+		if !e.Version.IsRegular() {
+			continue
+		}
+		if err := addFileBlobRefs(e, refs); err != nil {
 			return nil, err
 		}
 	}
 	return refs, nil
 }
 
-// addFileBlobRefs adds the blob hashes referenced in file path to refs.
+// addFileBlobRefs adds the blob hashes referenced in the observed file e to refs.
 //
 // The scan is chunked rather than line by line: any session file over the size limit is a target, and a file
 // without newlines must not be read into memory whole.
 //
-// Example: err := addFileBlobRefs("/s/p/x.jsonl", refs).
+// Example: err := addFileBlobRefs(e, refs).
 func addFileBlobRefs(
-	path string,
+	e groupEntry,
 	refs map[BlobHash]struct{},
 ) (_err error) {
-	f, err := os.Open(path)
+	f, err := openEntry(e)
 	if err != nil {
 		return err
 	}
@@ -208,16 +211,17 @@ func blobStoreNames(blobs string) (map[BlobHash][]string, error) {
 	return names, nil
 }
 
-// preserveBlobs makes the backup hold every blob that the files in paths reference, before those bytes leave the
-// sessions root, and returns how many blob names it preserved (or, in dry-run, would preserve). A referenced hash
-// absent from the blob store is a Warn; any other failure is returned and the caller must not move the files.
+// preserveBlobs makes the backup hold every blob that the observed files in entries reference, before those bytes
+// leave the sessions root, and returns how many blob names it preserved (or, in dry-run, would preserve). A
+// referenced hash absent from the blob store is a Warn; a file that is no longer its observed version is a
+// VersionChangedError; any failure is returned and the caller must not move the files.
 //
-// Example: n, err := a.preserveBlobs(ctx, g.Members).
+// Example: n, err := a.preserveBlobs(ctx, entries).
 func (a Archiver) preserveBlobs(
 	ctx context.Context,
-	paths []string,
+	entries []groupEntry,
 ) (int, error) {
-	refs, err := blobRefs(paths)
+	refs, err := blobRefs(entries)
 	if err != nil || len(refs) == 0 {
 		return 0, err
 	}

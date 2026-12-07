@@ -59,8 +59,9 @@ func (a Archiver) archiveUnusedGroup(
 	if !newestModTime(entries).Before(cutoff) {
 		return nil
 	}
-	n, err := a.preserveBlobs(ctx, regularPaths(entries))
-	if err != nil {
+	n, err := a.preserveBlobs(ctx, entries)
+	if why, err := asChanged(err); err != nil || why != "" {
+		logSkip(ctx, fmt.Sprint(g.Members), why)
 		return err
 	}
 	why, err := a.groupBlocker(ctx, g, entries)

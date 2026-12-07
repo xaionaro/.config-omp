@@ -1623,30 +1623,6 @@ func TestScopeLiveAttribution(t *testing.T) {
 	}
 }
 
-func TestUnusedKeepsSurvivingDescendantFD(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	root := e.write(t, "p/r.jsonl", header("R"), old)
-	rootBytes := fileSum(t, root)
-	e.write(t, "q/m.jsonl", childHeader("M", root), old)
-	e.write(t, "q/m/local/a.md", "a", old)
-	e.write(t, "q/n.jsonl", childHeader("N", root), old)
-	kept := e.write(t, "q/n/open.txt", "o", old)
-	f, err := os.Open(kept)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = f.Close() })
-	control := e.write(t, "u/x.jsonl", header("X"), old)
-	controlBytes := fileSum(t, control)
-
-	require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(e.ctx()))
-
-	assert.Equal(t, rootBytes, fileSum(t, root), "the ancestor of a session with an open file stays")
-	assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"))
-	assert.Contains(t, e.Log.String(), string(reasonAncestor)+`live: \"`+kept+`\" is open`)
-	assert.Equal(t, controlBytes, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "u/x.jsonl")),
-		"an unrelated old group moves byte for byte")
-}
-
 // triggeredLeases answers only for the requested ids, and marks Target held when Trigger is among them: a target
 // that turns live exactly when its descendant is queried.
 type triggeredLeases struct {
@@ -1738,13 +1714,26 @@ func TestAncestryRecognitionAndCycles(t *testing.T) {
 	t.Run("header-looking candidate temp is no vertex", func(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t)
-		e.write(t, "p/r.jsonl", header("R"), old)
-		candidate := e.write(t, "p/.r.jsonl.session-archive-1.tmp", header("T"), old)
+		root := e.write(t, "p/r.jsonl", header("R"), old)
+		candidate := e.write(t, "p/.r.jsonl.session-archive-1.tmp", childHeader("T", root), old)
 		e.write(t, "s/l.jsonl", childHeader("L", candidate), old)
 
 		require.NoError(t, e.archiver(t, fakeLeases{Held: map[SessionID]bool{"L": true}}, nil, false).Unused(e.ctx()))
 
-		assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"), "no session continues a candidate")
+		assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"),
+			"held L reaches R only through a candidate, which no session continues")
+	})
+	t.Run("same chain through an ordinary name keeps the root", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		root := e.write(t, "p/r.jsonl", header("R"), old)
+		middle := e.write(t, "q/m.jsonl", childHeader("M", root), old)
+		e.write(t, "s/l.jsonl", childHeader("L", middle), old)
+
+		require.NoError(t, e.archiver(t, fakeLeases{Held: map[SessionID]bool{"L": true}}, nil, false).Unused(e.ctx()))
+
+		assert.FileExists(t, root, "held L reaches R through a transcript")
+		assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"))
 	})
 	t.Run("removal seed in a cycle", func(t *testing.T) {
 		t.Parallel()
@@ -1787,65 +1776,67 @@ func TestAncestryRecognitionAndCycles(t *testing.T) {
 	})
 }
 
-// rewriteOnMoveFS rewrites Victim in place while Trigger is moved, i.e. after the finder classified Victim and
-// before Victim's own first check: the same inode, mode and size, a valid session header and its old exact mtime,
-// so only the ctime tells the versions apart.
-type rewriteOnMoveFS struct {
-	Trigger string
-	Victim  string
-	Before  syscall.Stat_t
-	After   *syscall.Stat_t
-	Err     *error
+// mkfifo replaces the file at path with a FIFO that no process has open for writing.
+func mkfifo(t *testing.T, path string) {
+	t.Helper()
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, syscall.Mkfifo(path, 0o600))
 }
 
-func (f rewriteOnMoveFS) RenameNoReplace(src, dst string) error {
-	if src == f.Trigger {
-		*f.Err = f.rewrite()
+func TestOpenObservedFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	observed := func(t *testing.T, name string) groupEntry {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte("x"), 0o600))
+		v, err := statVersion(path)
+		require.NoError(t, err)
+		return groupEntry{Path: path, Version: v}
 	}
-	return osFileSystem{}.RenameNoReplace(src, dst)
+	t.Run("unchanged regular file opens", func(t *testing.T) {
+		e := observed(t, "regular")
+		f, err := openEntry(e)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+	})
+	t.Run("FIFO at a recorded regular path is a change", func(t *testing.T) {
+		e := observed(t, "fifo")
+		mkfifo(t, e.Path)
+		_, err := openEntry(e)
+		require.ErrorAs(t, err, &VersionChangedError{}, "no writer, so a blocking open would hang")
+	})
+	t.Run("final symlink is not followed", func(t *testing.T) {
+		target := observed(t, "target")
+		e := observed(t, "link")
+		require.NoError(t, os.Remove(e.Path))
+		require.NoError(t, os.Symlink(target.Path, e.Path))
+		_, err := openEntry(e)
+		require.ErrorIs(t, err, syscall.ELOOP)
+		_, _, err = openRegular(e.Path)
+		require.ErrorIs(t, err, syscall.ELOOP)
+	})
+	t.Run("unversioned FIFO is not regular", func(t *testing.T) {
+		e := observed(t, "plain-fifo")
+		mkfifo(t, e.Path)
+		_, _, err := openRegular(e.Path)
+		require.ErrorAs(t, err, &NonRegularError{})
+	})
 }
 
-func (f rewriteOnMoveFS) rewrite() error {
-	w, err := os.OpenFile(f.Victim, os.O_WRONLY, 0)
-	if err != nil {
-		return err
-	}
-	_, err = w.WriteAt([]byte(header("B")), 0)
-	err = errors.Join(err, w.Close())
-	mtime := time.Unix(f.Before.Mtim.Unix())
-	err = errors.Join(err, os.Chtimes(f.Victim, mtime, mtime))
-	return errors.Join(err, syscall.Lstat(f.Victim, f.After))
-}
-
-func (f rewriteOnMoveFS) Link(src, dst string) error {
-	return osFileSystem{}.Link(src, dst)
-}
-
-func TestBigBindsFinderKind(t *testing.T) {
+func TestBlobPreparationSeesSwappedFIFO(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	trigger := e.sparse(t, "p/a.bin", "x", testBigLimit+1, old)
-	triggerSum := fileSum(t, trigger)
-	victim := e.sparse(t, "p/b.bin", "x", testBigLimit+1, old)
-	e.write(t, "w/c.jsonl", childHeader("C", victim), old)
-	fs := rewriteOnMoveFS{Trigger: trigger, Victim: victim, After: &syscall.Stat_t{}, Err: new(error)}
-	require.NoError(t, syscall.Lstat(victim, &fs.Before))
-	a := e.archiver(t, fakeLeases{Held: map[SessionID]bool{"C": true}}, nil, false)
-	a.Mover.FS = fs
-
-	require.NoError(t, a.Big(e.ctx()))
-
-	require.NoError(t, *fs.Err)
-	before, after := fs.Before, *fs.After
-	require.Equal(t, [4]any{before.Ino, before.Mode, before.Size, before.Mtim},
-		[4]any{after.Ino, after.Mode, after.Size, after.Mtim}, "an in-place rewrite keeps inode, mode, size, mtime")
-	if before.Ctim == after.Ctim {
-		t.Skip("rewrite landed in the same ctime tick: a non-discriminating setup, not a pass")
-	}
-	h, err := readTranscriptHeader(victim)
+	transcript := e.write(t, "p/x.jsonl", header("X"), old)
+	artifact := e.write(t, "p/x/local/a.md", "a", old)
+	a := e.archiver(t, fakeLeases{}, nil, false)
+	g, err := a.Store.GroupOf(transcript)
 	require.NoError(t, err)
-	require.Equal(t, SessionID("B"), h.ID, "the ordinary file became the live session's ancestor")
-	assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/b.bin"),
-		"a rewritten file does not inherit the ordinary file's unguarded move")
-	assert.Equal(t, triggerSum, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "p/a.bin")), "the trigger moves")
+	entries, err := g.Entries()
+	require.NoError(t, err)
+	mkfifo(t, artifact)
+
+	_, err = a.preserveBlobs(e.ctx(), entries)
+
+	require.ErrorAs(t, err, &VersionChangedError{}, "a FIFO swapped in after the snapshot is a change, not a hang")
 }

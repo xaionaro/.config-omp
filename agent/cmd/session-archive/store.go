@@ -438,8 +438,8 @@ func compareGroups(
 	return strings.Compare(a.Key.Name, b.Key.Name)
 }
 
-// groupEntry is one file or directory inside a group with the version observed for it, as collected once for all
-// per-group checks.
+// groupEntry is one observed file or directory with the version observed for it: an entry of a group, collected
+// once for all per-group checks, or the file `big` found. Every content read goes through it (openEntry).
 //
 // Example: groupEntry{Path: "/s/p/x/Worker.jsonl", Version: v}.
 type groupEntry struct {
@@ -504,22 +504,9 @@ func newestModTime(entries []groupEntry) time.Time {
 	return newest
 }
 
-// regularPaths returns the paths of the regular files among entries.
-//
-// Example: n, err := a.preserveBlobs(ctx, regularPaths(entries)).
-func regularPaths(entries []groupEntry) []string {
-	var paths []string
-	for _, e := range entries {
-		if e.Version.IsRegular() {
-			paths = append(paths, e.Path)
-		}
-	}
-	return paths
-}
-
 // groupScope returns the liveness scope of a group's entries (every transcript ID, nested subagents included, and
 // every path) and the transcript paths among them, which moving the group removes. Each regular file is classified
-// (classifyFile) as the version its entry recorded; a changed file is a VersionChangedError.
+// (classifyEntry) as the version its entry recorded; a changed file is a VersionChangedError.
 //
 // Example: scope, transcripts, err := groupScope(entries).
 func groupScope(entries []groupEntry) (liveScope, []string, error) {
@@ -527,7 +514,7 @@ func groupScope(entries []groupEntry) (liveScope, []string, error) {
 	var transcripts []string
 	for _, e := range entries {
 		scope.Paths = append(scope.Paths, e.Path)
-		c, err := classifyFile(e.Path, e.Version.IsRegular(), &e.Version)
+		c, err := classifyEntry(e)
 		if err != nil {
 			return liveScope{}, nil, err
 		}
@@ -537,34 +524,6 @@ func groupScope(entries []groupEntry) (liveScope, []string, error) {
 		}
 	}
 	return scope, transcripts, nil
-}
-
-// pathCollector is the descendant open-descriptor scope's WalkDir visitor: it records every path, skipping only an
-// entry proven gone.
-//
-// Example: filepath.WalkDir(member, c.visit).
-type pathCollector struct {
-	paths []string
-}
-
-// visit records path; an entry that vanished (fs.ErrNotExist) is skipped and the walk goes on, any other failure
-// ends it.
-//
-// Example: filepath.WalkDir(member, c.visit).
-func (c *pathCollector) visit(
-	path string,
-	_ fs.DirEntry,
-	err error,
-) error {
-	switch {
-	case err == nil:
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	default:
-		return err
-	}
-	c.paths = append(c.paths, path)
-	return nil
 }
 
 // SessionID is an omp session id as written in a transcript header and used by the session lease.
@@ -656,7 +615,7 @@ func (r headerRecord) isSessionHeader() bool {
 // record is still a possible JSON object at the end of what was read, or fewer than headerRecordLimit records were
 // read and the file may go on. A JSON syntax or type error in a complete record, or a leading record that can no
 // longer be a JSON object, is a normal non-transcript result. Still undecided at headerMaxPrefix is a
-// HeaderUncertainError; any other error is returned. Production code reaches it only through classifyFile.
+// HeaderUncertainError; any other error is returned. Production code reaches it only through classifyOpened.
 //
 // Example: h, err := readHeader(f, ".../x.jsonl"); h.ID == "" means not a transcript.
 func readHeader(

@@ -83,7 +83,7 @@ func (c *ancestryCollector) visit(
 	if !d.Type().IsRegular() {
 		return nil
 	}
-	class, err := classifyFile(path, true, nil)
+	class, err := classifyVertex(path)
 	switch {
 	case err == nil:
 	case errors.Is(err, fs.ErrNotExist):
@@ -275,17 +275,17 @@ func (a Archiver) descendantScope(removed []string) (liveScope, error) {
 	return scope, nil
 }
 
-// reachedGroupPaths opens project once, reads it in bounded batches in directory order, and returns every path at or
-// below each entry whose group is in keys; nothing is sorted and unselected entries are never joined or walked. A
-// project that vanished has no paths; an entry that vanished is skipped while its siblings are kept. Any other
-// failure is an AncestryError naming the project or entry, never a clear scope.
+// reachedGroupPaths opens project once as a directory (O_DIRECTORY, so nothing else can be opened in its place),
+// reads it in bounded batches in directory order (scanProject), and returns every path at or below each entry whose
+// group is in keys. A project that vanished has no paths. Every other failure, a failed Close included, is an
+// AncestryError naming the project or entry, joined with any earlier one, never a clear scope.
 //
 // Example: paths, err := reachedGroupPaths("/s/q", keys).
 func reachedGroupPaths(
 	project string,
 	keys map[GroupKey]struct{},
-) (_ []string, _err error) {
-	dir, err := os.Open(project)
+) ([]string, error) {
+	dir, err := os.OpenFile(project, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	switch {
 	case err == nil:
 	case errors.Is(err, fs.ErrNotExist):
@@ -293,25 +293,53 @@ func reachedGroupPaths(
 	default:
 		return nil, AncestryError{Step: ancestryScopeStep, Path: project, Err: err}
 	}
-	defer func() {
-		if err := dir.Close(); err != nil && _err == nil {
-			_err = AncestryError{Step: ancestryScopeStep, Path: project, Err: err}
-		}
-	}()
+	paths, err := scanProject(dir, project, keys)
+	if closeErr := dir.Close(); closeErr != nil {
+		err = errors.Join(err, AncestryError{Step: ancestryScopeStep, Path: project, Err: closeErr})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+// scanProject reads the open project dir in bounded batches in directory order and collects the selected entries'
+// paths; nothing is sorted and unselected entries are never joined or walked. Each batch is processed even when its
+// read also failed, and both failures are returned.
+//
+// Example: paths, err := scanProject(dir, "/s/q", keys).
+func scanProject(
+	dir *os.File,
+	project string,
+	keys map[GroupKey]struct{},
+) ([]string, error) {
 	var c pathCollector
 	for {
 		batch, readErr := dir.ReadDir(projectReadBatch)
-		if err := c.addSelected(project, batch, keys); err != nil {
-			return nil, err
-		}
+		collectErr := c.addSelected(project, batch, keys)
+		eof := false
 		switch {
 		case readErr == nil:
 		case errors.Is(readErr, io.EOF):
-			return c.paths, nil
+			eof = true
 		default:
-			return nil, AncestryError{Step: ancestryScopeStep, Path: project, Err: readErr}
+			return nil, errors.Join(collectErr, AncestryError{Step: ancestryScopeStep, Path: project, Err: readErr})
+		}
+		if collectErr != nil {
+			return nil, collectErr
+		}
+		if eof {
+			return c.paths, nil
 		}
 	}
+}
+
+// pathCollector is the descendant open-descriptor scope's WalkDir visitor: it records every path, skipping only an
+// entry proven gone.
+//
+// Example: filepath.WalkDir(member, c.visit).
+type pathCollector struct {
+	paths []string
 }
 
 // addSelected walks, once each, the entries of batch whose group is in keys.
@@ -332,6 +360,26 @@ func (c *pathCollector) addSelected(
 			return AncestryError{Step: ancestryScopeStep, Path: root, Err: err}
 		}
 	}
+	return nil
+}
+
+// visit records path; an entry that vanished (fs.ErrNotExist) is skipped and the walk goes on, any other failure
+// ends it.
+//
+// Example: filepath.WalkDir(member, c.visit).
+func (c *pathCollector) visit(
+	path string,
+	_ fs.DirEntry,
+	err error,
+) error {
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	default:
+		return err
+	}
+	c.paths = append(c.paths, path)
 	return nil
 }
 

@@ -376,44 +376,41 @@ func (m Mover) copyBlob(
 }
 
 // copyFile copies regular file src into the open, empty file out, gives out src's permission bits and mtime, fsyncs
-// it, checks the copied size against src and returns the copy's sha256. The caller closes out.
+// it, checks the copied size against src and returns the copy's sha256. The caller closes out. src is opened without
+// following a final symlink or blocking (openRegular), and its size and mtime come from that descriptor.
 //
 // Example: sum, err := copyFile("/root/.omp/agent/blobs/<h>", tmp).
 func copyFile(
 	src string,
 	out *os.File,
 ) (_ BlobHash, _err error) {
-	in, err := os.Open(src)
+	in, v, err := openRegular(src)
 	if err != nil {
 		return "", err
 	}
 	defer closeJoin(&_err, in)
-	info, err := in.Stat()
-	if err != nil {
-		return "", err
-	}
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(out, h), in)
 	if err != nil {
 		return "", err
 	}
-	if n != info.Size() {
-		return "", ShortCopyError{Src: src, Copied: n, Want: info.Size()}
+	if n != v.Size {
+		return "", ShortCopyError{Src: src, Copied: n, Want: v.Size}
 	}
-	if err := out.Chmod(info.Mode().Perm()); err != nil {
+	if err := out.Chmod(fs.FileMode(v.Mode).Perm()); err != nil {
 		return "", err
 	}
 	if err := out.Sync(); err != nil {
 		return "", err
 	}
-	return BlobHash(hex.EncodeToString(h.Sum(nil))), os.Chtimes(out.Name(), time.Time{}, info.ModTime())
+	return BlobHash(hex.EncodeToString(h.Sum(nil))), os.Chtimes(out.Name(), time.Time{}, v.ModTime())
 }
 
-// syncDir fsyncs directory dir so renames and links in it are durable.
+// syncDir fsyncs directory dir so renames and links in it are durable; O_DIRECTORY refuses anything else.
 //
 // Example: err := syncDir(filepath.Dir(path)) after rename(tmp, path).
 func syncDir(dir string) (_err error) {
-	d, err := os.Open(dir)
+	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}
