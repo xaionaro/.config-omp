@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -299,7 +300,11 @@ func TestVerifierRefusesAModifiedPinnedStock(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	stock := filepath.Join(dir, "omp")
-	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+	// Written under ForkLock, so no parallel test's fork inherits the write descriptor (ETXTBSY at exec).
+	syscall.ForkLock.RLock()
+	err := os.WriteFile(stock, []byte("#!/bin/sh\nexit 1\n"), 0o700)
+	syscall.ForkLock.RUnlock()
+	require.NoError(t, err)
 	build, err := stockbuild.Select(stock)
 	require.NoError(t, err)
 	defer build.Close()
