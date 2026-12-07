@@ -20,10 +20,9 @@
 //
 // # Runbook
 //
-// Build (rebuild after any change here or in the sibling modules ../go.work lists; the timer runs this binary;
-// GOFLAGS is cleared because workspace mode refuses -mod=mod):
+// Build and install (after any change here or in the sibling modules ../go.work lists; the timer runs this binary):
 //
-//	cd ~/.omp/agent/cmd/session-archive && GOFLAGS= go build -o ~/.local/bin/session-archive .
+//	~/.omp/agent/cmd/install.sh
 //
 // Install:
 //

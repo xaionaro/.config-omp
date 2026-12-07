@@ -33,7 +33,10 @@ func wrapperBinary(t *testing.T) string {
 			return
 		}
 		wrapperBuild.path = filepath.Join(dir, "omp-hosted")
-		if out, err := exec.Command("go", "build", "-o", wrapperBuild.path, ".").CombinedOutput(); err != nil {
+		build := exec.Command("go", "build", "-o", wrapperBuild.path, ".")
+		// Workspace mode refuses a user-wide -mod=mod, as install.sh does.
+		build.Env = append(os.Environ(), "GOFLAGS=")
+		if out, err := build.CombinedOutput(); err != nil {
 			wrapperBuild.err = errorString(string(out))
 		}
 	})

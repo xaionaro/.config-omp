@@ -12,10 +12,9 @@
 //	omp-hosted run [omp arguments...]
 //	omp-hosted -h
 //
-// Build (rebuild after any change here or in the sibling modules ../go.work lists; GOFLAGS is cleared because
-// workspace mode refuses -mod=mod):
+// Build and install (after any change here or in the sibling modules ../go.work lists):
 //
-//	cd ~/.omp/agent/cmd/omp-hosted && GOFLAGS= go build -o ~/.local/bin/omp-hosted .
+//	~/.omp/agent/cmd/install.sh
 //
 // Enroll (opt-in, per shell):
 //
@@ -59,9 +58,9 @@ const (
 		"  runs an interactive omp session and keeps its journal bounded near 100 MiB at quiet points, reporting an " +
 		"unmet bound when it cannot; other omp invocations pass through\n" +
 		"known limits:\n" +
-		"  - stock command words are matched against a table pinned to omp v19.4.8; a command word or alias missing " +
-		"from it (for example `omp wt list`) is hosted as a start, with --session-dir and -e appended\n" +
-		"  - `omp -- <word>` is treated as a start, not as stock's command <word>\n" +
+		"  - stock command words and aliases are matched against stock v19.4.8's command registry; a command or alias " +
+		"a later release adds is hosted as a start, with --session-dir and -e appended, until the table is updated\n" +
+		"  - `omp -- ...` runs stock unhosted, its journal not bounded\n" +
 		"  - to run stock omp directly, bypassing this launcher: command omp ..."
 
 	// exitUsage is the status of a wrong command line.

@@ -31,18 +31,70 @@ var booleanOptions = map[string]struct{}{
 	"--no-lsp": {}, "--hide-thinking": {},
 }
 
-// stockCommands are the stock subcommands; a first positional naming one runs that command, never a session.
+// stockCommands are stock v19.4.8's registered top-level commands and aliases (packages/coding-agent/src/
+// cli-commands.ts, `commands`), without `launch`; a first positional naming one runs that command, never a
+// session, behind any leading flags, as stock's resolveCliArgv dispatches it.
 //
-// Example: omp update.
+// Example: omp wt list.
 var stockCommands = map[string]struct{}{
-	"acp": {}, "agents": {}, "anonymize": {}, "auth": {}, "auth-broker": {}, "auth-gateway": {}, "bash": {},
-	"bench": {}, "browser-relay": {}, "cleanse": {}, "clip": {}, "collab": {}, "commit": {}, "completions": {},
-	"compress": {}, "config": {}, "debug": {}, "dry-balance": {}, "find": {}, "gallery": {}, "gc": {}, "git": {},
-	"grep": {}, "grievances": {}, "if-bench": {}, "images": {}, "install": {}, "join": {}, "login": {}, "models": {},
-	"mv": {}, "play": {}, "plugin": {}, "predict": {}, "ps": {}, "read": {}, "render": {}, "say": {}, "search": {},
-	"secrets": {}, "session": {}, "setup": {}, "sh": {}, "share": {}, "shell": {}, "size-bench": {}, "skill": {},
-	"ssh": {}, "stats": {}, "stream": {}, "tiny-models": {}, "token": {}, "toks": {}, "ttsr": {}, "update": {},
-	"usage": {}, "wm-bench": {}, "worktree": {}, "zsh": {},
+	"__complete": {}, "acp": {}, "agents": {}, "anonymize": {}, "auth": {}, "auth-broker": {}, "auth-gateway": {},
+	"bash": {}, "bench": {}, "browser-relay": {}, "cleanse": {}, "clip": {}, "collab": {}, "commit": {},
+	"completions": {}, "compress": {}, "config": {}, "debug": {}, "dry-balance": {}, "find": {}, "gallery": {},
+	"gc": {}, "git": {}, "grep": {}, "grievances": {}, "if-bench": {}, "images": {}, "img": {}, "install": {},
+	"join": {}, "login": {}, "models": {}, "mv": {}, "play": {}, "plugin": {}, "plugins": {}, "predict": {},
+	"ps": {}, "q": {}, "read": {}, "render": {}, "say": {}, "search": {}, "secrets": {}, "session": {}, "setup": {},
+	"sh": {}, "share": {}, "shell": {}, "size-bench": {}, "skill": {}, "skills": {}, "ssh": {}, "stats": {},
+	"stream": {}, "tiny-models": {}, "token": {}, "toks": {}, "ttsr": {}, "update": {}, "usage": {},
+	"web-search": {}, "wm-bench": {}, "worktree": {}, "wt": {}, "zsh": {},
+}
+
+// launchCommand is stock's explicit session command; a hosted start may begin with it.
+//
+// Example: omp --model opus launch wt list sends "wt list" as the prompt.
+const launchCommand = "launch"
+
+// helpCommand is stock's informational `help` spelling, passed through like --help.
+//
+// Example: omp help.
+const helpCommand = "help"
+
+// reservedWords are stock's management verbs that are not commands (cli-commands.ts, RESERVED_TOP_LEVEL_WORDS);
+// stock refuses them with a hint when reservedTopLevelWord holds.
+//
+// Example: omp marketplace.
+var reservedWords = map[string]struct{}{
+	"extensions": {}, "list": {}, "remove": {}, "uninstall": {}, "marketplace": {}, "discover": {}, "upgrade": {},
+	"enable": {}, "disable": {},
+}
+
+// marketplaceActions are the second words that make `marketplace` a refused management call
+// (cli-commands.ts, MARKETPLACE_SUBCOMMANDS).
+//
+// Example: omp marketplace add x.
+var marketplaceActions = map[string]struct{}{"add": {}, "remove": {}, "rm": {}, "update": {}, "list": {}}
+
+// reservedTopLevelWord is stock's reservedTopLevelWordMessage predicate: a reserved verb as the very first argument
+// alone, `marketplace` with a marketplace action, or a later non-flag argument holding `@` (a plugin id); a
+// genuine prompt beginning with such a word (`list all my files`) is not reserved.
+//
+// Example: reservedTopLevelWord([]string{"uninstall", "foo@bar"}) is true.
+func reservedTopLevelWord(args []string) bool {
+	first := args[0]
+	if _, ok := reservedWords[first]; !ok {
+		return false
+	}
+	if len(args) == 1 {
+		return true
+	}
+	if _, ok := marketplaceActions[args[1]]; ok && first == "marketplace" {
+		return true
+	}
+	for _, arg := range args[1:] {
+		if !strings.HasPrefix(arg, "-") && strings.Contains(arg, "@") {
+			return true
+		}
+	}
+	return false
 }
 
 // excludingEnv are environment variables that select a profile or an explicit store: their presence passes the
@@ -88,13 +140,23 @@ func Enroll(
 			return Enrollment{}, name + " is set", false
 		}
 	}
+	if len(args) > 0 && (args[0] == helpCommand || reservedTopLevelWord(args)) {
+		return Enrollment{}, "", false
+	}
 	var e Enrollment
 	oneShot, positional := false, false
 	for i := 0; i < len(args); i++ {
 		word := args[i]
 		if !strings.HasPrefix(word, "-") {
-			if _, command := stockCommands[word]; command && !positional {
-				return Enrollment{}, "", false
+			if !positional {
+				if _, command := stockCommands[word]; command {
+					return Enrollment{}, "", false
+				}
+				if word == launchCommand {
+					// stock's explicit launch: every later word is the prompt, even a command name.
+					positional = true
+					continue
+				}
 			}
 			positional = true
 			continue
