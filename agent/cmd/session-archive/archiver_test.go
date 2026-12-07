@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"omp.local/unmetrecord"
 )
 
 // testNow is the fixed reference time of every test run.
@@ -2088,4 +2090,79 @@ func TestHostedDirNeedsNoColdStore(t *testing.T) {
 
 	require.NoError(t, err, "first use needs no existing sessions root or backup")
 	assert.Equal(t, filepath.Join(agent, hostedSessionsDirName, "--home-u-proj--")+"\n", out.String())
+}
+
+// unmetEpisode writes an outstanding unmet-bound episode for path at version v into dir.
+func unmetEpisode(
+	t *testing.T,
+	dir string,
+	path string,
+	v unmetrecord.Version,
+) unmetrecord.Record {
+	t.Helper()
+	h, err := readTranscriptHeader(path)
+	require.NoError(t, err)
+	r := unmetrecord.Record{
+		Identity: unmetrecord.Identity{Generation: 1, Journal: path, SessionID: string(h.ID), Version: v},
+		State:    unmetrecord.Outstanding, Since: testNow.UTC(), Reason: "busy", Continuation: "failed",
+	}
+	require.NoError(t, unmetrecord.Update(dir, path, func(*unmetrecord.Record) *unmetrecord.Record { return &r }))
+	return r
+}
+
+// unmetRead returns path's record in dir.
+func unmetRead(
+	t *testing.T,
+	dir string,
+	path string,
+) unmetrecord.Record {
+	t.Helper()
+	data, err := os.ReadFile(unmetrecord.Path(dir, path))
+	require.NoError(t, err)
+	var r unmetrecord.Record
+	require.NoError(t, json.Unmarshal(data, &r))
+	return r
+}
+
+func TestColdArchivalReconcilesOnlyItsExactEpisode(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		stale    bool
+		dryRun   bool
+		resolved bool
+	}{
+		"exact version":     {resolved: true},
+		"different version": {stale: true},
+		"dry run":           {dryRun: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			path := writeBigJournal(t, e, "p/big.jsonl", "")
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			version := unmetrecord.VersionOf(info) // as the host records it
+			if tc.stale {
+				version.Size--
+			}
+			unmet := t.TempDir()
+			before := unmetEpisode(t, unmet, path, version)
+			a := e.archiver(t, fakeLeases{}, nil, tc.dryRun)
+			a.UnmetDir = unmet
+
+			require.NoError(t, a.Big(e.ctx()))
+
+			got := unmetRead(t, unmet, path)
+			if !tc.resolved {
+				assert.Equal(t, before, got, "an archival of another version, or none, leaves the episode untouched")
+				return
+			}
+			assert.Equal(t, unmetrecord.Resolved, got.State)
+			assert.Equal(t, unmetrecord.KindRestart, got.Kind)
+			assert.Contains(t, []string{coldMoved, coldReplaced}, got.Archive)
+			assert.NotEmpty(t, got.Location, "the original's location is recorded")
+			assert.True(t, before.Since.Equal(got.Since), "sinceUTC survives")
+			assert.Equal(t, "failed", got.Continuation, "an independent continuation result survives")
+		})
+	}
 }

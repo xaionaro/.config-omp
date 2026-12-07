@@ -71,6 +71,7 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	logrusimpl "github.com/facebookincubator/go-belt/tool/logger/implementation/logrus"
+	"omp.local/unmetrecord"
 )
 
 const (
@@ -334,7 +335,13 @@ func runArchiveDuty(
 	if err != nil {
 		return err
 	}
-	return newArchiver(store, ompBinary, dryRun, minAge).Run(ctx, cmd)
+	unmetDir, err := unmetrecord.Dir()
+	if err != nil {
+		return err
+	}
+	a := newArchiver(store, ompBinary, dryRun, minAge)
+	a.UnmetDir = unmetDir
+	return a.Run(ctx, cmd)
 }
 
 // runPlace waits a bounded time for the run lock (contention is a failure: the launcher waits on this result),

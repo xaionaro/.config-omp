@@ -15,6 +15,7 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	"github.com/fsnotify/fsnotify"
+	"omp.local/unmetrecord"
 )
 
 // Maintenance of one hosted session, as one state machine on one goroutine: the current generation runs with
@@ -58,7 +59,7 @@ const (
 type PlaceOutcome int
 
 const (
-	// PlaceFailed is a placement that failed; the original is in place.
+	// PlaceFailed is a placement that failed; whether the original is unchanged is not known.
 	//
 	// Example: the verifier could not start omp.
 	PlaceFailed PlaceOutcome = iota
@@ -75,6 +76,20 @@ const (
 	// Example: {"outcome":"conflict"}.
 	PlaceConflict
 )
+
+// placeOutcomeNames are the outcomes' wire names, as session-archive names them.
+//
+// Example: placeOutcomeNames[PlacePlaced] is "placed".
+var placeOutcomeNames = map[PlaceOutcome]string{
+	PlaceFailed: "failed", PlacePlaced: "placed", PlaceNotCompactable: "not_compactable", PlaceConflict: "conflict",
+}
+
+// String returns o's wire name.
+//
+// Example: PlacePlaced.String() is "placed".
+func (o PlaceOutcome) String() string {
+	return placeOutcomeNames[o]
+}
 
 // PlaceReport is the JSON line `session-archive place` prints.
 //
@@ -146,8 +161,9 @@ type session struct {
 	// journal and id are what the generation's extension last reported it writes.
 	journal string
 	id      string
-	// file is the journal's identity when its size was last read; a cut needs the same file at decision time.
-	file fileIdentity
+	// version is the journal's version when its size was last read; a cut needs the same file at decision time,
+	// and an unmet-bound record carries it for the cold owner.
+	version unmetrecord.Version
 	// oversize reports a journal above maintenanceSize in this episode.
 	oversize bool
 	trigger  SizeTrigger
@@ -390,10 +406,10 @@ func (m Maintainer) evaluate(
 	if err != nil {
 		return
 	}
-	s.size, s.file = info.Size(), identityOf(info)
+	s.size, s.version = info.Size(), unmetrecord.VersionOf(info)
 	s.trigger = TriggerFor(s.size)
-	if s.record != nil && s.record.CurrentSize != s.size {
-		if err := s.record.Grow(m.UnmetDir, s.size); err != nil {
+	if s.record != nil && s.record.Identity.Version != s.version {
+		if err := s.record.Grow(m.UnmetDir, s.version); err != nil {
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 		}
 	}
@@ -607,7 +623,8 @@ func ceilingHolds(s *session) bool {
 	if err != nil {
 		return false
 	}
-	return identityOf(info) == s.file && TriggerFor(info.Size()) == TriggerCeiling
+	now := identityOf(info)
+	return now.Dev == s.version.Dev && now.Ino == s.version.Ino && TriggerFor(info.Size()) == TriggerCeiling
 }
 
 // forcedCut takes the ceiling's busy cut: under seal it confirms the fresh known target and re-reads the journal,
@@ -661,6 +678,12 @@ func (m Maintainer) finishHandoff(
 		logger.Warnf(ctx, "omp-hosted: closing the pty: %v", err)
 	}
 	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID}
+	if info, err := os.Stat(s.journal); err == nil {
+		id.Version = unmetrecord.VersionOf(info)
+		if s.record != nil {
+			s.record.Identity.Version = id.Version
+		}
+	}
 	outcome, report, err := m.place(ctx, s.journal)
 	notice := ""
 	switch outcome {

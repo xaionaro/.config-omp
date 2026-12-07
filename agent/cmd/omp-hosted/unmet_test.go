@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"omp.local/unmetrecord"
 )
 
 // readUnmet reads the status record at path.
@@ -27,7 +29,7 @@ func TestUnmetBoundLifecycle(t *testing.T) {
 	since := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	id := JournalIdentity{Generation: 2, Journal: "/h/p/x.jsonl", SessionID: "S", GoalID: "G"}
 
-	u, err := EnterUnmetBound(dir, id, since, 150<<20, id.waitReason())
+	u, err := EnterUnmetBound(dir, id, since, 150<<20, waitReason(id))
 	require.NoError(t, err)
 	path := u.Path(dir)
 	got := readUnmet(t, path)
@@ -35,7 +37,7 @@ func TestUnmetBoundLifecycle(t *testing.T) {
 	assert.Equal(t, int64(150<<20), got.EntrySize)
 	assert.Equal(t, since, got.Since)
 
-	require.NoError(t, u.Grow(dir, 160<<20))
+	require.NoError(t, u.Grow(dir, unmetrecord.Version{Size: 160 << 20}))
 	assert.Equal(t, int64(160<<20), readUnmet(t, path).CurrentSize)
 
 	for name, outcome := range map[string]Resolution{
@@ -49,7 +51,7 @@ func TestUnmetBoundLifecycle(t *testing.T) {
 		require.NoError(t, u.Resolve(dir, outcome), name)
 		got := readUnmet(t, path)
 		assert.Equal(t, UnmetOutstanding, got.State, "%s keeps the bound outstanding", name)
-		assert.Equal(t, outcome.Archive, got.Archive, "%s records the archive outcome", name)
+		assert.Equal(t, outcome.Archive.String(), got.Archive, "%s records the archive outcome", name)
 		assert.Equal(t, since, got.Since, "%s keeps the original sinceUTC", name)
 	}
 
@@ -61,9 +63,10 @@ func TestUnmetBoundLifecycle(t *testing.T) {
 
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
-	require.Len(t, entries, 1, "records are written atomically, no temp left")
-	assert.Equal(t, filepath.Base(path), entries[0].Name())
-	other := &UnmetBound{Identity: JournalIdentity{Journal: "/h/q/x.jsonl"}}
+	for _, e := range entries {
+		assert.False(t, strings.HasPrefix(e.Name(), "."+filepath.Base(path)), "records are written atomically, no temp left")
+	}
+	other := &UnmetBound{Record: unmetrecord.Record{Identity: JournalIdentity{Journal: "/h/q/x.jsonl"}}}
 	assert.NotEqual(t, path, other.Path(dir), "equal base names in different stores keep separate records")
 }
 
@@ -113,4 +116,23 @@ func TestGoalResumeDurable(t *testing.T) {
 	ok, err = GoalResumeDurable(journal, offset, "G")
 	require.NoError(t, err)
 	assert.True(t, ok, "the successor's new active record of the same goal confirms it")
+}
+
+func TestHostNeverOverwritesAColdResolution(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	v := unmetrecord.Version{Dev: 1, Ino: 2, Size: 150 << 20, ModNs: 3}
+	u, err := EnterUnmetBound(dir, JournalIdentity{Generation: 1, Journal: "/h/p/x.jsonl", SessionID: "S", Version: v},
+		time.Now().UTC(), v.Size, "busy")
+	require.NoError(t, err)
+	changed, err := unmetrecord.Reconcile(dir, unmetrecord.ColdOutcome{Journal: "/h/p/x.jsonl", SessionID: "S",
+		Version: v, Archive: "cold-moved", Location: "/b/x"}, maintenanceSize)
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	require.NoError(t, u.Grow(dir, unmetrecord.Version{Dev: 1, Ino: 2, Size: 151 << 20, ModNs: 4}))
+
+	got := readUnmet(t, u.Path(dir))
+	assert.Equal(t, UnmetResolved, got.State, "a stale host update must not reopen what the cold owner resolved")
+	assert.Equal(t, "cold-moved", got.Archive)
 }

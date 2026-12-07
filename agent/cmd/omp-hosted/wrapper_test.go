@@ -136,3 +136,45 @@ func TestWrapperPassThroughNeedsNoArchiver(t *testing.T) {
 		})
 	}
 }
+
+func TestWrapperHostsAnUnknownCommandWordUnchanged(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	record := filepath.Join(dir, "argv")
+	stock := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > " + record + "\nexit 7\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "omp"), []byte(stock), 0o700))
+	store := filepath.Join(dir, "store")
+	archive := "#!/bin/sh\necho " + store + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "session-archive"), []byte(archive), 0o700))
+	args := []string{"--model", "m", "newcmd", "x"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, wrapperBinary(t), append([]string{"run"}, args...)...)
+	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "HOME=" + t.TempDir(), "XDG_RUNTIME_DIR=" + shortDir(t),
+		"XDG_STATE_HOME=" + t.TempDir()}
+	ptmx, err := pty.Start(cmd)
+	require.NoError(t, err)
+	defer ptmx.Close()
+	var out strings.Builder
+	_, _ = io.Copy(&out, ptmx)
+	err = cmd.Wait()
+	t.Log(out.String())
+
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	require.Equal(t, 7, exit.ExitCode(), "the generation's own status is the launcher's, with no restart")
+	got := recordedArgv(t, record)
+	require.GreaterOrEqual(t, len(got), len(args))
+	require.Equal(t, args, got[:len(args)], "the hosted generation gets the user's argv unchanged")
+	require.Contains(t, got[len(args):], store, "it runs in the hosted store")
+}
+
+// shortDir is a fresh dir under /tmp, short enough for unix socket paths below it.
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "oh-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}

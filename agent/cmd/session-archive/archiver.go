@@ -108,6 +108,8 @@ type Archiver struct {
 	Now time.Time
 	// DryRun logs planned actions and changes nothing.
 	DryRun bool
+	// UnmetDir holds omp-hosted's unmet-bound records that committed archivals reconcile; empty reconciles none.
+	UnmetDir string
 }
 
 // Validate reports every violated config invariant: MinAge and BigLimit positive, Now set.

@@ -10,6 +10,7 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	"github.com/fsnotify/fsnotify"
+	"omp.local/unmetrecord"
 )
 
 // Active-goal maintenance (the drain-free C4 amendment): below the ceiling a busy active goal is never cut; its
@@ -57,16 +58,16 @@ func (m Maintainer) deferBusy(
 	if ParseGoalStatus(status.Goal) == GoalActive {
 		goalID = status.GoalID
 	}
-	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: goalID}
+	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: goalID, Version: s.version}
 	if reason == "" {
-		reason = id.waitReason()
+		reason = waitReason(id)
 	}
 	record, err := EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size, reason)
 	if err != nil {
 		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 	}
 	s.record = record
-	m.Term.Notice(id.Warning())
+	m.Term.Notice(unmetWarning(id))
 	logger.Warnf(ctx, "omp-hosted: %s is %d bytes and not archived: %s", s.journal, s.size, reason)
 }
 
@@ -176,7 +177,7 @@ func (m Maintainer) recordOutcome(
 	}
 	r.Goal = SuccessorFor(cut) == SuccessorGoalRestore
 	record := s.record
-	if record != nil && record.Identity.Journal != id.Journal {
+	if record != nil && record.Identity.Journal != canonicalJournal(id.Journal) {
 		record = nil
 	}
 	if !r.Goal && record != nil && record.Identity.GoalID != "" {
@@ -187,7 +188,7 @@ func (m Maintainer) recordOutcome(
 	}
 	if record == nil {
 		var err error
-		record, err = EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size, id.waitReason())
+		record, err = EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size, waitReason(id))
 		if err != nil {
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 			return
@@ -199,7 +200,7 @@ func (m Maintainer) recordOutcome(
 	switch {
 	case record.State == UnmetResolved:
 		s.record = nil
-	case record.Identity.Journal == s.journal:
+	case record.Identity.Journal == canonicalJournal(s.journal):
 		s.record = record
 	}
 }
@@ -233,13 +234,16 @@ func (m Maintainer) placeAfterExit(
 		if r.proves() {
 			return
 		}
-		id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id}
+		id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id,
+			Version: unmetrecord.VersionOf(info)}
 		record, err := EnterUnmetBound(m.UnmetDir, id, time.Now().UTC(), s.size, "exited over the bound")
 		if err != nil {
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 			return
 		}
 		s.record = record
+	} else {
+		s.record.Identity.Version = unmetrecord.VersionOf(info)
 	}
 	if err := s.record.Resolve(m.UnmetDir, r); err != nil {
 		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)

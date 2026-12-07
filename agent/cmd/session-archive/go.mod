@@ -18,3 +18,7 @@ require (
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/exp v0.0.0-20230519143937-03e91628a987 // indirect
 )
+
+require omp.local/unmetrecord v0.0.0
+
+replace omp.local/unmetrecord => ../unmetrecord

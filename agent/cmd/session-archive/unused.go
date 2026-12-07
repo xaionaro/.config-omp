@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
+	"omp.local/unmetrecord"
 )
 
 const (
@@ -79,6 +80,7 @@ func (a Archiver) archiveUnusedGroup(
 		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", g.Members, a.Store.Backup, n)
 		return nil
 	}
+	journals := a.checkedJournals(g, entries)
 	for _, src := range g.Members {
 		dst, err := a.Store.SessionBackupPath(src)
 		if err != nil {
@@ -88,9 +90,45 @@ func (a Archiver) archiveUnusedGroup(
 			return err
 		}
 		logger.Infof(ctx, "moved %s -> %s", src, dst)
+		if o, ok := journals[src]; ok {
+			o.Location = dst
+			a.reconcileUnmet(ctx, o)
+		}
 	}
 	logger.Infof(ctx, "preserved %d blob names for %v", n, g.Members)
 	return nil
+}
+
+// checkedJournals returns, for each member of g that is a transcript in the checked snapshot entries, the cold
+// outcome its move commits: its session ID and checked version. Unreadable members are left out.
+//
+// Example: journals := a.checkedJournals(g, entries).
+func (a Archiver) checkedJournals(
+	g Group,
+	entries []groupEntry,
+) map[string]unmetrecord.ColdOutcome {
+	if a.UnmetDir == "" {
+		return nil
+	}
+	members := make(map[string]struct{}, len(g.Members))
+	for _, m := range g.Members {
+		members[m] = struct{}{}
+	}
+	journals := make(map[string]unmetrecord.ColdOutcome)
+	for _, e := range entries {
+		if _, member := members[e.Path]; !member {
+			continue
+		}
+		class, err := classifyEntry(e)
+		if err != nil {
+			continue
+		}
+		if header, transcript := class.Transcript(); transcript {
+			journals[e.Path] = unmetrecord.ColdOutcome{Journal: e.Path, SessionID: string(header.ID),
+				Version: recordVersion(e.Version), Archive: coldMoved}
+		}
+	}
+	return journals
 }
 
 // groupBlocker is unused's final check right before the move: why g, whose checked snapshot is entries, may not move

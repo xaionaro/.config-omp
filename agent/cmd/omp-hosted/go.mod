@@ -33,3 +33,7 @@ require (
 	golang.org/x/exp v0.0.0-20240823005443-9b4947da3948 // indirect
 	lukechampine.com/blake3 v1.3.0 // indirect
 )
+
+require omp.local/unmetrecord v0.0.0
+
+replace omp.local/unmetrecord => ../unmetrecord

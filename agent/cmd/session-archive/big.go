@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
+	"omp.local/unmetrecord"
 )
 
 const (
@@ -294,7 +295,7 @@ func (a Archiver) moveBig(
 		logSkip(ctx, t.Entry.Path, why)
 		return err
 	}
-	_, transcript := t.Class.Transcript()
+	header, transcript := t.Class.Transcript()
 	why, err = a.targetBlocker(ctx, t, transcript)
 	if err != nil || why != "" {
 		logSkip(ctx, t.Entry.Path, why)
@@ -305,6 +306,8 @@ func (a Archiver) moveBig(
 		return err
 	}
 	logger.Infof(ctx, "moved %s -> %s, preserved %d blob names", t.Entry.Path, dst, n)
+	a.reconcileUnmet(ctx, unmetrecord.ColdOutcome{Journal: t.Entry.Path, SessionID: string(header.ID),
+		Version: recordVersion(t.Entry.Version), Archive: coldMoved, Location: dst})
 	return nil
 }
 
@@ -496,5 +499,9 @@ func (a Archiver) publishCandidate(
 	}
 	logger.Infof(ctx, "replaced %s (%d -> %d bytes), original at %s, preserved %d blob names", t.Entry.Path,
 		t.Entry.Version.Size, info.Size(), dst, n)
+	if header, transcript := t.Class.Transcript(); transcript {
+		a.reconcileUnmet(ctx, unmetrecord.ColdOutcome{Journal: t.Entry.Path, SessionID: string(header.ID),
+			Version: recordVersion(t.Entry.Version), Archive: coldReplaced, Location: dst, Size: info.Size()})
+	}
 	return replaceDone, nil
 }
