@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -261,9 +262,9 @@ type session struct {
 	size     int64
 	// seq is the sequence number of the status request whose answer is awaited; 0 for none.
 	seq RequestSeq
-	// refusal is the checkpoint of the last guarded refusal: no automatic cut of that same attachment and file until
-	// it grew by maintenanceSize past the refused stopped version. It outlives a switch away and back.
-	refusal refusalCheckpoint
+	// refusals are the guarded refusals of this host run, one per journal and session: no automatic cut of that
+	// same file until it grew by maintenanceSize past its refused stopped version. They outlive switches.
+	refusals refusalEpisodes
 	// record is the unmet-bound record of a deferred session, or of a cut that has not proven the bound.
 	record *UnmetBound
 	// switched is a hello of the current generation that arrived while a cut waited for another answer; Run
@@ -290,9 +291,6 @@ type session struct {
 	// stock is the pinned executable the current generation was started from; the mode-control query of an
 	// active goal runs it.
 	stock *stockbuild.Binding
-	// released marks gen as the settled predecessor of a handoff, already closed: until a successor starts the
-	// session owns no generation, and nothing cleans that one up again.
-	released bool
 }
 
 // newSeq returns the next request number.
@@ -485,13 +483,19 @@ func (m Maintainer) attach(
 		}
 	}
 	if s.record != nil {
-		if err := s.record.Retire(m.UnmetDir, "session switched to "+string(hello.SessionID)+" at "+
+		// A refused episode's outstanding record waits for the session's return; any other wait ends here.
+		if episode := s.refusals[refusalKey{Journal: s.journal, Session: s.id}]; episode != nil {
+			episode.Record = s.record
+		} else if err := s.record.Retire(m.UnmetDir, "session switched to "+string(hello.SessionID)+" at "+
 			hello.SessionFile); err != nil {
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 		}
 	}
 	*s = session{gen: s.gen, journal: hello.SessionFile, id: hello.SessionID, stock: s.stock, conn: hello.Conn,
-		lastSeq: s.lastSeq, refusal: s.refusal}
+		lastSeq: s.lastSeq, refusals: s.refusals}
+	if episode := s.refusals[refusalKey{Journal: s.journal, Session: s.id}]; episode != nil {
+		s.record, episode.Record = episode.Record, nil
+	}
 	if s.journal == "" {
 		return
 	}
@@ -527,7 +531,8 @@ func (m Maintainer) evaluate(
 	v := unmetrecord.VersionOf(info)
 	// Another file at the path (or a first materialization) is not the writer's yet: decide binds it only with a
 	// fresh sample and positive writer evidence, so the old identity stands until then and no cut can hold.
-	if v.Dev == s.version.Dev && v.Ino == s.version.Ino {
+	bound := sameFile(v, s.version)
+	if bound {
 		s.version = v
 	}
 	s.size = v.Size
@@ -537,9 +542,12 @@ func (m Maintainer) evaluate(
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 		}
 	}
-	if s.refusal.of(s.journal, s.id) && (s.trigger == TriggerNone ||
-		(s.version.Ino != 0 && !sameFile(s.version, s.refusal.Stopped))) {
-		s.refusal = refusalCheckpoint{}
+	// Only the bound file back at the bound, or a writer proved on another file, ends a refused episode; whatever
+	// else a path event shows proves neither.
+	key := refusalKey{Journal: s.journal, Session: s.id}
+	if episode := s.refusals[key]; episode != nil && ((bound && s.trigger == TriggerNone) ||
+		(s.version.Ino != 0 && !sameFile(s.version, episode.Stopped))) {
+		delete(s.refusals, key)
 	}
 	s.oversize = s.trigger != TriggerNone
 	if s.cuttable() && s.seq == 0 {
@@ -547,37 +555,58 @@ func (m Maintainer) evaluate(
 	}
 }
 
-// refusalCheckpoint is the stopped version of a guarded refusal (a receipt proving the original unchanged, with
-// its backup), keyed to the journal and session it refused; zero is none.
+// refusalKey names the attachment a guarded refusal belongs to: its journal and session.
 //
-// Example: refusalCheckpoint{Journal: "/h/p/x.jsonl", Session: "S", Stopped: stopped}.
-type refusalCheckpoint struct {
+// Example: refusalKey{Journal: "/h/p/x.jsonl", Session: "S"}.
+type refusalKey struct {
 	Journal string
 	Session SessionID
+}
+
+// refusalEpisode is one attachment's guarded refusal (a receipt proving the original unchanged, with its backup):
+// the refused stopped version, the unmet-bound episode its outstanding record carries, and that record while
+// another attachment is current.
+//
+// Example: &refusalEpisode{Stopped: stopped}.
+type refusalEpisode struct {
 	Stopped unmetrecord.Version
+	Episode string
+	Record  *UnmetBound
 }
 
-// of reports whether c is a refusal of journal for session id.
+// refusalEpisodes are a host run's refused episodes by attachment.
 //
-// Example: if s.refusal.of(s.journal, s.id) { same episode }.
-func (c refusalCheckpoint) of(
-	journal string,
-	id SessionID,
-) bool {
-	return c.Stopped.Ino != 0 && c.Journal == journal && c.Session == id
-}
+// Example: s.refusals.blocks(s.journal, s.id, s.version, s.size).
+type refusalEpisodes map[refusalKey]*refusalEpisode
 
-// blocks reports whether c forbids an automatic cut of file v, at size, for journal and session id: the refused
-// file itself, grown by less than maintenanceSize past the refused stopped version.
+// blocks reports whether a refusal forbids an automatic cut of file v, at size, for journal and session id: the
+// refused file itself, grown by less than maintenanceSize past its refused stopped version.
 //
-// Example: if s.refusal.blocks(s.journal, s.id, s.version, size) { no cut }.
-func (c refusalCheckpoint) blocks(
+// Example: if s.refusals.blocks(s.journal, s.id, s.version, size) { no cut }.
+func (e refusalEpisodes) blocks(
 	journal string,
 	id SessionID,
 	v unmetrecord.Version,
 	size int64,
 ) bool {
-	return c.of(journal, id) && sameFile(v, c.Stopped) && size < c.Stopped.Size+maintenanceSize
+	episode := e[refusalKey{Journal: journal, Session: id}]
+	return episode != nil && sameFile(v, episode.Stopped) && size < episode.Stopped.Size+maintenanceSize
+}
+
+// refuse records a guarded refusal of the current attachment at stopped; a further refusal resets the checkpoint
+// and keeps the episode's record link.
+//
+// Example: s.refuse(stopped).
+func (s *session) refuse(stopped unmetrecord.Version) {
+	if s.refusals == nil {
+		s.refusals = refusalEpisodes{}
+	}
+	key := refusalKey{Journal: s.journal, Session: s.id}
+	episode := &refusalEpisode{Stopped: stopped}
+	if prior := s.refusals[key]; prior != nil {
+		episode.Episode = prior.Episode
+	}
+	s.refusals[key] = episode
 }
 
 // cuttable is the one eligibility rule for scheduling a sample and deciding a cut: an oversize journal that no
@@ -585,7 +614,7 @@ func (c refusalCheckpoint) blocks(
 //
 // Example: if s.cuttable() { m.requestStatus(ctx, s) }.
 func (s *session) cuttable() bool {
-	return s.oversize && !s.refusal.blocks(s.journal, s.id, s.version, s.size)
+	return s.oversize && !s.refusals.blocks(s.journal, s.id, s.version, s.size)
 }
 
 // requestStatus asks the generation for a fresh sample.
@@ -797,7 +826,7 @@ func (m Maintainer) journalHolds(
 		return false
 	}
 	// The same eligibility rule as scheduling, on this last read: a refused file that did not grow enough is no cut.
-	if s.refusal.blocks(s.journal, s.id, unmetrecord.VersionOf(info), info.Size()) {
+	if s.refusals.blocks(s.journal, s.id, unmetrecord.VersionOf(info), info.Size()) {
 		return false
 	}
 	now := identityOf(info)
@@ -890,13 +919,15 @@ func (m Maintainer) finishHandoff(
 	sealed ControlMessage,
 	sel *stockbuild.Binding,
 ) error {
-	// The settled predecessor is released here, once; only its number carries on, to the record and the successor.
-	s.released = true
-	if err := s.gen.Close(); err != nil {
+	// The settled predecessor is detached and closed here, once: until a successor starts the session owns no
+	// generation, and only the predecessor's number carries on, to the record and the successor.
+	predecessor := s.gen
+	s.gen = nil
+	if err := predecessor.Close(); err != nil {
 		logger.Warnf(ctx, "omp-hosted: closing the retired generation: %v", err)
 	}
 	s.releaseStock(ctx)
-	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID,
+	id := JournalIdentity{Generation: predecessor.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID,
 		Version: s.version}
 	stopped, err := stoppedTarget(s)
 	if err != nil {
@@ -911,22 +942,24 @@ func (m Maintainer) finishHandoff(
 		m.closeBinding(ctx, sel)
 		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: PlaceFailed, Continuation: ContinuationNone,
 			Location: report.Backup})
-		m.Term.Notice(manualRecoveryNotice(s.journal, report))
+		m.Term.Notice(manualRecoveryNotice(s.journal, report, recoveryUnproven))
 		return HandoffError{Journal: s.journal, Step: "settling the placement attempt", Err: err}
 	}
 	anchor, proven := placementReceipt(outcome, report, s.journal, s.id, stopped)
 	if !proven {
-		// Nothing positively says where the journal stands: no automatic start on it, and no placed claim. A settled
-		// conflict for exactly this journal, session and stopped version is that outcome, and the record says so.
+		// Nothing positively says where the journal stands: no automatic start on it, and no placed claim. Only a
+		// settled conflict for exactly this journal, session and stopped version is a conflict, in the record, the
+		// error and the notice alike; anything else is an unproven failure.
 		m.closeBinding(ctx, sel)
+		kind := recoveryOf(outcome, report, s.journal, s.id, stopped)
 		archive := PlaceFailed
-		if outcome == PlaceConflict && receiptNames(report, s.journal, s.id, stopped) {
+		if kind != recoveryUnproven {
 			archive = PlaceConflict
 		}
 		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: archive, Continuation: ContinuationNone,
 			Location: report.Backup})
-		m.Term.Notice(manualRecoveryNotice(s.journal, report))
-		if outcome == PlaceConflict {
+		m.Term.Notice(manualRecoveryNotice(s.journal, report, kind))
+		if kind != recoveryUnproven {
 			return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceConflictError{Reason: report.Reason}}
 		}
 		return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceUnprovenError{
@@ -935,14 +968,12 @@ func (m Maintainer) finishHandoff(
 	// A proven receipt is a durable placement or a positively guarded original.
 	notice := ""
 	if outcome == PlaceNotCompactable {
-		// A guarded refusal with its backup: no automatic cut of this file again until it grew by maintenanceSize.
-		retry := ""
-		if report.Backup != "" {
-			s.refusal = refusalCheckpoint{Journal: s.journal, Session: s.id, Stopped: stopped}
-			retry = "; it is retried once it reaches " + strconv.FormatInt(stopped.Size+maintenanceSize, 10) + " bytes"
-		}
+		// A guarded refusal (its receipt names the backup): no automatic cut of this file again until it grew by
+		// maintenanceSize.
+		s.refuse(stopped)
 		notice = "omp-hosted: " + refusalText(report.Refusal) + " (" + placeFailureText(report, err) + "); the " +
-			"original is kept, backed up at " + report.Backup + ", and the bound stays unmet" + retry
+			"original is kept, backed up at " + report.Backup + ", and the bound stays unmet; it is retried once it " +
+			"reaches " + strconv.FormatInt(stopped.Size+maintenanceSize, 10) + " bytes"
 	}
 	switch cut {
 	case SealForced:
@@ -950,7 +981,7 @@ func (m Maintainer) finishHandoff(
 	case SealForcedGoal:
 		notice = joinNotice(notice, "omp-hosted: the goal was cut mid-step at 200 MiB and continues from the journal")
 	}
-	continuation, err := m.restore(ctx, s, watcher, cut, sealed, notice, sel, anchor)
+	continuation, err := m.restore(ctx, s, watcher, cut, predecessor.Number, sealed, notice, sel, anchor)
 	if err != nil && continuation == ContinuationNone {
 		// A successor that did not take over is no restored session, whatever the archive did.
 		continuation = ContinuationFailed
@@ -1165,12 +1196,13 @@ func (m Maintainer) place(
 //
 // The successor execs the cut's binding sel, which becomes the session's binding once it started.
 //
-// Example: continuation, err := m.restore(ctx, s, watcher, SealNormal, sealed, notice, sel).
+// Example: continuation, err := m.restore(ctx, s, watcher, SealNormal, 1, sealed, notice, sel, anchor).
 func (m Maintainer) restore(
 	ctx context.Context,
 	s *session,
 	watcher *fsnotify.Watcher,
 	cut SealDecision,
+	predecessor GenerationNumber,
 	sealed ControlMessage,
 	notice string,
 	sel *stockbuild.Binding,
@@ -1195,14 +1227,14 @@ func (m Maintainer) restore(
 			return ContinuationNone, HandoffError{Journal: s.journal, Step: "reading the stopped goal branch", Err: err}
 		}
 	}
-	g, err := m.start(ctx, s.gen.Number+1, successor.Args(m.Host.Runtime, s.journal), sel)
+	g, err := m.start(ctx, predecessor+1, successor.Args(m.Host.Runtime, s.journal), sel)
 	if err != nil {
 		m.closeBinding(ctx, sel)
 		return ContinuationNone, HandoffError{Journal: s.journal, Step: "starting the successor", Err: err}
 	}
 	s.stock = sel
-	predecessor, journal, id, record := s.gen.Number, s.journal, s.id, s.record
-	s.gen, s.released = g, false
+	journal, id, record := s.journal, s.id, s.record
+	s.gen = g
 	fail := func(step string, cause error) (ContinuationOutcome, error) {
 		// The budget may be spent by now; retirement has its own bound.
 		retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*retireGrace)
@@ -1273,8 +1305,8 @@ func (m Maintainer) awaitHello(
 
 // abandon ends the run after a handoff failure that leaves no generation to continue: it reopens nothing and
 // returns a failure status with the handoff error. A generation the session still owns (a failed successor, or a
-// predecessor never released) is settled and closed, and its cleanup failures are reported; a released predecessor
-// was already closed and is not touched again.
+// predecessor a handoff never detached) is settled and closed, and its cleanup failures are reported; a detached
+// predecessor was closed by its handoff and is no longer the session's.
 //
 // Example: return m.abandon(ctx, s, err).
 func (m Maintainer) abandon(
@@ -1283,7 +1315,7 @@ func (m Maintainer) abandon(
 	err error,
 ) (int, error) {
 	m.sealOrLog(ctx)
-	if s.released {
+	if s.gen == nil {
 		return 1, err
 	}
 	settleErr := s.gen.Settle(ctx, retireGrace)
@@ -1568,19 +1600,77 @@ func (m Maintainer) terminated(
 	return errors.Join(ctx.Err(), s.gen.Retire(retireCtx), s.gen.Close())
 }
 
-// manualRecoveryNotice tells the user how to recover a journal whose placement ended without proof of its state:
-// after a conflict, to release whatever holds the journal first; a publication and a backup (and restoring from it)
-// only when the archiver reported them.
+// recoveryKind is what a placement that starts no successor proved about the journal: the one classification the
+// record, the returned error and the operator's notice all follow.
 //
-// Example: m.Term.Notice(manualRecoveryNotice(s.journal, report)).
+// Example: recoveryHeld.
+type recoveryKind uint8
+
+const (
+	// recoveryUnproven is a placement that proved nothing: a failure, a malformed or mismatched receipt, or an
+	// archiver family whose custody could not be settled.
+	//
+	// Example: a conflict body checking another stopped version.
+	recoveryUnproven recoveryKind = iota
+	// recoveryConflict is a settled conflict for exactly this journal, session and stopped version, for another
+	// reason than a live holder.
+	//
+	// Example: "not the stopped session".
+	recoveryConflict
+	// recoveryHeld is a settled conflict for exactly this journal, session and stopped version because something
+	// still holds it: an open descriptor or a session lease.
+	//
+	// Example: `live: "/h/p/x.jsonl" is open`.
+	recoveryHeld
+)
+
+// liveReasonPrefix begins the archiver's conflict reasons that name a live holder (an open descriptor, a lease).
+//
+// Example: `live: "/h/p/x.jsonl" is open`.
+const liveReasonPrefix = "live:"
+
+// recoveryOf classifies a placement that started no successor: only a settled conflict naming exactly the journal,
+// session and stopped version asked about is a conflict, and a held one when its reason names a live holder.
+//
+// Example: kind := recoveryOf(outcome, report, s.journal, s.id, stopped).
+func recoveryOf(
+	outcome PlaceOutcome,
+	report PlaceReport,
+	journal string,
+	sessionID SessionID,
+	stopped unmetrecord.Version,
+) recoveryKind {
+	switch {
+	case outcome != PlaceConflict || !receiptNames(report, journal, sessionID, stopped):
+		return recoveryUnproven
+	case strings.HasPrefix(report.Reason, liveReasonPrefix):
+		return recoveryHeld
+	default:
+		return recoveryConflict
+	}
+}
+
+// manualRecoveryNotice tells the user how to recover a journal whose placement started no successor, by what it
+// proved: a held journal is to be released first; a settled conflict says nothing was placed; an unproven
+// placement says only that its state is unproven. A publication and a backup (and restoring from it) appear only
+// when the archiver reported them.
+//
+// Example: m.Term.Notice(manualRecoveryNotice(s.journal, report, kind)).
 func manualRecoveryNotice(
 	journal string,
 	report PlaceReport,
+	kind recoveryKind,
 ) string {
-	text := "omp-hosted: archiving " + journal + " ended without proof of its state, so the session is not restarted"
-	if report.Outcome == PlaceConflict.String() {
-		text = "omp-hosted: archiving " + journal + " found it held or changed by another process, so nothing was " +
-			"replaced and the session is not restarted"
+	var text string
+	switch kind {
+	case recoveryHeld:
+		text = "omp-hosted: archiving " + journal + " found it held by another process (" + report.Reason + "), so " +
+			"nothing was replaced and the session is not restarted"
+	case recoveryConflict:
+		text = "omp-hosted: archiving " + journal + " was refused (" + report.Reason + "), so nothing was placed and " +
+			"the session is not restarted"
+	default:
+		text = "omp-hosted: archiving " + journal + " ended without proof of its state, so the session is not restarted"
 	}
 	if report.Published {
 		text += "; the archiver reported the original replaced at the path"
@@ -1589,7 +1679,7 @@ func manualRecoveryNotice(
 		text += "; the original is backed up at " + report.Backup
 	}
 	text += ". "
-	if report.Outcome == PlaceConflict.String() {
+	if kind == recoveryHeld {
 		text += "Release whatever still holds the journal, then "
 	}
 	text += "check the journal"

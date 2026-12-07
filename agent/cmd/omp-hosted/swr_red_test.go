@@ -33,7 +33,11 @@ func TestSWRRow2ExitNeverPlacesAForeignJournal(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := newCutRig(t, fakeState{})
-			defer func() { _ = r.s.gen.Retire(ctx) }()
+			defer func() {
+				if r.s.gen != nil {
+					_ = r.s.gen.Retire(ctx)
+				}
+			}()
 			marker := filepath.Join(r.dir, "placed")
 			writeExecutable(t, r.m.Host.Archive, "#!/bin/sh\ntouch "+marker+"\nexit 1\n")
 			other := foreign(t, r)
@@ -56,7 +60,11 @@ func TestSWRRow1NestedReadinessWakeIsKept(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	r := newCutRig(t, fakeState{busyFrom: 1})
-	defer func() { _ = r.s.gen.Retire(ctx) }()
+	defer func() {
+		if r.s.gen != nil {
+			_ = r.s.gen.Retire(ctx)
+		}
+	}()
 	require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 	r.m.evaluate(ctx, r.s)
 	seq := r.s.seq
@@ -78,7 +86,11 @@ func TestSWRRow1BridgeHealthAndOrderedExit(t *testing.T) {
 	t.Run("a nested sample's lost stream is reported, never cut", func(t *testing.T) {
 		t.Parallel()
 		r := newCutRig(t, fakeState{})
-		defer func() { _ = r.s.gen.Retire(ctx) }()
+		defer func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		}()
 		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 		r.m.evaluate(ctx, r.s)
 		<-r.m.Control.Events() // the fake's answer to evaluate's request
@@ -222,7 +234,11 @@ func TestSWRRow2OnlyAHeldWritableDescriptorProvesTheWriter(t *testing.T) {
 func TestSWRRow1AMissingHelloIsReportedAndTheSessionRunsOn(t *testing.T) {
 	t.Parallel()
 	r := newCutRig(t, fakeState{})
-	defer func() { _ = r.s.gen.Retire(context.Background()) }()
+	defer func() {
+		if r.s.gen != nil {
+			_ = r.s.gen.Retire(context.Background())
+		}
+	}()
 	silent := filepath.Join(r.dir, "silent")
 	// A stock that never loads the extension's bridge and ends on its own.
 	writeExecutable(t, silent, "#!/bin/sh\ncase \"$*\" in\n*--version*) echo 19.4.8; exit 0;;\nesac\nsleep 1\nexit 3\n")

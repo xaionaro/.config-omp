@@ -291,8 +291,10 @@ func watcherErrors(w *fsnotify.Watcher) <-chan error {
 // recordOutcome records a cut's archive and continuation outcomes, and the stopped version it checked, for the
 // predecessor's journal id: a cut of a journal that already has this exact episode resolves it only on a proven
 // outcome; a cut that left the bound unmet without one gets a new episode, so the unmet bound is always reported.
-// A held handle of another episode (another predecessor generation, journal, session or, for a goal cut, goal) is
-// dropped untouched, so nothing of this cut, nor later growth, is attributed to it.
+// A guarded refusal's episode is also this cut's when the cut retried that same refused file after its growth, from
+// a later generation; a proven outcome resolves it and ends the refusal. A held handle of another episode (another
+// predecessor generation, journal, session or, for a goal cut, goal) is dropped untouched, so nothing of this cut,
+// nor later growth, is attributed to it.
 //
 // Example: m.recordOutcome(ctx, s, id, SealQuiet, Resolution{Archive: PlacePlaced, Size: size}).
 func (m Maintainer) recordOutcome(
@@ -310,7 +312,8 @@ func (m Maintainer) recordOutcome(
 	}
 	r.Goal = SuccessorFor(cut) == SuccessorGoalRestore
 	r.Checked = id.Version
-	if s.record != nil && !s.record.matches(id, r.Goal) {
+	key := refusalKey{Journal: id.Journal, Session: id.SessionID}
+	if s.record != nil && !s.record.matches(id, r.Goal) && !refusalRetried(s.refusals[key], s.record, id) {
 		s.record = nil
 	}
 	record := s.record
@@ -331,12 +334,33 @@ func (m Maintainer) recordOutcome(
 	if err := record.Resolve(m.UnmetDir, r); err != nil {
 		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 	}
+	episode := s.refusals[key]
 	switch {
 	case record.State == UnmetResolved:
 		s.record = nil
+		if refusalRetried(episode, record, id) {
+			delete(s.refusals, key)
+		}
 	case record.Identity.Journal == canonicalJournal(s.journal):
 		s.record = record
+		if episode != nil && r.Archive == PlaceNotCompactable {
+			// The refusal's own outstanding record: a later retry of the refused file resolves this episode.
+			episode.Episode = record.Episode
+		}
 	}
+}
+
+// refusalRetried reports whether a cut of id retried episode's refused file: record is the refusal's own episode
+// and the cut's stopped version is the refused file itself.
+//
+// Example: if refusalRetried(s.refusals[key], s.record, id) { the cut's outcome is the refusal's }.
+func refusalRetried(
+	episode *refusalEpisode,
+	record *UnmetBound,
+	id JournalIdentity,
+) bool {
+	return episode != nil && record != nil && episode.Episode != "" && record.Episode == episode.Episode &&
+		sameFile(id.Version, episode.Stopped)
 }
 
 // placeAfterExit handles a generation that exited on its own: once the family settled, it places the stopped

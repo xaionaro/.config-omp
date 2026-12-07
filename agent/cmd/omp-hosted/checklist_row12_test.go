@@ -290,7 +290,11 @@ func TestRow1AStaleEpochHelloCannotReattach(t *testing.T) {
 	t.Run("C-01", func(t *testing.T) {
 		t.Parallel()
 		r := newCutRig(t, fakeState{})
-		defer func() { _ = r.s.gen.Retire(ctx) }()
+		defer func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		}()
 		w, err := fsnotify.NewWatcher()
 		require.NoError(t, err)
 		defer w.Close()
@@ -334,7 +338,11 @@ func TestRow1ASessionChangeOnTheSameStreamOwnsItsRequests(t *testing.T) {
 			}
 		}})
 		r.m.Budget = 2 * time.Second
-		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		})
 		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 		return r, switched
 	}
@@ -403,7 +411,11 @@ func TestRow1AnExpiredRequestKeepsItsWakeOnce(t *testing.T) {
 	t.Run("B-01", func(t *testing.T) {
 		t.Parallel()
 		r := newCutRig(t, fakeState{})
-		defer func() { _ = r.s.gen.Retire(ctx) }()
+		defer func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		}()
 		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 		r.m.evaluate(ctx, r.s)
 		first := r.s.seq
@@ -479,7 +491,11 @@ func TestRow2TheCanonicalProjectFileBoundsEveryAction(t *testing.T) {
 	t.Run("A-05_C-09", func(t *testing.T) {
 		t.Parallel()
 		r := newCutRig(t, fakeState{})
-		defer func() { _ = r.s.gen.Retire(ctx) }()
+		defer func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		}()
 		w, err := fsnotify.NewWatcher()
 		require.NoError(t, err)
 		defer w.Close()
@@ -520,7 +536,11 @@ func TestRow2TheCanonicalProjectFileBoundsEveryAction(t *testing.T) {
 		}})
 		rig.Store(r)
 		r.m.Budget = 2 * time.Second
-		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		})
 		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 		r.sampleAndDecide(t)
 		return r
@@ -572,7 +592,11 @@ func TestRow2OnlyAProvedWriterAuthorizesACut(t *testing.T) {
 			}
 		}})
 		r.m.Budget = 2 * time.Second
-		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		})
 		w, err := fsnotify.NewWatcher()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = w.Close() })
@@ -603,7 +627,11 @@ func TestRow2OnlyAProvedWriterAuthorizesACut(t *testing.T) {
 		t.Helper()
 		r := newCutRig(t, fakeState{})
 		r.m.Budget = 2 * time.Second
-		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		})
 		nativeJournal(t, r.journal+".new", "S", maintenanceSize+1, lines...)
 		require.NoError(t, os.Rename(r.journal+".new", r.journal))
 		r.hold(t, r.journal)
@@ -697,7 +725,11 @@ func TestRow2EverySampleMustNameTheCurrentAttachment(t *testing.T) {
 			t.Parallel()
 			r := newCutRig(t, fakeState{})
 			r.m.Budget = 2 * time.Second
-			t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
+			t.Cleanup(func() {
+				if r.s.gen != nil {
+					_ = r.s.gen.Retire(ctx)
+				}
+			})
 			require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 			r.m.evaluate(ctx, r.s)
 			initial := r.next(t)
@@ -732,7 +764,11 @@ func TestRow2TheBusyCeilingCutsOnlyAnAdvancingBranch(t *testing.T) {
 		}})
 		rig.Store(r)
 		r.m.Budget = 2 * time.Second
-		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		})
 		writeJournal(t, r.journal, "S", ceilingSize, entryLine("o", ""), entryLine("P", "o"))
 		r.sampleAndDecide(t)
 		return r
@@ -752,7 +788,11 @@ func TestRow2TheBusyCeilingCutsOnlyAnAdvancingBranch(t *testing.T) {
 			}
 		}})
 		r.m.Budget = 2 * time.Second
-		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		})
 		writeJournal(t, r.journal, "S", ceilingSize, entryLine("o", ""), entryLine("P", "o"))
 		r.m.evaluate(ctx, r.s)
 		before := r.next(t)
@@ -793,7 +833,11 @@ func TestRow2ThePinnedStockIsCheckedBeforeTheSignal(t *testing.T) {
 		}})
 		rig.Store(r)
 		r.m.Budget = 2 * time.Second
-		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		})
 		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 		r.sampleAndDecide(t)
 		return r
@@ -818,7 +862,11 @@ func TestRow2TheStoppedJournalIsCheckedOnce(t *testing.T) {
 		r := newCutRig(t, fakeState{termScript: "sh " + onTerm + "; "})
 		marker := r.markPlacements(t)
 		r.m.Budget = 2 * time.Second
-		t.Cleanup(func() { _ = r.s.gen.Retire(ctx) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		})
 		require.NoError(t, os.WriteFile(r.journal, []byte(nativeLines(t, "S")), 0o600))
 		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 		script := ""

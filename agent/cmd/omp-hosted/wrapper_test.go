@@ -124,6 +124,9 @@ func TestMain(m *testing.M) {
 	if wrapperBuild.path != "" {
 		_ = os.RemoveAll(filepath.Dir(wrapperBuild.path))
 	}
+	if f2ArchiverDir != "" {
+		_ = os.RemoveAll(f2ArchiverDir)
+	}
 	os.Exit(code)
 }
 

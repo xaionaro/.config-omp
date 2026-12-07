@@ -305,7 +305,11 @@ func TestBusyCutOnlyAtTheCeiling(t *testing.T) {
 		require.NoError(t, r.decide(t, true, ceilingSize))
 		assert.True(t, r.termed(), "the ceiling retires the busy session gracefully first")
 		assert.NotSame(t, first, r.s.gen, "a successor took over")
-		t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(context.Background())
+			}
+		})
 		select {
 		case <-first.Exited():
 		default:
@@ -383,7 +387,11 @@ func TestSettledCutRetiresBySignalOnlyWhileStillSettled(t *testing.T) {
 		default:
 			t.Fatal("the predecessor is gone")
 		}
-		t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+		t.Cleanup(func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(context.Background())
+			}
+		})
 	})
 	t.Run("a turn started before the final sample is no cut and no busy promotion", func(t *testing.T) {
 		t.Parallel()
@@ -428,7 +436,11 @@ func TestTheWriterAndStoreAreAuthorizedBeforeAnyCut(t *testing.T) {
 	t.Run("a journal outside the hosted store keeps stock's lifecycle", func(t *testing.T) {
 		t.Parallel()
 		r := newCutRig(t, fakeState{})
-		defer func() { _ = r.s.gen.Retire(ctx) }()
+		defer func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		}()
 		watcher, err := fsnotify.NewWatcher()
 		require.NoError(t, err)
 		defer watcher.Close()
@@ -450,7 +462,11 @@ func TestTheWriterAndStoreAreAuthorizedBeforeAnyCut(t *testing.T) {
 	t.Run("a new file at the path is not the writer until the generation reports it", func(t *testing.T) {
 		t.Parallel()
 		r := newCutRig(t, fakeState{})
-		defer func() { _ = r.s.gen.Retire(ctx) }()
+		defer func() {
+			if r.s.gen != nil {
+				_ = r.s.gen.Retire(ctx)
+			}
+		}()
 		require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 		r.m.evaluate(ctx, r.s)
 		writer := r.s.version

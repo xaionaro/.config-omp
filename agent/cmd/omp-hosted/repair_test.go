@@ -54,7 +54,11 @@ func TestPlanLaunchPassesThroughBeforeHostedPrerequisites(t *testing.T) {
 func TestPlaceBindsTheStoppedVersion(t *testing.T) {
 	t.Parallel()
 	r := newCutRig(t, fakeState{})
-	t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+	t.Cleanup(func() {
+		if r.s.gen != nil {
+			_ = r.s.gen.Retire(context.Background())
+		}
+	})
 	argsFile := filepath.Join(r.dir, "args")
 	archive := filepath.Join(r.dir, "archive")
 	writeExecutable(t, archive, "#!/bin/sh\necho \"$@\" > "+argsFile+"\nexit 1\n")
@@ -88,7 +92,7 @@ func TestRestoreRetiresASuccessorThatNeverReports(t *testing.T) {
 	defer cancel()
 	info, err := os.Stat(r.journal)
 	require.NoError(t, err)
-	_, err = r.m.restore(ctx, r.s, nil, SealNormal, ControlMessage{Draft: "half"}, "", bindStock(t, r.m.Host.Stock),
+	_, err = r.m.restore(ctx, r.s, nil, SealNormal, r.s.gen.Number, ControlMessage{Draft: "half"}, "", bindStock(t, r.m.Host.Stock),
 		unmetrecord.VersionOf(info))
 
 	require.Error(t, err)
@@ -195,7 +199,11 @@ func TestACutKeepsTheStockItSelectedAcrossAnUpdate(t *testing.T) {
 	_ = r.decide(t, false, maintenanceSize+1)
 
 	assert.True(t, r.termed(), "the settled cut retired the generation by signal")
-	t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+	t.Cleanup(func() {
+		if r.s.gen != nil {
+			_ = r.s.gen.Retire(context.Background())
+		}
+	})
 	var got []byte
 	require.Eventually(t, func() bool { got, _ = os.ReadFile(ran); return len(got) > 0 }, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, "B\n", string(got), "the successor runs the build selected before commitment, not the update")
@@ -254,7 +262,11 @@ func TestADifferingBuildWithDisabledModeControlKeepsTheGoalRunning(t *testing.T)
 func TestAPlacementAttemptsLeftoverIsKilledWithItsLeaf(t *testing.T) {
 	t.Parallel()
 	r := newCutRig(t, fakeState{})
-	t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+	t.Cleanup(func() {
+		if r.s.gen != nil {
+			_ = r.s.gen.Retire(context.Background())
+		}
+	})
 	pidFile := filepath.Join(r.dir, "verifier.pid")
 	archive := filepath.Join(r.dir, "archive")
 	script := "#!/bin/sh\nsetsid sh -c 'echo $$ > " + pidFile + "; exec sleep 60' >/dev/null 2>&1 </dev/null &\n" +
@@ -313,7 +325,11 @@ func TestAForcedCutRechecksTheJournalAfterStockSelection(t *testing.T) {
 func TestAPlacementReturnsWhileAnEscapedChildHoldsItsOutput(t *testing.T) {
 	t.Parallel()
 	r := newCutRig(t, fakeState{})
-	t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+	t.Cleanup(func() {
+		if r.s.gen != nil {
+			_ = r.s.gen.Retire(context.Background())
+		}
+	})
 	pidFile := filepath.Join(r.dir, "verifier.pid")
 	archive := filepath.Join(r.dir, "archive")
 	// The child keeps the archiver's stdout and stderr open: no redirection.
@@ -386,14 +402,13 @@ func TestASubstitutedStoppedJournalIsNeitherPlacedNorRestored(t *testing.T) {
 	archive := filepath.Join(r.dir, "archive")
 	writeExecutable(t, archive, "#!/bin/sh\necho called >> "+calls+"\nexit 1\n")
 	r.m.Host.Archive = archive
-	g := r.s.gen
 
 	err := r.decide(t, false, maintenanceSize+1)
 
 	require.ErrorAs(t, err, &StoppedTargetError{}, "the substitution is reported")
 	assert.True(t, r.termed())
 	assert.NoFileExists(t, calls, "nothing is backed up or compacted")
-	assert.Same(t, g, r.s.gen, "no successor opens the substituted file")
+	assert.Nil(t, r.s.gen, "no successor opens the substituted file: the predecessor is detached and nothing replaced it")
 }
 
 func TestAnUnprovenPlacementIsNotRestarted(t *testing.T) {
@@ -413,12 +428,11 @@ func TestAnUnprovenPlacementIsNotRestarted(t *testing.T) {
 			archive := filepath.Join(r.dir, "archive")
 			writeExecutable(t, archive, "#!/bin/sh\n"+script+"\n")
 			r.m.Host.Archive = archive
-			g := r.s.gen
 
 			err := r.decide(t, false, maintenanceSize+1)
 
 			require.ErrorAs(t, err, &PlaceUnprovenError{}, "manual recovery is named")
-			assert.Same(t, g, r.s.gen, "no successor starts on an unproven journal")
+			assert.Nil(t, r.s.gen, "no successor starts on an unproven journal: the predecessor is detached and nothing replaced it")
 		})
 	}
 }

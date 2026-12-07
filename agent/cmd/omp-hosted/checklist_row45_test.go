@@ -62,7 +62,11 @@ func retireCurrent(
 	r *cutRig,
 ) {
 	t.Helper()
-	t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+	t.Cleanup(func() {
+		if r.s.gen != nil {
+			_ = r.s.gen.Retire(context.Background())
+		}
+	})
 }
 
 func TestRow4ReceiptGatesTheSuccessor(t *testing.T) {
@@ -110,7 +114,7 @@ func TestRow4ReceiptGatesTheSuccessor(t *testing.T) {
 				return
 			}
 			require.ErrorAs(t, err, &PlaceUnprovenError{}, "manual recovery is named")
-			assert.Same(t, g, r.s.gen, "no successor starts on an unproven receipt")
+			assert.Nil(t, r.s.gen, "no successor starts on an unproven receipt: the predecessor is detached and nothing replaced it")
 			assert.Equal(t, UnmetOutstanding, got.State, "an unproven placement never resolves the episode")
 			assert.Empty(t, got.Kind)
 			assert.Equal(t, tc.archive, got.Archive, "an unproven placement is never recorded as placed")
@@ -145,13 +149,12 @@ func TestRow4ConflictNamesManualRecovery(t *testing.T) {
 		r := newCutRig(t, fakeState{})
 		r.m.Budget = 5 * time.Second
 		archiveWith(t, r, echoReceipt(`,\"outcome\":\"conflict\",\"reason\":\"live\"`, "4"))
-		g := r.s.gen
 		retireCurrent(t, r)
 
 		err := r.decide(t, false, maintenanceSize+1)
 
 		require.ErrorAs(t, err, &PlaceConflictError{})
-		assert.Same(t, g, r.s.gen, "no successor after a conflict")
+		assert.Nil(t, r.s.gen, "no successor after a conflict: the predecessor is detached and nothing replaced it")
 		text := termText(t, r)
 		assert.Contains(t, text, r.journal+".bak", "the operator is told the known backup")
 		assert.Contains(t, text, "--resume "+r.journal, "and how to reopen the original")
@@ -179,13 +182,12 @@ func TestRow4UnsettledFamilyKeepsObservations(t *testing.T) {
 					_ = os.WriteFile(kill, []byte("1"), 0o600)
 				}
 			})
-			g := r.s.gen
 			retireCurrent(t, r)
 
 			err := r.decide(t, false, maintenanceSize+1)
 
 			require.ErrorAs(t, err, &FamilyNotSettledError{})
-			assert.Same(t, g, r.s.gen, "no successor without custody")
+			assert.Nil(t, r.s.gen, "no successor without custody: the predecessor is detached and nothing replaced it")
 			text := termText(t, r)
 			rec := r.s.record
 			require.NotNil(t, rec, "the unmet bound is recorded")
@@ -257,7 +259,7 @@ func restoreWithHello(
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	_, err = r.m.restore(ctx, r.s, nil, cut, ControlMessage{GoalID: "G", LeafID: "p", Draft: "half"}, "",
+	_, err = r.m.restore(ctx, r.s, nil, cut, r.s.gen.Number, ControlMessage{GoalID: "G", LeafID: "p", Draft: "half"}, "",
 		bindStock(t, stock), anchor)
 
 	opened := r.m.Term.target.Load() == r.s.gen.PTY

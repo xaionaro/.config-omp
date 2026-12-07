@@ -97,7 +97,11 @@ func TestASuccessorOnItsOwnConnectionIsAdopted(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	r := newCutRig(t, fakeState{})
-	defer func() { _ = r.s.gen.Retire(ctx) }()
+	defer func() {
+		if r.s.gen != nil {
+			_ = r.s.gen.Retire(ctx)
+		}
+	}()
 	old := r.s.conn
 	conn, err := net.Dial("unix", r.m.Control.Path)
 	require.NoError(t, err)
