@@ -186,7 +186,7 @@ func TestACutKeepsTheStockItSelectedAcrossAnUpdate(t *testing.T) {
 	// renames build C over the stock path.
 	archive := filepath.Join(r.dir, "archive")
 	writeExecutable(t, archive, "#!/bin/sh\nprintf '#!/bin/sh\\necho C >> "+ran+"\\nexec sleep 300\\n' > "+stock+".new\n"+
-		"chmod 700 "+stock+".new\nmv "+stock+".new "+stock+"\nexit 1\n")
+		"chmod 700 "+stock+".new\nmv "+stock+".new "+stock+"\necho '{\"outcome\":\"failed\",\"published\":false}'\nexit 1\n")
 	r.m.Host.Archive = archive
 
 	_ = r.decide(t, false, maintenanceSize+1)
@@ -391,4 +391,27 @@ func TestASubstitutedStoppedJournalIsNeitherPlacedNorRestored(t *testing.T) {
 	assert.True(t, r.termed())
 	assert.NoFileExists(t, calls, "nothing is backed up or compacted")
 	assert.Same(t, g, r.s.gen, "no successor opens the substituted file")
+}
+
+func TestAnUnprovenPlacementIsNotRestarted(t *testing.T) {
+	t.Parallel()
+	for name, script := range map[string]string{
+		"published, durability unconfirmed": `echo '{"outcome":"failed","published":true,"backup":"/b/x.jsonl"}'; exit 1`,
+		"no report at all":                  `exit 1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newCutRig(t, fakeState{})
+			r.m.Budget = time.Second
+			archive := filepath.Join(r.dir, "archive")
+			writeExecutable(t, archive, "#!/bin/sh\n"+script+"\n")
+			r.m.Host.Archive = archive
+			g := r.s.gen
+
+			err := r.decide(t, false, maintenanceSize+1)
+
+			require.ErrorAs(t, err, &PlaceUnprovenError{}, "manual recovery is named")
+			assert.Same(t, g, r.s.gen, "no successor starts on an unproven journal")
+		})
+	}
 }

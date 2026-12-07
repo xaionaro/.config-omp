@@ -54,6 +54,11 @@ const (
 	//
 	// Example: another omp holds the session's lease.
 	placeConflict
+	// placeFailed means the placement stopped on an operational failure; Published says whether the original was
+	// already replaced.
+	//
+	// Example: stock's resume timed out during verification.
+	placeFailed
 )
 
 // placeOutcomeNames are the wire names of PlaceOutcome values, which omp-hosted reads.
@@ -63,6 +68,7 @@ var placeOutcomeNames = map[PlaceOutcome]string{
 	placePlaced:         "placed",
 	placeNotCompactable: "not_compactable",
 	placeConflict:       "conflict",
+	placeFailed:         "failed",
 }
 
 // MarshalText writes the outcome's wire name.
@@ -107,6 +113,9 @@ type PlaceResult struct {
 	Preferred bool `json:"preferred"`
 	// Reason says why nothing was placed.
 	Reason Reason `json:"reason,omitempty"`
+	// Published reports that the candidate was renamed over the journal: from then on the original is only in Backup.
+	// A placed outcome also needs the directory sync; published without it is not proven durable.
+	Published bool `json:"published"`
 }
 
 // StoppedVersion is the journal version a caller observed after stopping its writer: Place acts only on that
@@ -263,7 +272,7 @@ func (a Archiver) publishPlacement(
 	t bigTarget,
 	backup string,
 ) (PlaceResult, error) {
-	res := PlaceResult{Path: t.Entry.Path, Backup: backup, Size: t.Entry.Version.Size}
+	res := PlaceResult{Outcome: placeFailed, Path: t.Entry.Path, Backup: backup, Size: t.Entry.Version.Size}
 	candidate, rejection, err := buildCandidate(t.Entry, a.BigLimit+1)
 	if why, err := asChanged(err); err != nil || why != "" {
 		res.Outcome, res.Reason = placeConflict, why
@@ -295,13 +304,18 @@ func (a Archiver) publishPlacement(
 		removeJoin(&err, candidate)
 		return res, err
 	}
+	res.Published = true
 	info, err := os.Stat(t.Entry.Path)
 	if err != nil {
 		return res, err
 	}
-	res.Outcome, res.Size, res.Preferred = placePlaced, info.Size(), info.Size() < compactLimit
+	res.Size, res.Preferred = info.Size(), info.Size() < compactLimit
+	if err := syncDir(filepath.Dir(t.Entry.Path)); err != nil {
+		return res, err
+	}
+	res.Outcome = placePlaced
 	logger.Infof(ctx, "placed %s (%d -> %d bytes), original at %s", t.Entry.Path, t.Entry.Version.Size, res.Size, backup)
-	return res, syncDir(filepath.Dir(t.Entry.Path))
+	return res, nil
 }
 
 // HostedProjectDir returns the private session directory omp-hosted gives omp for project directory cwd: one

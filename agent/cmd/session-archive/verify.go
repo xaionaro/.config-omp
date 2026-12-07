@@ -265,8 +265,15 @@ func (v OmpResumeVerifier) resume(
 	if errors.Is(closeErr, os.ErrClosed) {
 		closeErr = nil
 	}
-	if outcome := errors.Join(protocolErr, cmd.Wait()); outcome != nil {
+	outcome := errors.Join(protocolErr, cmd.Wait())
+	switch {
+	case outcome == nil:
+	case errors.As(protocolErr, &RequestFailedError{}):
+		// Stock answered and refused the transcript: a verdict about the journal.
 		return nil, Reason(fmt.Sprintf("omp resume of %q: %v (stderr: %s)", transcript, outcome, bytes.TrimSpace(stderr.Bytes()))), closeErr
+	default:
+		// EOF, a timeout, a protocol break or an exit says nothing about the journal: an operational failure.
+		return nil, "", errors.Join(ResumeError{Transcript: transcript, Err: outcome, Stderr: string(bytes.TrimSpace(stderr.Bytes()))}, closeErr)
 	}
 	return responses, "", closeErr
 }
@@ -469,4 +476,28 @@ type RequestFailedError struct {
 // Example: `omp RPC request 1 failed: {"type":"response","id":"1","success":false}`.
 func (e RequestFailedError) Error() string {
 	return "omp RPC request " + e.ID + " failed: " + e.Line
+}
+
+// ResumeError is a verifying resume that failed without stock refusing the transcript: it ended, timed out or broke
+// the protocol. It proves nothing about the journal.
+//
+// Example: ResumeError{Transcript: "/s/0.jsonl", Err: io.ErrUnexpectedEOF}.
+type ResumeError struct {
+	Transcript string
+	Err        error
+	Stderr     string
+}
+
+// Error names the transcript, the cause and stock's stderr.
+//
+// Example: `omp resume of "/s/0.jsonl" failed: unexpected EOF (stderr: ...)`.
+func (e ResumeError) Error() string {
+	return "omp resume of " + strconv.Quote(e.Transcript) + " failed: " + e.Err.Error() + " (stderr: " + e.Stderr + ")"
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.Is(err, context.DeadlineExceeded).
+func (e ResumeError) Unwrap() error {
+	return e.Err
 }

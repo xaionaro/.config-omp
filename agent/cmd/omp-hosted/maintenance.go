@@ -101,10 +101,16 @@ type PlaceReport struct {
 	Size      int64  `json:"size"`
 	Preferred bool   `json:"preferred"`
 	Reason    string `json:"reason"`
+	// Published says the original was already replaced; Outcome reports a failure then only if durability was not
+	// confirmed.
+	Published bool `json:"published"`
+	// Known says a report was read at all: without one nothing is known about the journal.
+	Known bool `json:"-"`
 }
 
 // ParsePlaceResult reads a placement's outcome from its exit status and stdout: the status decides the outcome,
-// and the report is required for every outcome but a failure.
+// and the report is required for every outcome but a failure, whose report, when present, says whether the
+// original was already replaced.
 //
 // Example: outcome, report, err := ParsePlaceResult(out, code).
 func ParsePlaceResult(
@@ -120,12 +126,16 @@ func ParsePlaceResult(
 	case placeExitConflict:
 		outcome = PlaceConflict
 	default:
-		return PlaceFailed, PlaceReport{}, nil
+		outcome = PlaceFailed
 	}
 	var report PlaceReport
 	if err := json.Unmarshal(bytes.TrimSpace(stdout), &report); err != nil {
+		if outcome == PlaceFailed {
+			return PlaceFailed, PlaceReport{}, nil
+		}
 		return PlaceFailed, PlaceReport{}, PlaceReportError{ExitCode: exitCode, Err: err}
 	}
+	report.Known = true
 	return outcome, report, nil
 }
 
@@ -654,9 +664,18 @@ func (m Maintainer) finishHandoff(
 		s.unmet = true
 		notice = "omp-hosted: the journal is not compactable (" + placeFailureText(report, err) + "); the original " +
 			"is kept, backed up at " + report.Backup + ", and the bound stays unmet"
-	default:
+	case PlaceFailed:
+		if !report.Known || report.Published {
+			// The journal may already be the candidate, or nothing is known: no automatic start on it.
+			m.closeBinding(ctx, sel)
+			m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Continuation: ContinuationNone})
+			m.Term.Notice(manualRecoveryNotice(s.journal, report))
+			return HandoffError{Journal: s.journal, Step: "placing the journal", Err: PlaceUnprovenError{
+				Journal: s.journal, Backup: report.Backup, Cause: placeFailureText(report, err)}}
+		}
 		s.unmet = true
-		notice = "omp-hosted: placing the journal failed (" + placeFailureText(report, err) + "); the bound stays unmet"
+		notice = "omp-hosted: placing the journal failed (" + placeFailureText(report, err) + "); the original is " +
+			"unchanged and the bound stays unmet"
 	}
 	switch cut {
 	case SealForced:
@@ -1184,4 +1203,37 @@ func (m Maintainer) terminated(
 	retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), retireGrace+2*settleGrace)
 	defer cancel()
 	return errors.Join(ctx.Err(), s.gen.Retire(retireCtx), s.gen.Close())
+}
+
+// manualRecoveryNotice tells the user how to recover a journal whose placement ended without proof of its state.
+//
+// Example: m.Term.Notice(manualRecoveryNotice(s.journal, report)).
+func manualRecoveryNotice(
+	journal string,
+	report PlaceReport,
+) string {
+	backup := report.Backup
+	if backup == "" {
+		backup = "(no backup was reported)"
+	}
+	return "omp-hosted: archiving " + journal + " ended without proof of its state, so the session is not restarted; " +
+		"the original is backed up at " + backup + ". Check the journal, restore it from the backup if needed, and " +
+		"reopen it with `command omp --resume " + journal + "`"
+}
+
+// PlaceUnprovenError is a placement that failed after it may have replaced the journal, or without any report.
+//
+// Example: PlaceUnprovenError{Journal: "/h/p/x.jsonl", Backup: "/b/x.jsonl", Cause: "sync: input/output error"}.
+type PlaceUnprovenError struct {
+	Journal string
+	Backup  string
+	Cause   string
+}
+
+// Error names the journal, its backup and the cause.
+//
+// Example: `placement of "/h/p/x.jsonl" is unproven (sync failed); original at "/b/x.jsonl"`.
+func (e PlaceUnprovenError) Error() string {
+	return "placement of " + strconv.Quote(e.Journal) + " is unproven (" + e.Cause + "); original at " +
+		strconv.Quote(e.Backup)
 }

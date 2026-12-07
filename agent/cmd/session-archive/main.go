@@ -368,8 +368,8 @@ func runArchiveDuty(
 
 // runPlace waits a bounded time for the run lock (contention is a failure: the launcher waits on this result),
 // places the stopped version expect of the journal and writes its PlaceResult as one JSON line to out; an outcome
-// other than placed is a PlaceOutcomeError after the line is written. An error writes no line: the launcher then
-// knows only that placement failed, never that the original is unchanged.
+// other than placed is a PlaceOutcomeError after the line is written. An operational failure still writes its line,
+// with outcome failed and whether the original was already replaced (published), before the error.
 //
 // Example: err := runPlace(ctx, roots, f, expect, build, os.Stdout).
 func runPlace(
@@ -395,16 +395,20 @@ func runPlace(
 	a.Live = LiveCheck{Leases: OmpLeaseQuery{Binary: build.Path, Build: build}}
 	a.Stock = build
 	a.Verifier = OmpResumeVerifier{Binary: build.Path, Build: build, Scratch: store.Scratch()}
-	res, err := a.Place(ctx, *f.Path, expect, SessionID(*f.Session))
-	if err != nil {
-		return err
+	res, placeErr := a.Place(ctx, *f.Path, expect, SessionID(*f.Session))
+	if placeErr != nil && res.Outcome == placePlaced {
+		// An operational failure is never reported as placed; Published still says what was observed.
+		res.Outcome = placeFailed
 	}
 	line, err := json.Marshal(res)
 	if err != nil {
-		return err
+		return errors.Join(placeErr, err)
 	}
 	if _, err := fmt.Fprintln(out, string(line)); err != nil {
-		return err
+		return errors.Join(placeErr, err)
+	}
+	if placeErr != nil {
+		return placeErr
 	}
 	if res.Outcome != placePlaced {
 		return PlaceOutcomeError{Outcome: res.Outcome}

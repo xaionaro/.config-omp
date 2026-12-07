@@ -68,7 +68,7 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 		"*extensionHandlers.modeControl*) echo '{\"key\":\"extensionHandlers.modeControl\",\"value\":true}'; exit 0;;\n"+
 		"esac\nexec sleep 300\n")
 	r.m = Maintainer{
-		Host:     Host{Stock: stock, Archive: "/bin/false", Scope: testScope},
+		Host:     Host{Stock: stock, Archive: unchangedArchive(t, dir), Scope: testScope},
 		Term:     &Terminal{in: devnull, out: out},
 		Control:  control,
 		UnmetDir: filepath.Join(dir, "unmet"),
@@ -344,4 +344,15 @@ func TestSettledCutRetiresBySignalOnlyWhileStillSettled(t *testing.T) {
 		assert.False(t, r.termed(), "nothing was signaled")
 		assert.Same(t, g, r.s.gen, "no successor started; Run takes the ordinary-exit route")
 	})
+}
+
+// unchangedArchive writes an archiver that fails before touching the journal, reporting it unchanged.
+func unchangedArchive(
+	t *testing.T,
+	dir string,
+) string {
+	t.Helper()
+	path := filepath.Join(dir, "archive-unchanged")
+	writeExecutable(t, path, "#!/bin/sh\necho '{\"outcome\":\"failed\",\"published\":false}'\nexit 1\n")
+	return path
 }
