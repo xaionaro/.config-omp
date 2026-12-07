@@ -12,6 +12,8 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	"golang.org/x/sys/unix"
+
+	"omp.local/stockbuild"
 )
 
 const (
@@ -96,7 +98,10 @@ func (e ConfigError) Error() string {
 // Example: Archiver{Store: s, Live: LiveCheck{Leases: OmpLeaseQuery{Binary: "omp"}}, Mover: m, Verifier: v,
 // MinAge: defaultMinAge, BigLimit: bigLimit, Now: time.Now()}.Run(ctx, subcommandAll).
 type Archiver struct {
-	Store    Store
+	Store Store
+	// Stock, set for a hosted place, is the cut's pinned stock executable; it must be unmodified when the
+	// placement is published.
+	Stock    *stockbuild.Binding
 	Live     LiveCheck
 	Mover    Mover
 	Verifier ResumeVerifier

@@ -344,3 +344,29 @@ func TestPlaceActsOnlyOnTheStoppedSession(t *testing.T) {
 	assert.Empty(t, res.Backup, "nothing is backed up")
 	assert.Equal(t, sum, fileSum(t, path), "and nothing changes")
 }
+
+func TestHostedLeaseQueryUsesThePinnedBuildAcrossAnUpdate(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	stock := filepath.Join(dir, "omp")
+	install := func(script string) {
+		syscall.ForkLock.RLock()
+		err := os.WriteFile(stock+".new", []byte(script), 0o700)
+		syscall.ForkLock.RUnlock()
+		require.NoError(t, err)
+		require.NoError(t, os.Rename(stock+".new", stock))
+	}
+	install("#!/bin/sh\necho '{\"held\":[\"B\"],\"unknown\":[]}'\n")
+	build, err := stockbuild.Select(stock)
+	require.NoError(t, err)
+	defer build.Close()
+	install("#!/bin/sh\nexit 1\n")
+
+	report, err := OmpLeaseQuery{Binary: stock, Build: build}.Query(context.Background(), []SessionID{"B"})
+
+	require.NoError(t, err, "the update renamed over the path; the pinned build still answers")
+	assert.Equal(t, []SessionID{"B"}, report.Held)
+	require.NoError(t, os.Remove(stock))
+	_, err = OmpLeaseQuery{Binary: stock, Build: build}.Query(context.Background(), []SessionID{"B"})
+	assert.NoError(t, err, "an absent path is no change either")
+}

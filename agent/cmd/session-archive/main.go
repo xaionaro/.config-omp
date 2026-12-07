@@ -205,6 +205,8 @@ func run(
 			Omp:     fset.String("omp", ompBinary, "the stock path the verifier's resumes show as argv[0]"),
 			OmpFD: fset.Int("omp-fd", 0,
 				"an inherited descriptor of the cut's pinned stock executable; both resumes exec exactly it"),
+			OmpWitness: fset.String("omp-witness", "",
+				"the selecting parent's dev:ino:size:mtime-ns witness of the -omp-fd executable"),
 			LockWait: fset.Duration("lock-wait", defaultPlaceLockWait, "how long to wait for a running archive run"),
 		}
 		if err := parseFlags(fset, args[1:]); err != nil {
@@ -217,7 +219,7 @@ func run(
 		if *f.OmpFD < stockbuild.AnchoredFD {
 			return UsageError{Problem: missingFlagProblem, Name: "omp-fd"}
 		}
-		build, err := stockbuild.From(os.NewFile(uintptr(*f.OmpFD), *f.Omp), *f.Omp)
+		build, err := stockbuild.Adopt(os.NewFile(uintptr(*f.OmpFD), *f.Omp), *f.Omp, *f.OmpWitness)
 		if err != nil {
 			return err
 		}
@@ -267,8 +269,10 @@ type placeFlags struct {
 	Session *string
 	Omp     *string
 	// OmpFD is the inherited descriptor of the cut's pinned stock executable.
-	OmpFD    *int
-	LockWait *time.Duration
+	OmpFD *int
+	// OmpWitness is the selecting parent's witness of the OmpFD executable.
+	OmpWitness *string
+	LockWait   *time.Duration
 }
 
 // ParseStoppedVersion reads a stopped version written as dev:ino:size:mtime-ns; ok is false for any other text.
@@ -388,6 +392,8 @@ func runPlace(
 		return err
 	}
 	a := newArchiver(store, *f.Omp, false, defaultMinAge)
+	a.Live = LiveCheck{Leases: OmpLeaseQuery{Binary: build.Path, Build: build}}
+	a.Stock = build
 	a.Verifier = OmpResumeVerifier{Binary: build.Path, Build: build, Scratch: store.Scratch()}
 	res, err := a.Place(ctx, *f.Path, expect, SessionID(*f.Session))
 	if err != nil {

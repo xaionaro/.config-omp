@@ -172,6 +172,11 @@ func (a Archiver) Place(
 	if _, why, err := a.preserveTargetBlobs(ctx, t); err != nil || why != "" {
 		return PlaceResult{Outcome: placeConflict, Path: path, Backup: backup, Size: v.Size, Reason: why}, err
 	}
+	if a.Stock != nil {
+		if err := a.Stock.Check(); err != nil {
+			return PlaceResult{Outcome: placeConflict, Path: path, Backup: backup, Size: v.Size}, err
+		}
+	}
 	return a.publishPlacement(ctx, t, backup)
 }
 

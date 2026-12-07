@@ -98,3 +98,43 @@ func TestBindingRefusesAModifiedPinnedFile(t *testing.T) {
 		t.Fatalf("a modified pinned file is an operational failure, got %v", err)
 	}
 }
+
+func TestAdoptChecksTheParentsWitnessNotTheCurrentState(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "omp")
+	install(t, path, "B")
+	parent, err := Select(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	witness := parent.Witness()
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := Adopt(f, path, witness)
+	if err != nil {
+		t.Fatalf("the unchanged file matches its witness: %v", err)
+	}
+	if err := child.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+	f, err = os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := Adopt(f, path, witness); !errors.As(err, &ModifiedError{}) {
+		t.Fatalf("a file modified between selection and import is refused, got %v", err)
+	}
+	if _, err := Adopt(f, path, "x"); !errors.As(err, &WitnessError{}) {
+		t.Fatalf("a malformed witness is refused, got %v", err)
+	}
+}

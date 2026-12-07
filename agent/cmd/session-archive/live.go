@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
+
+	"omp.local/stockbuild"
 )
 
 const (
@@ -107,6 +109,8 @@ type LeaseQuery interface {
 // Example: OmpLeaseQuery{Binary: "omp"}.Query(ctx, ids).
 type OmpLeaseQuery struct {
 	Binary string
+	// Build, when set, is the cut's pinned stock executable; the query execs that open file instead of Binary.
+	Build *stockbuild.Binding
 }
 
 // Query runs `omp session lease --json -- <ids>` under leaseTimeout and parses its {held, unknown} report; a
@@ -126,6 +130,12 @@ func (q OmpLeaseQuery) Query(
 	}
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, q.Binary, args...)
+	if q.Build != nil {
+		var err error
+		if cmd, err = q.Build.Command(ctx, args...); err != nil {
+			return LeaseReport{}, err
+		}
+	}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = childWaitDelay
 	if err := cmd.Run(); err != nil {

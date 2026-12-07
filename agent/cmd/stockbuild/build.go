@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -117,17 +118,17 @@ func Select(path string) (*Binding, error) {
 	if err != nil {
 		return nil, SelectionError{Path: path, Err: err}
 	}
-	b, err := From(f, path)
+	b, err := from(f, path)
 	if err != nil {
 		return nil, errors.Join(SelectionError{Path: path, Err: err}, f.Close())
 	}
 	return b, nil
 }
 
-// From pins the already open executable f, selected from path; the binding owns f.
+// from pins the already open executable f, selected from path, at its current state; the binding owns f.
 //
-// Example: b, err := From(os.NewFile(stockbuild.AnchoredFD, "omp"), "/home/u/.local/bin/omp").
-func From(
+// Example: b, err := from(f, "/home/u/.local/bin/omp").
+func from(
 	f *os.File,
 	path string,
 ) (*Binding, error) {
@@ -195,4 +196,56 @@ func (b *Binding) Close() error {
 // Example: if !sel.Same(s.stock) { query sel too }.
 func (b *Binding) Same(o *Binding) bool {
 	return b != nil && o != nil && b.id == o.id
+}
+
+// Witness writes the pinned version as a fixed-field record, dev:ino:size:mtime-ns, for a child that adopts the
+// same open file.
+//
+// Example: "2049:12:1000:1765000000000000000".
+func (b *Binding) Witness() string {
+	return strconv.FormatUint(b.id.Dev, 10) + ":" + strconv.FormatUint(b.id.Ino, 10) + ":" +
+		strconv.FormatInt(b.id.Size, 10) + ":" + strconv.FormatInt(b.id.ModNs, 10)
+}
+
+// Adopt takes over an inherited open executable f, selected from path by a parent whose Witness is witness, and
+// checks it against that witness rather than taking its current state as the baseline; the binding owns f.
+//
+// Example: b, err := Adopt(os.NewFile(AnchoredFD, path), path, witness).
+func Adopt(
+	f *os.File,
+	path string,
+	witness string,
+) (*Binding, error) {
+	var id identity
+	fields := strings.Split(witness, ":")
+	if len(fields) != 4 {
+		return nil, WitnessError{Witness: witness}
+	}
+	var errs [4]error
+	id.Dev, errs[0] = strconv.ParseUint(fields[0], 10, 64)
+	id.Ino, errs[1] = strconv.ParseUint(fields[1], 10, 64)
+	id.Size, errs[2] = strconv.ParseInt(fields[2], 10, 64)
+	id.ModNs, errs[3] = strconv.ParseInt(fields[3], 10, 64)
+	if err := errors.Join(errs[:]...); err != nil {
+		return nil, WitnessError{Witness: witness}
+	}
+	b := &Binding{Path: path, file: f, id: id}
+	if err := b.Check(); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// WitnessError is a witness that is not a dev:ino:size:mtime-ns record.
+//
+// Example: WitnessError{Witness: "x"}.
+type WitnessError struct {
+	Witness string
+}
+
+// Error quotes the witness.
+//
+// Example: `invalid stock witness "x"`.
+func (e WitnessError) Error() string {
+	return "invalid stock witness " + strconv.Quote(e.Witness)
 }

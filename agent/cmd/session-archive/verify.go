@@ -116,6 +116,12 @@ func (v OmpResumeVerifier) Verify(
 			return "", err
 		}
 		resp, rejection, err := v.resume(ctx, copyPath, filepath.Join(scratch, fmt.Sprintf("%s-%d", sessionsDirName, i)))
+		// A result of any kind from a modified build is an operational failure, never a verdict on the journal.
+		if v.Build != nil {
+			if checkErr := v.Build.Check(); checkErr != nil {
+				return "", checkErr
+			}
+		}
 		if err != nil || rejection != "" {
 			return rejection, err
 		}

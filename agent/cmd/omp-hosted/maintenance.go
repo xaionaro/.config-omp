@@ -777,7 +777,7 @@ func (m Maintainer) place(
 	}
 	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-session", sessionID,
 		"-omp", sel.Path,
-		"-omp-fd", strconv.Itoa(stockbuild.AnchoredFD), "-lock-wait", wait.String())
+		"-omp-fd", strconv.Itoa(stockbuild.AnchoredFD), "-omp-witness", sel.Witness(), "-lock-wait", wait.String())
 	cmd.ExtraFiles = []*os.File{sel.File()}
 	leaf, err := m.Host.Scope.Leaf("place")
 	if err != nil {
