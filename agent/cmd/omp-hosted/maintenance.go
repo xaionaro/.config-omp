@@ -688,11 +688,6 @@ func (m Maintainer) forcedCut(
 	if !ok {
 		return nil
 	}
-	if !ceilingHolds(s) {
-		m.Term.Open(s.gen.PTY)
-		m.evaluate(ctx, s)
-		return nil
-	}
 	sel, ok := m.selectForCut(ctx, s, cut, sealed)
 	if !ok {
 		return nil
@@ -702,6 +697,17 @@ func (m Maintainer) forcedCut(
 		m.Term.Notice(forcedSealWarning)
 	case SealForcedGoal:
 		m.Term.Notice(forcedGoalWarning)
+	}
+	// Selection and the warning may have taken a while: a final current sample must still support the cut against
+	// both earlier ones, and the journal, read last with nothing blocking before the signal, must still be the
+	// same file at the ceiling.
+	final, err := m.sample(ctx, s)
+	if err != nil || !sameCut(cut, before, final, s) || !sameCut(cut, sealed, final, s) || !ceilingHolds(s) {
+		m.closeBinding(ctx, sel)
+		m.Term.Open(s.gen.PTY)
+		m.Term.Notice(forcedCutDroppedNotice)
+		m.evaluate(ctx, s)
+		return nil
 	}
 	if err := s.gen.Retire(ctx); err != nil {
 		m.closeBinding(ctx, sel)

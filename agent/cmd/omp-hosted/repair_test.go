@@ -271,3 +271,40 @@ func TestAPlacementAttemptsLeftoverIsKilledWithItsLeaf(t *testing.T) {
 	require.NoError(t, convErr)
 	assert.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "the escaped verifier child is gone with the attempt's leaf")
 }
+
+func TestAForcedCutRechecksTheJournalAfterStockSelection(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		during  func(r *cutRig)
+		retired bool
+	}{
+		"truncated below the ceiling": {during: func(r *cutRig) { _ = os.Truncate(r.journal, ceilingSize-1) }},
+		"replaced at the same path": {during: func(r *cutRig) {
+			_ = os.WriteFile(r.journal+".new", nil, 0o600)
+			_ = os.Truncate(r.journal+".new", ceilingSize)
+			_ = os.Rename(r.journal+".new", r.journal)
+		}},
+		"unchanged at the ceiling": {during: func(*cutRig) {}, retired: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newCutRig(t, fakeState{busy: true})
+			r.m.Budget = time.Second
+			stock := r.m.Host.Stock
+			r.m.Host.ResolveStock = func() (string, error) {
+				tc.during(r)
+				return stock, nil
+			}
+			ctx := context.Background()
+
+			_ = r.decide(t, true, ceilingSize)
+
+			if tc.retired {
+				assert.True(t, r.termed(), "an unchanged ceiling journal is cut")
+				return
+			}
+			r.assertUntouched(t)
+			require.NoError(t, r.s.gen.Retire(ctx))
+		})
+	}
+}

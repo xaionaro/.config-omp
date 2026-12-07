@@ -30,6 +30,13 @@ const (
 	// forcedSealWarning is shown before the only mid-turn cut of a non-goal session.
 	//
 	// Example: printed when a busy session's journal reaches 200 MiB.
+	// forcedCutDroppedNotice withdraws a ceiling warning whose cut was not taken because the session or journal
+	// changed before the signal.
+	//
+	// Example: the journal was rewritten below 200 MiB while stock omp was being selected.
+	forcedCutDroppedNotice = "omp-hosted: the session or its journal changed before the stop; nothing was stopped, " +
+		"and the session goes on"
+
 	forcedSealWarning = "omp-hosted: the journal reached 200 MiB mid-turn; stopping the session now. Unfinished work " +
 		"continues natively and may repeat effects it already had; queued input will not be replayed and may need to " +
 		"be entered again."
