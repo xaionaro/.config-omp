@@ -26,7 +26,10 @@ Achieve all applicable goals; this order governs conflicts, scheduling, and incr
 
 - Make illegal states unrepresentable.
 - Compression is intelligence. Thrive for more flexibility with less complexity. Thrive for discovering reusable structure (and smaller if possible), so that many separate observations can be understood through a smaller set of concepts, rules, and models.
-- Choose the correct, clean solution even when it is harder than the easy or convenient one. Meet applicable requirements and contracts, including promised cases, regardless of frequency. Take on other concerns only with evidence of both a credible trigger in supported use and a material consequence, such as a wrong result users rely on or permanent data loss. Weigh that consequence against the remedy's cost and regression risk to the main path. Handle supported rare cases that can permanently lose data. Leave unsupported or immaterial concerns out of implementation and review blockers; if raised in review, state why they do not justify work.
+- Choose the correct, clean solution even when it is harder than the easy, "practical", or convenient one.
+- Honor requirements and contracts even in rare cases. Handle supported cases that risk permanent data loss.
+- Apply the [growth rule](#inspiration-ideas) separately. Growth alone is not evidence for unrelated inputs or failures.
+- Address other concerns only with evidence of a credible trigger in supported use and a material consequence. Weigh the consequence against fix cost and regression risk to the main path. Explain why any unsupported or immaterial concern raised in review does not block the change.
 - **Read before using.** Before first use of any package or library, read its API surface in documentation or source. Do not guess signatures, defaults, or behavior.
 - Prefer established, adequate implementations over reimplementing functionality. Search for them before writing from scratch. Follow the language-specific standard-library and third-party dependency policy.
 - Prefer reusable domain primitives over one-off code.
