@@ -3,14 +3,16 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
+
+	"omp.local/unmetrecord"
 )
 
 // `place` is the live counterpart of `big` for omp-hosted: the launcher has stopped the generation that wrote a
@@ -116,9 +118,12 @@ type PlaceResult struct {
 	Reason Reason `json:"reason,omitempty"`
 	// Session is the stopped session the placement acted for.
 	Session SessionID `json:"session"`
-	// Unchanged is the positive receipt that, after a placement that did not publish, the journal is still exactly
-	// the stopped version.
+	// Unchanged is the positive receipt of a completed refusal (no candidate, or the verifier's verdict): with the
+	// candidate removed and the backup kept, the final guards found the journal still exactly the stopped version,
+	// unheld, with the selected stock. Errors never carry it.
 	Unchanged bool `json:"unchanged"`
+	// Checked is the stopped version this placement checked, dev:ino:size:mtime-ns.
+	Checked string `json:"checked"`
 	// Result is the placed journal's dev:ino:size:mtime-ns, for the successor to be anchored to.
 	Result string `json:"result,omitempty"`
 	// Published reports that the candidate was renamed over the journal: from then on the original is only in Backup.
@@ -135,6 +140,13 @@ type StoppedVersion struct {
 	Ino   uint64
 	Size  int64
 	ModNs int64
+}
+
+// String writes s as dev:ino:size:mtime-ns.
+//
+// Example: "2049:1234:157286400:1765000000000000000".
+func (s StoppedVersion) String() string {
+	return unmetrecord.Version{Dev: s.Dev, Ino: s.Ino, Size: s.Size, ModNs: s.ModNs}.String()
 }
 
 // matches reports whether v is the stopped version.
@@ -160,13 +172,7 @@ func (a Archiver) Place(
 	sessionID SessionID,
 ) (PlaceResult, error) {
 	res, err := a.place(ctx, path, expect, sessionID)
-	res.Path, res.Session = path, sessionID
-	if !res.Published {
-		// A positive receipt only: the journal is read again and must still be the stopped version.
-		if v, statErr := statVersion(path); statErr == nil && expect.matches(v) {
-			res.Unchanged = true
-		}
-	}
+	res.Path, res.Session, res.Checked = path, sessionID, expect.String()
 	return res, err
 }
 
@@ -301,33 +307,31 @@ func (a Archiver) publishPlacement(
 		res.Outcome, res.Reason = placeConflict, why
 		return res, err
 	}
-	if rejection == "" {
+	structural := rejection != ""
+	if !structural {
 		rejection, err = a.Verifier.Verify(ctx, t.Entry.Path, candidate)
 	}
 	if err != nil {
+		// An operational failure (transport, wait, cleanup) proves nothing about the journal: no receipt.
 		removeJoin(&err, candidate)
 		return res, err
 	}
 	if rejection != "" {
-		removeJoin(&err, candidate)
-		res.Outcome, res.Reason = placeNotCompactable, rejection
-		return res, err
+		return a.refusePlacement(ctx, t, candidate, res, rejection, structural)
 	}
-	why, err := a.targetBlocker(ctx, t, true)
-	if err != nil || why != "" {
-		removeJoin(&err, candidate)
-		res.Outcome, res.Reason = placeConflict, why
-		return res, err
-	}
-	// The verdict counts only from the build selected for the cut, checked after the final liveness query.
-	if a.Stock != nil {
-		if err := a.Stock.Check(); err != nil {
-			removeJoin(&err, candidate)
-			return res, err
-		}
-	}
+	// The candidate is prepared, and its identity taken, before the final guards: nothing changes it after them.
 	if err := os.Chtimes(candidate, time.Time{}, t.Entry.Version.ModTime()); err != nil {
 		removeJoin(&err, candidate)
+		return res, err
+	}
+	staged, err := statVersion(candidate)
+	if err != nil {
+		removeJoin(&err, candidate)
+		return res, err
+	}
+	if why, err := a.finalGuard(ctx, t); err != nil || why != "" {
+		removeJoin(&err, candidate)
+		res.Outcome, res.Reason = placeConflict, why
 		return res, err
 	}
 	if err := os.Rename(candidate, t.Entry.Path); err != nil {
@@ -335,15 +339,20 @@ func (a Archiver) publishPlacement(
 		return res, err
 	}
 	res.Published = true
-	info, err := os.Stat(t.Entry.Path)
-	if err != nil {
-		return res, err
-	}
-	res.Size, res.Preferred = info.Size(), info.Size() < compactLimit
-	res.Result = versionText(info)
 	if err := syncDir(filepath.Dir(t.Entry.Path)); err != nil {
 		return res, err
 	}
+	// The named result is the staged candidate itself, not whatever a later stat at the path finds.
+	now, err := statVersion(t.Entry.Path)
+	if err != nil {
+		return res, err
+	}
+	// A rename changes ctime only; identity, size and mtime are the staged candidate's.
+	if recordVersion(now) != recordVersion(staged) {
+		return res, PlacedIdentityError{Path: t.Entry.Path}
+	}
+	res.Size, res.Preferred = staged.Size, staged.Size < compactLimit
+	res.Result = recordVersion(staged).String()
 	res.Outcome = placePlaced
 	logger.Infof(ctx, "placed %s (%d -> %d bytes), original at %s", t.Entry.Path, t.Entry.Version.Size, res.Size, backup)
 	return res, nil
@@ -419,14 +428,75 @@ func (e NotOversizedError) Error() string {
 		strconv.FormatInt(e.Limit, 10) + "-byte limit"
 }
 
-// versionText writes info's version as dev:ino:size:mtime-ns, the form omp-hosted anchors a successor to.
+// refusePlacement ends a placement whose candidate was refused, structurally (no viable candidate) or by the
+// verifier's completed verdict: the candidate is removed, then the final guards run, and only when they all hold is
+// the original receipted Unchanged.
 //
-// Example: "2049:12:4194304:1765000000000000000".
-func versionText(info os.FileInfo) string {
-	var dev, ino uint64
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		dev, ino = uint64(st.Dev), st.Ino
+// Example: return a.refusePlacement(ctx, t, candidate, res, rejection, false).
+func (a Archiver) refusePlacement(
+	ctx context.Context,
+	t bigTarget,
+	candidate string,
+	res PlaceResult,
+	rejection Reason,
+	structural bool,
+) (PlaceResult, error) {
+	res.Outcome, res.Reason = placeNotCompactable, rejection
+	if !structural {
+		res.Reason = Reason("the verifier refused the candidate: " + string(rejection))
 	}
-	return strconv.FormatUint(dev, 10) + ":" + strconv.FormatUint(ino, 10) + ":" +
-		strconv.FormatInt(info.Size(), 10) + ":" + strconv.FormatInt(info.ModTime().UnixNano(), 10)
+	if err := os.Remove(candidate); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return res, err
+	}
+	why, err := a.finalGuard(ctx, t)
+	if err != nil {
+		return res, err
+	}
+	if why != "" {
+		res.Outcome, res.Reason = placeConflict, why
+		return res, nil
+	}
+	res.Unchanged = true
+	return res, nil
+}
+
+// finalGuard is the last check before a placement acts or receipts: nothing holds t (liveness and ancestry), the
+// journal is still t's version, and the selected stock is still the build the verdict came from.
+//
+// Example: why, err := a.finalGuard(ctx, t).
+func (a Archiver) finalGuard(
+	ctx context.Context,
+	t bigTarget,
+) (Reason, error) {
+	why, err := a.targetBlocker(ctx, t, true)
+	if err != nil || why != "" {
+		return why, err
+	}
+	if a.Stock != nil {
+		if err := a.Stock.Check(); err != nil {
+			return "", err
+		}
+	}
+	now, err := statVersion(t.Entry.Path)
+	if err != nil {
+		return "", err
+	}
+	if now != t.Entry.Version {
+		return reasonChanged, nil
+	}
+	return "", nil
+}
+
+// PlacedIdentityError is a published placement whose path, after the rename and sync, is not the staged candidate.
+//
+// Example: PlacedIdentityError{Path: "/h/p/x.jsonl"}.
+type PlacedIdentityError struct {
+	Path string
+}
+
+// Error names the path.
+//
+// Example: `"/h/p/x.jsonl" is not the candidate placed there`.
+func (e PlacedIdentityError) Error() string {
+	return strconv.Quote(e.Path) + " is not the candidate placed there"
 }

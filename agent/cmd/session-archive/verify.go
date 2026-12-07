@@ -265,12 +265,14 @@ func (v OmpResumeVerifier) resume(
 	if errors.Is(closeErr, os.ErrClosed) {
 		closeErr = nil
 	}
-	outcome := errors.Join(protocolErr, cmd.Wait())
+	waitErr := cmd.Wait()
+	outcome := errors.Join(protocolErr, waitErr)
 	switch {
 	case outcome == nil:
-	case errors.As(protocolErr, &RequestFailedError{}):
-		// Stock answered and refused the transcript: a verdict about the journal.
-		return nil, Reason(fmt.Sprintf("omp resume of %q: %v (stderr: %s)", transcript, outcome, bytes.TrimSpace(stderr.Bytes()))), closeErr
+	case errors.As(protocolErr, &RequestFailedError{}) && waitErr == nil && closeErr == nil:
+		// Stock answered, refused the transcript and ended cleanly: a verdict about the journal. A refusal beside a
+		// failed exit or cleanup is no completed verdict.
+		return nil, Reason(fmt.Sprintf("omp resume of %q: %v (stderr: %s)", transcript, outcome, bytes.TrimSpace(stderr.Bytes()))), nil
 	default:
 		// EOF, a timeout, a protocol break or an exit says nothing about the journal: an operational failure.
 		return nil, "", errors.Join(ResumeError{Transcript: transcript, Err: outcome, Stderr: string(bytes.TrimSpace(stderr.Bytes()))}, closeErr)

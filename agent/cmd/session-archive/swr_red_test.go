@@ -138,3 +138,20 @@ func TestSWRRow7BorrowedProjection(t *testing.T) {
 	require.True(t, bool(hit), "the eval witness after the nulls")
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(32<<10), "the projection allocates per content block")
 }
+
+func TestSWRRow4ACompletedRefusalIsReceiptedUnchanged(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	path := writeHostedJournal(t, e, "p/live.jsonl", "", testNow)
+	a := e.archiver(t, fakeLeases{}, testRejectionError{}, false)
+
+	res, err := a.Place(e.ctx(), path, stopped(t, path), headerID(t, path))
+
+	require.NoError(t, err)
+	assert.Equal(t, placeNotCompactable, res.Outcome)
+	assert.Contains(t, string(res.Reason), "verifier refused", "a verdict is told apart from no candidate")
+	assert.True(t, res.Unchanged, "the final guards held after the refusal")
+	assert.False(t, res.Published)
+	assert.Equal(t, stopped(t, path).String(), res.Checked)
+	assert.NotEmpty(t, res.Backup, "the independent backup is reported")
+}
