@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
@@ -13,35 +12,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// scopeChildEnv marks the re-executed test binary that acquires a real delegated scope for itself, leaving the
-// test runner where it is.
-const scopeChildEnv = "OMP_HOSTED_SCOPE_CHILD"
-
-// inOwnScope runs the calling test again in a child process that first acquires a real scope with AcquireScope; it
-// returns that scope in the child and nil in the parent, which has asserted the child passed.
-func inOwnScope(t *testing.T) *Scope {
-	t.Helper()
-	if os.Getenv(scopeChildEnv) == "" {
-		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.timeout=30s")
-		cmd.Env = append(os.Environ(), scopeChildEnv+"=1")
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "the scoped child failed:\n%s", out)
-		require.NotContains(t, string(out), "SKIP", "the child ran")
-		return nil
-	}
-	scope, err := AcquireScope(context.Background())
-	require.NoError(t, err, "this host offers user cgroup v2 delegation")
-	return scope
-}
+// testScope is the delegated scope TestMain acquired for the test binary.
+var testScope *Scope
 
 func TestALeafHoldsASetsidDescendantUntilItIsKilled(t *testing.T) {
 	t.Parallel()
-	scope := inOwnScope(t)
-	if scope == nil {
-		return
-	}
+	scope := testScope
 	require.NoError(t, scope.probe(context.Background()), "a leaf can be validated")
-	leaf, err := scope.Leaf("t-" + t.Name())
+	leaf, err := scope.Leaf("t")
 	require.NoError(t, err)
 	sentinel := exec.Command("sleep", "30")
 	require.NoError(t, sentinel.Start())
@@ -67,9 +45,6 @@ func TestALeafHoldsASetsidDescendantUntilItIsKilled(t *testing.T) {
 }
 
 func TestNoUserManagerMeansNoScope(t *testing.T) {
-	if os.Getenv(scopeChildEnv) != "" {
-		t.Skip("parent only")
-	}
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "none"))
 	self, err := selfCgroup()
 	require.NoError(t, err)

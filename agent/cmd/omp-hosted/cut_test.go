@@ -62,7 +62,7 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 	stock := filepath.Join(dir, "stock")
 	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700))
 	r.m = Maintainer{
-		Host:     Host{Stock: stock, Archive: "/bin/false"},
+		Host:     Host{Stock: stock, Archive: "/bin/false", Scope: testScope},
 		Term:     &Terminal{in: devnull, out: out},
 		Control:  control,
 		UnmetDir: filepath.Join(dir, "unmet"),

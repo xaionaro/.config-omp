@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -247,4 +248,26 @@ func TestADifferingBuildWithDisabledModeControlKeepsTheGoalRunning(t *testing.T)
 	require.NotNil(t, r.s.record)
 	assert.Equal(t, unmetReasonModeControlDisabled, r.s.record.Reason)
 	require.NoError(t, r.s.gen.Retire(ctx))
+}
+
+func TestAPlacementAttemptsLeftoverIsKilledWithItsLeaf(t *testing.T) {
+	t.Parallel()
+	r := newCutRig(t, fakeState{})
+	t.Cleanup(func() { _ = r.s.gen.Retire(context.Background()) })
+	pidFile := filepath.Join(r.dir, "verifier.pid")
+	archive := filepath.Join(r.dir, "archive")
+	script := "#!/bin/sh\nsetsid sh -c 'echo $$ > " + pidFile + "; exec sleep 60' >/dev/null 2>&1 </dev/null &\n" +
+		"while [ ! -s " + pidFile + " ]; do sleep 0.01; done\nexit 1\n"
+	require.NoError(t, os.WriteFile(archive, []byte(script), 0o700))
+	r.m.Host.Archive = archive
+	require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
+
+	_, _, err := r.m.place(context.Background(), r.journal, bindStock(t, r.m.Host.Stock))
+
+	assert.Error(t, err)
+	raw, readErr := os.ReadFile(pidFile)
+	require.NoError(t, readErr)
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	require.NoError(t, convErr)
+	assert.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "the escaped verifier child is gone with the attempt's leaf")
 }

@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -63,6 +65,8 @@ type Scope struct {
 	Unit string
 	// Path is the scope's absolute directory below cgroupRoot.
 	Path string
+	// leaves numbers the leaves made, so names never repeat within the scope.
+	leaves atomic.Uint64
 }
 
 // ScopeUnavailableError is a host without ordinary-user cgroup v2 delegation; the session is passed through
@@ -230,11 +234,11 @@ func (e LeafError) Unwrap() error {
 	return e.Err
 }
 
-// Leaf creates and opens the scope's leaf name; it must not exist yet.
+// Leaf creates and opens a fresh leaf named for its use, numbered so names never repeat in the scope.
 //
-// Example: leaf, err := scope.Leaf("gen-2").
-func (s *Scope) Leaf(name string) (*Leaf, error) {
-	path := filepath.Join(s.Path, name)
+// Example: leaf, err := scope.Leaf("gen-2") makes <scope>/gen-2.7.
+func (s *Scope) Leaf(use string) (*Leaf, error) {
+	path := filepath.Join(s.Path, use+"."+strconv.FormatUint(s.leaves.Add(1), 10))
 	if err := os.Mkdir(path, leafMode); err != nil {
 		return nil, LeafError{Path: path, Step: "create", Err: err}
 	}

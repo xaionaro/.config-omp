@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -51,7 +52,7 @@ func startShell(t *testing.T, script string) *Generation {
 	t.Helper()
 	sh, err := exec.LookPath("sh")
 	require.NoError(t, err)
-	g, err := StartGeneration(context.Background(), GenerationSpec{Number: 1, Stock: bindStock(t, sh), Args: []string{"-c", script}}, io.Discard)
+	g, err := StartGeneration(context.Background(), GenerationSpec{Number: 1, Stock: bindStock(t, sh), Args: []string{"-c", script}, Leaf: testLeaf(t)}, io.Discard)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = g.Close() })
 	return g
@@ -67,22 +68,34 @@ func TestRetireSettlesTheWholeFamily(t *testing.T) {
 		assert.Less(t, time.Since(start), retireGrace, "no forced kill was needed")
 		assertGroupGone(t, g)
 	})
-	t.Run("a background child holding the pty is part of the family", func(t *testing.T) {
+	t.Run("a setsid descendant without the pty is part of the family", func(t *testing.T) {
 		t.Parallel()
-		g := startShell(t, `sleep 60 & exit 0`)
+		ready := filepath.Join(t.TempDir(), "ready")
+		g := startShell(t, `setsid sh -c 'touch `+ready+`; exec sleep 60' >/dev/null 2>&1 </dev/null & `+
+			`while [ ! -f `+ready+` ]; do sleep 0.01; done; exit 0`)
 		<-g.Exited()
 		assert.Equal(t, 0, g.ExitCode())
-		require.NoError(t, g.Settle(context.Background(), 100*time.Millisecond))
+		require.ErrorAs(t, g.Settle(context.Background(), 100*time.Millisecond), &FamilyNotSettledError{},
+			"the main process's exit and the pty do not settle a family whose child lives on")
+		require.NoError(t, g.Retire(context.Background()))
 		assertGroupGone(t, g)
 	})
 }
 
-// assertGroupGone checks that no runnable member of g's process group remains (an unreaped zombie may).
+// assertGroupGone checks that g's leaf holds no live process.
 func assertGroupGone(t *testing.T, g *Generation) {
 	t.Helper()
-	alive, err := liveGroupMembers(g.cmd.Process.Pid)
+	populated, err := g.leaf.Populated()
 	require.NoError(t, err)
-	assert.Zero(t, alive, "no runnable member of the family remains")
+	assert.False(t, populated, "no member of the family remains")
+}
+
+// testLeaf makes a fresh leaf of the test scope.
+func testLeaf(t *testing.T) *Leaf {
+	t.Helper()
+	leaf, err := testScope.Leaf("t")
+	require.NoError(t, err)
+	return leaf
 }
 
 func TestNoticeComposition(t *testing.T) {

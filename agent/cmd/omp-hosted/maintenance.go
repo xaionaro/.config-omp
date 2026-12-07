@@ -736,6 +736,11 @@ func (m Maintainer) finishHandoff(
 		}
 	}
 	outcome, report, err := m.place(ctx, s.journal, sel)
+	if unsettled := (FamilyNotSettledError{}); errors.As(err, &unsettled) {
+		m.closeBinding(ctx, sel)
+		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: PlaceFailed, Continuation: ContinuationNone})
+		return HandoffError{Journal: s.journal, Step: "settling the placement attempt", Err: err}
+	}
 	notice := ""
 	switch outcome {
 	case PlacePlaced:
@@ -871,9 +876,17 @@ func (m Maintainer) place(
 	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-omp", sel.Path,
 		"-omp-fd", strconv.Itoa(stockbuild.AnchoredFD), "-lock-wait", wait.String())
 	cmd.ExtraFiles = []*os.File{sel.File()}
+	leaf, err := m.Host.Scope.Leaf("place")
+	if err != nil {
+		return PlaceFailed, PlaceReport{}, err
+	}
+	cmd.SysProcAttr = leaf.Attach(&syscall.SysProcAttr{})
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err = cmd.Run()
+	if settleErr := settleLeaf(ctx, leaf); settleErr != nil {
+		return PlaceFailed, PlaceReport{}, settleErr
+	}
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
@@ -1002,13 +1015,47 @@ func (m Maintainer) start(
 	args []string,
 	stock *stockbuild.Binding,
 ) (*Generation, error) {
-	return StartGeneration(ctx, GenerationSpec{
+	leaf, err := m.Host.Scope.Leaf("gen-" + strconv.Itoa(number))
+	if err != nil {
+		return nil, err
+	}
+	g, err := StartGeneration(ctx, GenerationSpec{
 		Number: number,
 		Stock:  stock,
 		Args:   m.Host.generationArgs(m.Extension, args),
 		Env:    append(os.Environ(), controlEnv+"="+m.Control.Path),
 		Size:   m.Term.Size(),
+		Leaf:   leaf,
 	}, m.Term.Output())
+	if err != nil {
+		return nil, errors.Join(err, leaf.Close())
+	}
+	return g, nil
+}
+
+// settleLeaf ends a placement attempt's family: once the archiver exited, its leaf, the verifier's resumes
+// included, must empty; at the budget's deadline or after settleGrace it is killed, and a family still alive
+// settleGrace later is a FamilyNotSettledError. A settled leaf is removed.
+//
+// Example: if err := settleLeaf(ctx, leaf); err != nil { no successor }.
+func settleLeaf(
+	ctx context.Context,
+	leaf *Leaf,
+) error {
+	wait, cancel := context.WithTimeout(ctx, settleGrace)
+	err := leaf.WaitEmpty(wait)
+	cancel()
+	if err != nil {
+		if err := leaf.Kill(); err != nil {
+			return err
+		}
+		wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleGrace)
+		defer cancel()
+		if err := leaf.WaitEmpty(wait); err != nil {
+			return FamilyNotSettledError{Leaf: leaf.Path, Err: err}
+		}
+	}
+	return leaf.Close()
 }
 
 // joinClose closes g and returns err, or the close failure when err is nil.

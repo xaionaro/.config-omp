@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -107,8 +108,14 @@ func TestWrapperFixtureRunsFakeStock(t *testing.T) {
 	require.Equal(t, []string{"update"}, recordedArgv(t, record), "a pass-through reaches stock with argv unchanged")
 }
 
-// TestMain runs the package's tests and removes the shared wrapper build.
+// TestMain moves the test binary into a private delegated scope, whose leaves the tests use, runs the package's tests and removes the shared wrapper build.
 func TestMain(m *testing.M) {
+	scope, err := AcquireScope(context.Background())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "omp-hosted tests need user cgroup v2 delegation:", err)
+		os.Exit(1)
+	}
+	testScope = scope
 	code := m.Run()
 	if wrapperBuild.path != "" {
 		_ = os.RemoveAll(filepath.Dir(wrapperBuild.path))

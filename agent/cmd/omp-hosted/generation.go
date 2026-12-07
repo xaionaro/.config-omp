@@ -6,22 +6,19 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/creack/pty"
 	"github.com/xaionaro-go/observability"
-	"golang.org/x/sys/unix"
 	"omp.local/stockbuild"
 )
 
-// A generation is one stock omp process family on its own pty: pty.Start makes the child a session leader with the
-// pty as its controlling terminal, so its process group is the family and the pty is the family's only terminal.
-// When every family member has closed the pty, reads from its master end fail with EIO: that is the observable
-// event the launcher waits on to know the family settled, before it checks the group is gone.
+// A generation is one stock omp process family on its own pty, born into its own leaf of the host's delegated
+// cgroup: pty.Start makes the child a session leader with the pty as its controlling terminal, and the leaf holds
+// every descendant, setsid or not. The family is settled once the main process was reaped and the kernel reports the
+// leaf empty; the pty's EIO only ends the output copy and proves nothing about processes.
 
 const (
 	// retireGrace is how long a generation may take to exit after SIGTERM before its family is killed.
@@ -29,25 +26,15 @@ const (
 	// Example: omp flushing its journal and exiting within 10 s.
 	retireGrace = 10 * time.Second
 
-	// settleGrace bounds the wait for the family to release the pty after the main process exited or was killed.
+	// settleGrace bounds the wait for the family's leaf to empty after the main process exited or was killed.
 	//
-	// Example: a detached child holding the pty slave is killed after 5 s.
+	// Example: a detached child still running 5 s after its leaf was killed leaves the family unsettled.
 	settleGrace = 5 * time.Second
 
 	// generationEnv names the generation number in the child's environment; the extension tags reports with it.
 	//
 	// Example: OMP_HOSTED_GENERATION=2.
 	generationEnv = "OMP_HOSTED_GENERATION"
-
-	// procRoot is the procfs mount read for process groups.
-	//
-	// Example: "/proc/<pid>/stat".
-	procRoot = "/proc"
-
-	// procZombie is the /proc state of an exited, unreaped process.
-	//
-	// Example: "Z".
-	procZombie = "Z"
 )
 
 // Generation is one running stock omp family on its own pty.
@@ -64,6 +51,8 @@ type Generation struct {
 	err    error
 	// released closes when the pty master read EIO or EOF: every family member closed the pty.
 	released chan struct{}
+	// leaf is the generation's own cgroup, which the generation owns.
+	leaf *Leaf
 }
 
 // GenerationSpec is what starting a generation needs.
@@ -77,6 +66,8 @@ type GenerationSpec struct {
 	Env   []string
 	// Size is the outer terminal size the pty starts with; nil keeps the default.
 	Size *pty.Winsize
+	// Leaf is the empty cgroup the generation is born into; the generation takes it over.
+	Leaf *Leaf
 }
 
 // StartGeneration starts spec's stock build as a session leader on a new pty and begins reaping it; output reads
@@ -94,11 +85,12 @@ func StartGeneration(
 		return nil, GenerationStartError{Binary: spec.Stock.Path, Err: err}
 	}
 	cmd.Env = append(append([]string(nil), spec.Env...), generationEnv+"="+strconv.Itoa(spec.Number))
-	ptmx, err := pty.StartWithSize(cmd, spec.Size)
+	ptmx, err := pty.StartWithAttrs(cmd, spec.Size, spec.Leaf.Attach(&syscall.SysProcAttr{Setsid: true, Setctty: true}))
 	if err != nil {
 		return nil, GenerationStartError{Binary: spec.Stock.Path, Err: err}
 	}
-	g := &Generation{Number: spec.Number, PTY: ptmx, cmd: cmd, exited: make(chan struct{}), released: make(chan struct{})}
+	g := &Generation{Number: spec.Number, PTY: ptmx, cmd: cmd, exited: make(chan struct{}), released: make(chan struct{}),
+		leaf: spec.Leaf}
 	observability.Go(ctx, g.reap)
 	observability.Go(ctx,
 		// copy the generation's output to the outer terminal until the family releases the pty.
@@ -146,10 +138,10 @@ func (g *Generation) ExitCode() int {
 	}
 }
 
-// Retire stops the family and waits until it settled: SIGTERM to the main process unless it already exited, then
-// after retireGrace SIGKILL to the whole group; settled means the main process was reaped, the pty was released
-// by every member and the process group is gone. A family that does not settle within settleGrace after the kill is
-// a FamilyNotSettledError: the journal may still have a writer.
+// Retire stops the family and waits until it settled: SIGTERM to the exact main process unless it already exited;
+// when the main process has not exited and the leaf has not emptied within retireGrace, the leaf, and only the
+// leaf, is killed. A family still alive settleGrace after the kill is a FamilyNotSettledError: the journal may still
+// have a writer.
 //
 // Example: if err := g.Retire(ctx); err != nil { report and do not place }.
 func (g *Generation) Retire(ctx context.Context) error {
@@ -160,117 +152,56 @@ func (g *Generation) Retire(ctx context.Context) error {
 			return err
 		}
 	}
-	return g.Settle(ctx, retireGrace)
+	if g.settled(ctx, retireGrace) == nil {
+		return nil
+	}
+	if err := g.leaf.Kill(); err != nil {
+		return err
+	}
+	return g.settled(ctx, settleGrace)
 }
 
-// Settle waits up to grace for the main process to exit and the pty to be released, then kills the group and waits
-// up to settleGrace more; it ends with the group checked gone.
+// Settle waits up to grace for a generation that is closing natively: its main process must exit and its leaf
+// empty. It signals nothing; a family still alive is a FamilyNotSettledError.
 //
-// Example: err := g.Settle(ctx, retireGrace) after the extension asked omp to shut down.
+// Example: err := g.Settle(ctx, settleGrace) after stock's native shutdown.
 func (g *Generation) Settle(
 	ctx context.Context,
 	grace time.Duration,
 ) error {
-	if g.waitSettled(ctx, grace) {
-		return g.groupGone()
-	}
-	pgid := g.cmd.Process.Pid
-	if err := unix.Kill(-pgid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
-		return err
-	}
-	if !g.waitSettled(ctx, settleGrace) {
-		return FamilyNotSettledError{PGID: pgid}
-	}
-	return g.groupGone()
+	return g.settled(ctx, grace)
 }
 
-// waitSettled reports whether the main process exited and the pty was released within d.
+// settled waits up to d for the main process to be reaped and the leaf to report itself empty, then gives the
+// output copy a moment to drain what the family wrote.
 //
-// Example: if g.waitSettled(ctx, retireGrace) { ... }.
-func (g *Generation) waitSettled(
+// Example: err := g.settled(ctx, retireGrace).
+func (g *Generation) settled(
 	ctx context.Context,
 	d time.Duration,
-) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	for _, ch := range []<-chan struct{}{g.exited, g.released} {
-		select {
-		case <-ch:
-		case <-timer.C:
-			return false
-		case <-ctx.Done():
-			return false
-		}
+) error {
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	select {
+	case <-g.exited:
+	case <-ctx.Done():
+		return FamilyNotSettledError{Leaf: g.leaf.Path, Err: ctx.Err()}
 	}
-	return true
+	if err := g.leaf.WaitEmpty(ctx); err != nil {
+		return FamilyNotSettledError{Leaf: g.leaf.Path, Err: err}
+	}
+	select {
+	case <-g.released:
+	case <-ctx.Done():
+	}
+	return nil
 }
 
-// groupGone checks that no process of the family's group remains; a member that released the pty but kept running
-// (it may still write the journal) is killed and reported.
-//
-// Example: err := g.groupGone().
-func (g *Generation) groupGone() error {
-	pgid := g.cmd.Process.Pid
-	alive, err := liveGroupMembers(pgid)
-	if err != nil || alive == 0 {
-		return err
-	}
-	if err := unix.Kill(-pgid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
-		return err
-	}
-	return FamilyNotSettledError{PGID: pgid}
-}
-
-// liveGroupMembers counts the processes of group pgid that can still run, from /proc: a killed member that its new
-// parent has not reaped yet is a zombie, holds no files and writes nothing, so it does not count; kill(-pgid, 0)
-// would still report it.
-//
-// Example: n, err := liveGroupMembers(4242).
-func liveGroupMembers(pgid int) (int, error) {
-	entries, err := os.ReadDir(procRoot)
-	if err != nil {
-		return 0, err
-	}
-	alive := 0
-	for _, e := range entries {
-		if _, err := strconv.Atoi(e.Name()); err != nil {
-			continue
-		}
-		stat, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "stat"))
-		if err != nil {
-			// The process ended between the listing and the read.
-			continue
-		}
-		state, group, ok := procStateAndGroup(string(stat))
-		if ok && group == pgid && state != procZombie {
-			alive++
-		}
-	}
-	return alive, nil
-}
-
-// procStateAndGroup reads the state and process group from a /proc/<pid>/stat line, whose command field may hold
-// spaces and parentheses: the fields after the last ')' are state, ppid, pgrp.
-//
-// Example: procStateAndGroup("42 (sh) S 1 42 ...") is ("S", 42, true).
-func procStateAndGroup(stat string) (string, int, bool) {
-	end := strings.LastIndexByte(stat, ')')
-	if end < 0 {
-		return "", 0, false
-	}
-	fields := strings.Fields(stat[end+1:])
-	if len(fields) < 3 {
-		return "", 0, false
-	}
-	group, err := strconv.Atoi(fields[2])
-	return fields[0], group, err == nil
-}
-
-// Close releases the pty master; call it after the generation settled.
+// Close releases the pty master and removes the generation's leaf; call it after the generation settled.
 //
 // Example: defer g.Close().
 func (g *Generation) Close() error {
-	return g.PTY.Close()
+	return errors.Join(g.PTY.Close(), g.leaf.Close())
 }
 
 // GenerationStartError is a failure to start the stock binary on a pty.
@@ -295,16 +226,25 @@ func (e GenerationStartError) Unwrap() error {
 	return e.Err
 }
 
-// FamilyNotSettledError is a generation whose process group was still alive after it was killed.
+// FamilyNotSettledError is a process family whose leaf did not empty in time: custody of a possible journal writer
+// is not established.
 //
-// Example: FamilyNotSettledError{PGID: 4242}.
+// Example: FamilyNotSettledError{Leaf: "/sys/fs/cgroup/.../gen-2", Err: context.DeadlineExceeded}.
 type FamilyNotSettledError struct {
-	PGID int
+	Leaf string
+	Err  error
 }
 
-// Error names the group.
+// Error names the leaf and the cause.
 //
-// Example: "process group 4242 did not settle".
+// Example: "the family in /sys/fs/cgroup/.../gen-2 did not settle: context deadline exceeded".
 func (e FamilyNotSettledError) Error() string {
-	return "process group " + strconv.Itoa(e.PGID) + " did not settle"
+	return "the family in " + e.Leaf + " did not settle: " + e.Err.Error()
+}
+
+// Unwrap returns the cause.
+//
+// Example: errors.Is(err, context.DeadlineExceeded).
+func (e FamilyNotSettledError) Unwrap() error {
+	return e.Err
 }
