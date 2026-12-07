@@ -210,6 +210,9 @@ func run(
 		if err := parseFlags(fset, args[1:]); err != nil {
 			return err
 		}
+		if *cwd == "" {
+			return UsageError{Problem: missingFlagProblem, Name: "cwd"}
+		}
 		store, err := NewStore(*roots.AgentDir, *roots.Backup)
 		if err != nil {
 			return err
@@ -421,6 +424,10 @@ const (
 	//
 	// Example: UsageError{Problem: flagsProblem, Err: flag.ErrHelp}.
 	flagsProblem
+	// missingFlagProblem is required flag Name left empty.
+	//
+	// Example: UsageError{Problem: missingFlagProblem, Name: "cwd"}.
+	missingFlagProblem
 )
 
 // UsageError is a wrong command line: Problem names it, Name and Args carry the offending input, Err the flag
@@ -445,6 +452,8 @@ func (e UsageError) Error() string {
 		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big, all, place or hosted-dir"
 	case extraArgumentsProblem:
 		return "unexpected arguments [" + strings.Join(e.Args, " ") + "]"
+	case missingFlagProblem:
+		return "-" + e.Name + " is required"
 	case flagsProblem:
 		if e.Err == nil {
 			return "invalid flags"

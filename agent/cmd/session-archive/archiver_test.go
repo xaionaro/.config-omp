@@ -646,6 +646,8 @@ func TestUsageFailure(t *testing.T) {
 		"extra argument":     {[]string{"all", "x"}, "unexpected arguments [x]"},
 		"help flag":          {[]string{"all", "-h"}, ""},    // the flag package already printed the usage text
 		"bad flag":           {[]string{"all", "-nope"}, ""}, // the flag package already printed it
+		"hosted-dir no cwd":  {[]string{"hosted-dir"}, "-cwd is required"},
+		"hosted-dir empty":   {[]string{"hosted-dir", "-cwd", ""}, "-cwd is required"},
 	} {
 		line, isUsage := usageLine(run(ctx, tc.args, io.Discard))
 		assert.True(t, isUsage, name)
