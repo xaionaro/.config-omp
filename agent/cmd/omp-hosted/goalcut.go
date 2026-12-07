@@ -292,10 +292,13 @@ func (m Maintainer) placeAfterExit(
 	ctx, cancel := context.WithTimeout(ctx, m.budget())
 	defer cancel()
 	outcome, report := PlaceFailed, PlaceReport{}
-	sel, err := m.selectStock()
+	stopped, err := stoppedTarget(s)
 	if err == nil {
-		outcome, report, err = m.place(ctx, s.journal, sel)
-		m.closeBinding(ctx, sel)
+		var sel *stockbuild.Binding
+		if sel, err = m.selectStock(); err == nil {
+			outcome, report, err = m.place(ctx, s.journal, stopped, s.id, sel)
+			m.closeBinding(ctx, sel)
+		}
 	}
 	if err != nil {
 		logger.Warnf(ctx, "omp-hosted: placing %s after exit: %v", s.journal, err)

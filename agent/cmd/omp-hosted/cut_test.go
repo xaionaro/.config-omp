@@ -34,6 +34,8 @@ type fakeState struct {
 	goalID string
 	// continuationModes is the fake stock's goal.continuationModes JSON value; empty is stock's default.
 	continuationModes string
+	// swapOnTerm makes the generation put another file at the journal path when it is stopped.
+	swapOnTerm bool
 	// busyFrom, when set, makes the busyFrom-th status answer and later ones report a running turn.
 	busyFrom int
 }
@@ -72,7 +74,12 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 		UnmetDir: filepath.Join(dir, "unmet"),
 		Budget:   10 * time.Second,
 	}
-	g := startShell(t, `trap 'touch `+dir+`/termed; exit 0' TERM; touch `+dir+`/trapped; `+
+	onTerm := ""
+	if state.swapOnTerm {
+		// The path gets another file as the session stops: what a substituted transcript looks like.
+		onTerm = `cp ` + r.journal + ` ` + r.journal + `.new; mv ` + r.journal + `.new ` + r.journal + `; `
+	}
+	g := startShell(t, `trap '`+onTerm+`touch `+dir+`/termed; exit 0' TERM; touch `+dir+`/trapped; `+
 		`while [ ! -f `+dir+`/close ]; do sleep 0.05; done`)
 	// A signal before the trap is set would end the shell without the record the tests read.
 	require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(dir, "trapped")); return err == nil },

@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"omp.local/unmetrecord"
 )
 
 func TestPlanLaunchPassesThroughBeforeHostedPrerequisites(t *testing.T) {
@@ -63,7 +64,7 @@ func TestPlaceBindsTheStoppedVersion(t *testing.T) {
 	require.NoError(t, err)
 	id := identityOf(info)
 
-	outcome, _, err := r.m.place(context.Background(), r.journal, bindStock(t, r.m.Host.Stock))
+	outcome, _, err := r.m.place(context.Background(), r.journal, stoppedOf(t, r.journal), "S", bindStock(t, r.m.Host.Stock))
 
 	assert.Equal(t, PlaceFailed, outcome)
 	assert.Error(t, err)
@@ -259,7 +260,7 @@ func TestAPlacementAttemptsLeftoverIsKilledWithItsLeaf(t *testing.T) {
 	r.m.Host.Archive = archive
 	require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
 
-	_, _, err := r.m.place(context.Background(), r.journal, bindStock(t, r.m.Host.Stock))
+	_, _, err := r.m.place(context.Background(), r.journal, stoppedOf(t, r.journal), "S", bindStock(t, r.m.Host.Stock))
 
 	assert.Error(t, err)
 	raw, readErr := os.ReadFile(pidFile)
@@ -323,7 +324,7 @@ func TestAPlacementReturnsWhileAnEscapedChildHoldsItsOutput(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	_, _, err := r.m.place(ctx, r.journal, bindStock(t, r.m.Host.Stock))
+	_, _, err := r.m.place(ctx, r.journal, stoppedOf(t, r.journal), "S", bindStock(t, r.m.Host.Stock))
 
 	assert.Error(t, err)
 	raw, readErr := os.ReadFile(pidFile)
@@ -361,4 +362,33 @@ func processGone(pid int) bool {
 	}
 	end := strings.LastIndexByte(string(stat), ')')
 	return end > 0 && strings.HasPrefix(string(stat[end+1:]), " Z")
+}
+
+// stoppedOf returns journal's current version, as the stopped target a placement acts on.
+func stoppedOf(
+	t *testing.T,
+	journal string,
+) unmetrecord.Version {
+	t.Helper()
+	info, err := os.Stat(journal)
+	require.NoError(t, err)
+	return unmetrecord.VersionOf(info)
+}
+
+func TestASubstitutedStoppedJournalIsNeitherPlacedNorRestored(t *testing.T) {
+	t.Parallel()
+	r := newCutRig(t, fakeState{swapOnTerm: true})
+	r.m.Budget = time.Second
+	calls := filepath.Join(r.dir, "archive.calls")
+	archive := filepath.Join(r.dir, "archive")
+	writeExecutable(t, archive, "#!/bin/sh\necho called >> "+calls+"\nexit 1\n")
+	r.m.Host.Archive = archive
+	g := r.s.gen
+
+	err := r.decide(t, false, maintenanceSize+1)
+
+	require.ErrorAs(t, err, &StoppedTargetError{}, "the substitution is reported")
+	assert.True(t, r.termed())
+	assert.NoFileExists(t, calls, "nothing is backed up or compacted")
+	assert.Same(t, g, r.s.gen, "no successor opens the substituted file")
 }

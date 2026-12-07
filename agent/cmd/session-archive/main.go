@@ -199,9 +199,10 @@ func run(
 	switch cmd {
 	case subcommandPlace:
 		f := placeFlags{
-			Path:   fset.String("path", "", "the stopped hosted journal to bound"),
-			Expect: fset.String("expect", "", "the stopped version dev:ino:size:mtime-ns; place acts only on it"),
-			Omp:    fset.String("omp", ompBinary, "the stock path the verifier's resumes show as argv[0]"),
+			Path:    fset.String("path", "", "the stopped hosted journal to bound"),
+			Expect:  fset.String("expect", "", "the stopped version dev:ino:size:mtime-ns; place acts only on it"),
+			Session: fset.String("session", "", "the stopped session's ID; place acts only on its transcript"),
+			Omp:     fset.String("omp", ompBinary, "the stock path the verifier's resumes show as argv[0]"),
 			OmpFD: fset.Int("omp-fd", 0,
 				"an inherited descriptor of the cut's pinned stock executable; both resumes exec exactly it"),
 			LockWait: fset.Duration("lock-wait", defaultPlaceLockWait, "how long to wait for a running archive run"),
@@ -210,8 +211,8 @@ func run(
 			return err
 		}
 		expect, ok := ParseStoppedVersion(*f.Expect)
-		if *f.Path == "" || !ok {
-			return UsageError{Problem: missingFlagProblem, Name: "path and -expect"}
+		if *f.Path == "" || !ok || *f.Session == "" {
+			return UsageError{Problem: missingFlagProblem, Name: "path, -expect and -session"}
 		}
 		if *f.OmpFD < stockbuild.AnchoredFD {
 			return UsageError{Problem: missingFlagProblem, Name: "omp-fd"}
@@ -262,7 +263,9 @@ type storeFlags struct {
 type placeFlags struct {
 	Path   *string
 	Expect *string
-	Omp    *string
+	// Session is the stopped session's ID.
+	Session *string
+	Omp     *string
 	// OmpFD is the inherited descriptor of the cut's pinned stock executable.
 	OmpFD    *int
 	LockWait *time.Duration
@@ -386,7 +389,7 @@ func runPlace(
 	}
 	a := newArchiver(store, *f.Omp, false, defaultMinAge)
 	a.Verifier = OmpResumeVerifier{Binary: build.Path, Build: build, Scratch: store.Scratch()}
-	res, err := a.Place(ctx, *f.Path, expect)
+	res, err := a.Place(ctx, *f.Path, expect, SessionID(*f.Session))
 	if err != nil {
 		return err
 	}

@@ -627,13 +627,17 @@ func (m Maintainer) finishHandoff(
 	}
 	s.releaseStock(ctx)
 	id := JournalIdentity{Generation: s.gen.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID}
-	if info, err := os.Stat(s.journal); err == nil {
-		id.Version = unmetrecord.VersionOf(info)
-		if s.record != nil {
-			s.record.Identity.Version = id.Version
-		}
+	stopped, err := stoppedTarget(s)
+	if err != nil {
+		m.closeBinding(ctx, sel)
+		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: PlaceConflict, Continuation: ContinuationNone})
+		return HandoffError{Journal: s.journal, Step: "checking the stopped journal", Err: err}
 	}
-	outcome, report, err := m.place(ctx, s.journal, sel)
+	id.Version = stopped
+	if s.record != nil {
+		s.record.Identity.Version = stopped
+	}
+	outcome, report, err := m.place(ctx, s.journal, stopped, s.id, sel)
 	if unsettled := (FamilyNotSettledError{}); errors.As(err, &unsettled) {
 		m.closeBinding(ctx, sel)
 		m.recordOutcome(ctx, s, id, cut, Resolution{Archive: PlaceFailed, Continuation: ContinuationNone})
@@ -756,24 +760,23 @@ func (m Maintainer) sample(
 // place runs `session-archive place` on the stopped version of journal, read now that its writer is gone, with
 // the stock binary for verification.
 //
-// Example: outcome, report, err := m.place(ctx, journal).
+// Example: outcome, report, err := m.place(ctx, journal, stopped, s.id, sel).
 func (m Maintainer) place(
 	ctx context.Context,
 	journal string,
+	stopped unmetrecord.Version,
+	sessionID string,
 	sel *stockbuild.Binding,
 ) (PlaceOutcome, PlaceReport, error) {
-	info, err := os.Stat(journal)
-	if err != nil {
-		return PlaceFailed, PlaceReport{}, err
-	}
-	id := identityOf(info)
-	expect := strconv.FormatUint(id.Dev, 10) + ":" + strconv.FormatUint(id.Ino, 10) + ":" +
-		strconv.FormatInt(info.Size(), 10) + ":" + strconv.FormatInt(info.ModTime().UnixNano(), 10)
+	expect := strconv.FormatUint(stopped.Dev, 10) + ":" + strconv.FormatUint(stopped.Ino, 10) + ":" +
+		strconv.FormatInt(stopped.Size, 10) + ":" + strconv.FormatInt(stopped.ModNs, 10)
+	var err error
 	wait := m.budget() / 4
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = time.Until(deadline) / 4
 	}
-	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-omp", sel.Path,
+	cmd := exec.CommandContext(ctx, m.Host.Archive, "place", "-path", journal, "-expect", expect, "-session", sessionID,
+		"-omp", sel.Path,
 		"-omp-fd", strconv.Itoa(stockbuild.AnchoredFD), "-lock-wait", wait.String())
 	cmd.ExtraFiles = []*os.File{sel.File()}
 	leaf, err := m.Host.Scope.Leaf("place")
@@ -987,6 +990,37 @@ func settleLeaf(
 		logger.Warnf(ctx, "omp-hosted: removing the settled placement leaf: %v", err)
 	}
 	return nil
+}
+
+// stoppedTarget reads the stopped journal once, after the family settled: it must still be the file the generation
+// was last seen writing (same device and inode); a different file at the path is a StoppedTargetError. The version
+// it returns is the one placement acts on and the record reports.
+//
+// Example: stopped, err := stoppedTarget(s).
+func stoppedTarget(s *session) (unmetrecord.Version, error) {
+	info, err := os.Stat(s.journal)
+	if err != nil {
+		return unmetrecord.Version{}, err
+	}
+	v := unmetrecord.VersionOf(info)
+	if v.Dev != s.version.Dev || v.Ino != s.version.Ino {
+		return unmetrecord.Version{}, StoppedTargetError{Journal: s.journal}
+	}
+	return v, nil
+}
+
+// StoppedTargetError is a stopped journal path that now holds another file than the one its generation wrote.
+//
+// Example: StoppedTargetError{Journal: "/h/p/x.jsonl"}.
+type StoppedTargetError struct {
+	Journal string
+}
+
+// Error names the journal.
+//
+// Example: `"/h/p/x.jsonl" is no longer the file its session wrote`.
+func (e StoppedTargetError) Error() string {
+	return strconv.Quote(e.Journal) + " is no longer the file its session wrote"
 }
 
 // joinClose closes g and returns err, or the close failure when err is nil.

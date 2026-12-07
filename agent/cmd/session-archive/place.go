@@ -140,6 +140,7 @@ func (a Archiver) Place(
 	ctx context.Context,
 	path string,
 	expect StoppedVersion,
+	sessionID SessionID,
 ) (PlaceResult, error) {
 	if err := a.Validate(); err != nil {
 		return PlaceResult{}, err
@@ -156,6 +157,14 @@ func (a Archiver) Place(
 	}
 	if !expect.matches(v) {
 		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: reasonChanged}, nil
+	}
+	// The file must be the stopped session itself before anything is backed up or compacted.
+	h, err := readTranscriptHeader(path)
+	if err != nil {
+		return PlaceResult{}, err
+	}
+	if h.ID != sessionID {
+		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: reasonOtherSession}, nil
 	}
 	if v.Size <= a.BigLimit {
 		return PlaceResult{}, NotOversizedError{Path: path, Size: v.Size, Limit: a.BigLimit}

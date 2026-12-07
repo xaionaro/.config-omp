@@ -39,6 +39,11 @@ const (
 	// Example: a transcript appended to while its candidate was verified.
 	reasonChanged Reason = "changed during the run"
 
+	// reasonOtherSession is the Reason for a stopped journal whose header names another session than the one stopped.
+	//
+	// Example: the path was substituted by another transcript after the stop.
+	reasonOtherSession Reason = "another session's transcript"
+
 	// reasonAncestor prefixes the Reason of an item kept because a live session reaches it through parentSession.
 	//
 	// Example: "ancestor of a live session: live: lease held [01a2...] unknown []".
