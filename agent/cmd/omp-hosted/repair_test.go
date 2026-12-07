@@ -110,7 +110,7 @@ func TestOrdinaryExitOverTheBoundIsPlacedAndRecorded(t *testing.T) {
 	require.NotNil(t, r.s.record, "a failed placement after exit is reported as an unmet bound")
 	got := readUnmet(t, r.s.record.Path(r.m.UnmetDir))
 	assert.Equal(t, UnmetOutstanding, got.State)
-	assert.Equal(t, ResolvedRestart, got.Kind)
+	assert.Empty(t, got.Kind, "an unproven attempt claims no resolution kind")
 	assert.True(t, strings.HasSuffix(got.Identity.Journal, "x.jsonl"))
 }
 

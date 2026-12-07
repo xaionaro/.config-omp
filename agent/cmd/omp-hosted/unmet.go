@@ -154,7 +154,7 @@ func (r Resolution) proves() bool {
 	if r.Goal {
 		return r.Continuation == ContinuationAdmitted || r.Continuation == ContinuationGated
 	}
-	return true
+	return r.Continuation != ContinuationFailed
 }
 
 // UnmetBound is the host's handle on one journal's unmet-bound episode.
@@ -217,15 +217,30 @@ func (u *UnmetBound) Resolve(
 	dir string,
 	r Resolution,
 ) error {
-	u.Kind, u.Archive, u.Continuation = r.Kind, r.Archive.String(), string(r.Continuation)
+	u.Archive, u.Continuation = r.Archive.String(), string(r.Continuation)
 	if r.Archive == PlacePlaced {
 		u.CurrentSize = r.Size
 	}
-	u.State = UnmetOutstanding
+	u.State, u.Kind = UnmetOutstanding, ""
+	// A resolution kind is a claim: only proof earns it; the archive and continuation facts stay beside it.
 	if r.proves() {
-		u.State = UnmetResolved
+		u.State, u.Kind = UnmetResolved, r.Kind
 	}
 	return u.write(dir)
+}
+
+// SetReason records a changed reason on the same episode; an unchanged one writes nothing.
+//
+// Example: changed, err := u.SetReason(dir, unmetReasonBridge).
+func (u *UnmetBound) SetReason(
+	dir string,
+	reason string,
+) (bool, error) {
+	if u.Reason == reason {
+		return false, nil
+	}
+	u.Reason = reason
+	return true, u.write(dir)
 }
 
 // Retire ends the watch without a claim about the bound.
@@ -245,8 +260,8 @@ func (u *UnmetBound) Retire(
 // Example: err := u.write(dir).
 func (u *UnmetBound) write(dir string) error {
 	return unmetrecord.Update(dir, u.Identity.Journal, func(cur *unmetrecord.Record) *unmetrecord.Record {
-		if cur != nil && (cur.Since.After(u.Since) || (cur.Since.Equal(u.Since) && cur.State == UnmetResolved &&
-			u.State != UnmetResolved)) {
+		if cur != nil && (cur.Episode != u.Episode || cur.Since.After(u.Since) ||
+			(cur.State == UnmetResolved && u.State != UnmetResolved)) {
 			return nil
 		}
 		next := u.Record

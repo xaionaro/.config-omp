@@ -684,6 +684,10 @@ func (m Maintainer) finishHandoff(
 		notice = joinNotice(notice, "omp-hosted: the goal was cut mid-step at 200 MiB and continues from the journal")
 	}
 	continuation, err := m.restore(ctx, s, watcher, cut, sealed, notice, sel)
+	if err != nil && continuation == ContinuationNone {
+		// A successor that did not take over is no restored session, whatever the archive did.
+		continuation = ContinuationFailed
+	}
 	m.recordOutcome(ctx, s, id, cut, Resolution{Archive: outcome, Size: report.Size, Continuation: continuation})
 	return err
 }

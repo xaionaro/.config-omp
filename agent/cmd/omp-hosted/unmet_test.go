@@ -191,3 +191,33 @@ func mustRead(
 	require.NoError(t, err)
 	return data
 }
+
+func TestHostRecordClaimsOnlyWhatWasProven(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	v := unmetrecord.Version{Dev: 1, Ino: 2, Size: 150 << 20, ModNs: 3}
+	id := JournalIdentity{Generation: 1, Journal: "/h/p/x.jsonl", SessionID: "S", Version: v}
+	u, err := EnterUnmetBound(dir, id, time.Now().UTC(), v.Size, waitReason(id))
+	require.NoError(t, err)
+
+	changed, err := u.SetReason(dir, unmetReasonModeControlDisabled)
+	require.NoError(t, err)
+	assert.True(t, changed, "busy turning into disabled is a real change")
+	changed, err = u.SetReason(dir, unmetReasonModeControlDisabled)
+	require.NoError(t, err)
+	assert.False(t, changed, "the same reason again writes nothing")
+	assert.Equal(t, unmetReasonModeControlDisabled, readUnmet(t, u.Path(dir)).Reason)
+
+	require.NoError(t, u.Resolve(dir, Resolution{Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20,
+		Continuation: ContinuationFailed}))
+	got := readUnmet(t, u.Path(dir))
+	assert.Equal(t, UnmetOutstanding, got.State, "a placed journal whose successor failed proves nothing")
+	assert.Empty(t, got.Kind)
+	assert.Equal(t, "placed", got.Archive, "the archive fact stays beside it")
+	assert.Equal(t, string(ContinuationFailed), got.Continuation)
+
+	other := *u
+	other.Episode = unmetrecord.NewEpisode()
+	require.NoError(t, other.Resolve(dir, Resolution{Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20}))
+	assert.Equal(t, UnmetOutstanding, readUnmet(t, u.Path(dir)).State, "another episode never writes this one")
+}

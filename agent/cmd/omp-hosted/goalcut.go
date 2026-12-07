@@ -68,6 +68,17 @@ func (m Maintainer) deferBusy(
 	reason string,
 ) {
 	if s.record != nil {
+		// The first warning stands; a real change of reason is recorded and logged, not shown again.
+		if reason == "" {
+			reason = waitReason(s.record.Identity)
+		}
+		changed, err := s.record.SetReason(m.UnmetDir, reason)
+		switch {
+		case err != nil:
+			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+		case changed:
+			logger.Warnf(ctx, "omp-hosted: %s is still not archived, now because %s", s.journal, reason)
+		}
 		return
 	}
 	goalID := ""
