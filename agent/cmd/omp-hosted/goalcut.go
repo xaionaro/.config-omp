@@ -313,7 +313,10 @@ func (m Maintainer) recordOutcome(
 	r.Goal = SuccessorFor(cut) == SuccessorGoalRestore
 	r.Checked = id.Version
 	key := refusalKey{Journal: id.Journal, Session: id.SessionID}
-	if s.record != nil && !s.record.matches(id, r.Goal) && !refusalRetried(s.refusals[key], s.record, id) {
+	// A retry of a refused file only resolves the refusal's episode on proof; any other outcome is this attempt's
+	// own and starts its own episode, never inheriting the refusal's backup or continuation.
+	retried := r.proves() && refusalRetried(s.refusals[key], s.record, id)
+	if s.record != nil && !s.record.matches(id, r.Goal) && !retried {
 		s.record = nil
 	}
 	record := s.record

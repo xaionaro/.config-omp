@@ -194,9 +194,9 @@ func (a Archiver) archiveBig(
 		logSkip(ctx, t.Entry.Path, Reason(fmt.Sprintf("active: modified within %v", activeWindow)))
 		return nil
 	}
-	why, err := a.bigLive(ctx, t, false)
-	if err != nil || why != "" {
-		logSkip(ctx, t.Entry.Path, why)
+	live, err := a.bigLive(ctx, t, false)
+	if err != nil || live.Reason != "" {
+		logSkip(ctx, t.Entry.Path, live.Reason)
 		return err
 	}
 	backup, err := a.Store.SessionBackupPath(t.Entry.Path)
@@ -308,9 +308,9 @@ func (a Archiver) moveBig(
 	if transcript {
 		episode = a.captureEpisode(ctx, t.Entry.Path)
 	}
-	why, err = a.targetBlocker(ctx, t, transcript)
-	if err != nil || why != "" {
-		logSkip(ctx, t.Entry.Path, why)
+	live, err := a.targetBlocker(ctx, t, transcript)
+	if err != nil || live.Reason != "" {
+		logSkip(ctx, t.Entry.Path, live.Reason)
 		return err
 	}
 	dst, err := a.Mover.Move(t.Entry.Path, backup)
@@ -325,25 +325,25 @@ func (a Archiver) moveBig(
 	return nil
 }
 
-// bigLive returns why t is in use, or "": only open descriptors for a shrink backup, which omp never opens or
+// bigLive returns what of t is in use and why, or no blocker: only open descriptors for a shrink backup, which omp never opens or
 // leases; its whole group for a transcript or ordinary file. An ordinary file needs the group's lease because omp
 // appends the change journal from the process that holds the session and opens it per record, so open descriptors
 // cannot show it in use, and moving it while the session runs orphans the change chain of every path the session
 // already touched; the live session also reads its local:// artifacts back. includeAncestry adds every session that
 // reaches t through parentSession (groupLive).
 //
-// Example: why, err := a.bigLive(ctx, t, false).
+// Example: live, err := a.bigLive(ctx, t, false).
 func (a Archiver) bigLive(
 	ctx context.Context,
 	t bigTarget,
 	includeAncestry bool,
-) (Reason, error) {
+) (Liveness, error) {
 	if _, transcript := t.Class.Transcript(); transcript {
 		return a.groupLive(ctx, t.Entry.Path, includeAncestry)
 	}
 	role, ok := t.Class.(fileRole)
 	if !ok {
-		return "", UnknownClassError{Path: t.Entry.Path}
+		return Liveness{}, UnknownClassError{Path: t.Entry.Path}
 	}
 	return a.roleLive(ctx, t.Entry.Path, role, includeAncestry)
 }
@@ -351,80 +351,81 @@ func (a Archiver) bigLive(
 // roleLive is bigLive for a target without a session header: open descriptors only for a shrink backup, the whole
 // group for an ordinary file; any other role is no `big` target.
 //
-// Example: why, err := a.roleLive(ctx, "/s/p/x.jsonl.shrink-1.bak", roleShrinkBackup, false).
+// Example: live, err := a.roleLive(ctx, "/s/p/x.jsonl.shrink-1.bak", roleShrinkBackup, false).
 func (a Archiver) roleLive(
 	ctx context.Context,
 	path string,
 	role fileRole,
 	includeAncestry bool,
-) (Reason, error) {
+) (Liveness, error) {
 	switch role {
 	case roleShrinkBackup:
 		return a.Live.FileLive(path)
 	case roleOrdinary:
 		return a.groupLive(ctx, path, includeAncestry)
 	default:
-		return "", UnknownValueError{Kind: fileRoleEnum, Value: int(role)}
+		return Liveness{}, UnknownValueError{Kind: fileRoleEnum, Value: int(role)}
 	}
 }
 
-// groupLive returns why the group holding path is in use, or "". With includeAncestry, the sessions that reach path
+// groupLive returns what of the group holding path is in use and why, or no blocker. With includeAncestry, the sessions that reach path
 // through parentSession are discovered first and checked in the same query, so the target's own scope is read and
 // queried after their discovery. A group file that changed while it was classified is reasonChanged.
 //
-// Example: why, err := a.groupLive(ctx, "/s/p/x.jsonl", true).
+// Example: live, err := a.groupLive(ctx, "/s/p/x.jsonl", true).
 func (a Archiver) groupLive(
 	ctx context.Context,
 	path string,
 	includeAncestry bool,
-) (Reason, error) {
+) (Liveness, error) {
 	var descendants liveScope
 	if includeAncestry {
 		d, err := a.descendantScope([]string{path})
 		if err != nil {
-			return "", err
+			return Liveness{}, err
 		}
 		descendants = d
 	}
 	g, err := a.Store.GroupOf(path)
 	if err != nil {
-		return "", err
+		return Liveness{}, err
 	}
 	entries, err := g.Entries()
 	if err != nil {
-		return "", err
+		return Liveness{}, err
 	}
 	facts, err := groupScope(entries)
 	if err != nil {
-		return asChanged(err)
+		why, err := asChanged(err)
+		return Liveness{Reason: why}, err
 	}
 	return a.Live.ScopeLive(ctx, facts.Scope, descendants)
 }
 
 // targetBlocker is big's final check right before the archiver's own link or rename: why t may not be placed now
-// (live, or no longer the version the finder classified, checked after the last liveness decision so a change
-// during it counts), or "" when it may. includeAncestry adds the parentSession descendants to the liveness check
+// (live, with what holds it, or no longer the version the finder classified, checked after the last liveness
+// decision so a change during it counts), or no reason when it may. includeAncestry adds the parentSession descendants to the liveness check
 // (bigLive). The caller logs the reason. Only omp's lease query and open descriptors are checked: a session that
 // starts between this check and the move is not excluded.
 //
-// Example: why, err := a.targetBlocker(ctx, t, true).
+// Example: live, err := a.targetBlocker(ctx, t, true).
 func (a Archiver) targetBlocker(
 	ctx context.Context,
 	t bigTarget,
 	includeAncestry bool,
-) (Reason, error) {
-	why, err := a.bigLive(ctx, t, includeAncestry)
-	if err != nil || why != "" {
-		return why, err
+) (Liveness, error) {
+	live, err := a.bigLive(ctx, t, includeAncestry)
+	if err != nil || live.Reason != "" {
+		return live, err
 	}
 	now, err := statVersion(t.Entry.Path)
 	if err != nil {
-		return "", err
+		return Liveness{}, err
 	}
 	if now != t.Entry.Version {
-		return reasonChanged, nil
+		return Liveness{Reason: reasonChanged}, nil
 	}
-	return "", nil
+	return Liveness{}, nil
 }
 
 // buildCandidate writes the tail-keep compaction of the observed transcript e into a new temp file beside it, with
@@ -487,7 +488,9 @@ func (a Archiver) publishCandidate(
 	episode := ""
 	if why == "" {
 		episode = a.captureEpisode(ctx, t.Entry.Path)
-		why, err = a.targetBlocker(ctx, t, false)
+		var live Liveness
+		live, err = a.targetBlocker(ctx, t, false)
+		why = live.Reason
 	}
 	if err != nil {
 		return 0, err

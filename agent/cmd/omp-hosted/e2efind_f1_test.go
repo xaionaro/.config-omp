@@ -143,8 +143,10 @@ type f1Target struct {
 }
 
 // f1Rig is a cut rig with a scripted archiver: each place call takes the next mode from modes ("refuse": a guarded
-// not_compactable with a backup; "place": publish a small replacement and receipt it; "nobackup": an unchanged
-// not_compactable without a backup). The fake extension answers as the current target.
+// not_compactable with backup $p.bak; "other": the same with backup $p.other; "place": publish a small replacement
+// and receipt it; "nobackup": an unchanged not_compactable without a backup; "conflict": a settled conflict naming
+// the request, without a backup). The fake extension answers as the current target. Its stock logs every launch
+// and every retirement signal a launched generation gets.
 type f1Rig struct {
 	*cutRig
 	target atomic.Pointer[f1Target]
@@ -158,8 +160,20 @@ func newF1Rig(
 	modes ...string,
 ) *f1Rig {
 	t.Helper()
+	return newF1RigWith(t, "", size, modes...)
+}
+
+// newF1RigWith is newF1Rig whose first generation runs termScript in its TERM trap; "exit 0; " keeps the cut rig's
+// own successor Hello from ever being sent, so only a launched successor can report.
+func newF1RigWith(
+	t *testing.T,
+	termScript string,
+	size int64,
+	modes ...string,
+) *f1Rig {
+	t.Helper()
 	f := &f1Rig{}
-	f.cutRig = newCutRig(t, fakeState{answer: func(_ int, m *ControlMessage) {
+	f.cutRig = newCutRig(t, fakeState{termScript: termScript, answer: func(_ int, m *ControlMessage) {
 		if c := f.target.Load(); c != nil {
 			m.Generation, m.SessionFile, m.SessionID = c.gen, c.file, c.id
 		}
@@ -171,11 +185,24 @@ func newF1Rig(
 			_ = r.s.gen.Retire(context.Background())
 		}
 	})
-	f.marker = filepath.Join(r.dir, "placed")
-	require.NoError(t, os.WriteFile(filepath.Join(r.dir, "modes"), []byte(strings.Join(modes, "\n")+"\n"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(r.dir, "replacement"), []byte(headerLine("S")), 0o600))
-	archive := filepath.Join(r.dir, "archive-f1")
 	d := r.dir
+	stock := filepath.Join(d, "stock-f1")
+	writeExecutable(t, stock, "#!/bin/sh\ncase \"$*\" in\n"+
+		"*goal.continuationModes*) echo '{\"key\":\"goal.continuationModes\",\"value\":[\"interactive\",\"rpc\"]}'; exit 0;;\n"+
+		"*extensionHandlers.modeControl*) echo '{\"key\":\"extensionHandlers.modeControl\",\"value\":true}'; exit 0;;\n"+
+		"esac\necho \"$*\" >> "+d+"/launches\ntrap 'echo $$ >> "+d+"/successor-terms; exit 0' TERM\n"+
+		"while :; do sleep 0.05; done\n")
+	r.m.Host.Stock = stock
+	f.marker = filepath.Join(d, "placed")
+	require.NoError(t, os.WriteFile(filepath.Join(d, "modes"), []byte(strings.Join(modes, "\n")+"\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(d, "replacement"), []byte(headerLine("S")), 0o600))
+	archive := filepath.Join(d, "archive-f1")
+	refuse := func(backup string) string {
+		return "echo \"place -path $p -expect $e\" >> " + f.marker + "; " +
+			"echo \"{\\\"outcome\\\":\\\"not_compactable\\\",\\\"refusal\\\":\\\"irreducible\\\",\\\"published\\\":false," +
+			"\\\"unchanged\\\":true,\\\"backup\\\":\\\"" + backup + "\\\",\\\"path\\\":\\\"$p\\\",\\\"session\\\":\\\"$s\\\"," +
+			"\\\"checked\\\":\\\"$e\\\"}\"; exit 3;;\n"
+	}
 	writeExecutable(t, archive, "#!/bin/sh\n"+archiveArgs+
 		"n=$(cat "+d+"/count 2>/dev/null || echo 0); n=$((n+1)); echo $n > "+d+"/count\n"+
 		"mode=$(sed -n \"${n}p\" "+d+"/modes)\n"+
@@ -188,14 +215,115 @@ func newF1Rig(
 		"nobackup) echo \"place -path $p -expect $e\" >> "+f.marker+"; "+
 		"echo \"{\\\"outcome\\\":\\\"not_compactable\\\",\\\"refusal\\\":\\\"irreducible\\\",\\\"published\\\":false,"+
 		"\\\"unchanged\\\":true,\\\"path\\\":\\\"$p\\\",\\\"session\\\":\\\"$s\\\",\\\"checked\\\":\\\"$e\\\"}\"; exit 3;;\n"+
-		"*) echo \"place -path $p -expect $e\" >> "+f.marker+"; "+
-		"echo \"{\\\"outcome\\\":\\\"not_compactable\\\",\\\"refusal\\\":\\\"irreducible\\\",\\\"published\\\":false,"+
-		"\\\"unchanged\\\":true,\\\"backup\\\":\\\"$p.bak\\\",\\\"path\\\":\\\"$p\\\",\\\"session\\\":\\\"$s\\\","+
-		"\\\"checked\\\":\\\"$e\\\"}\"; exit 3;;\n"+
+		"conflict) echo \"place -path $p -expect $e\" >> "+f.marker+"; "+
+		"echo \"{\\\"outcome\\\":\\\"conflict\\\",\\\"reason\\\":\\\"live: held\\\",\\\"published\\\":false,"+
+		"\\\"path\\\":\\\"$p\\\",\\\"session\\\":\\\"$s\\\",\\\"checked\\\":\\\"$e\\\"}\"; exit 4;;\n"+
+		"conflict-backup) echo \"place -path $p -expect $e\" >> "+f.marker+"; "+
+		"echo \"{\\\"outcome\\\":\\\"conflict\\\",\\\"reason\\\":\\\"live: held\\\",\\\"published\\\":false,"+
+		"\\\"backup\\\":\\\"$p.cbak\\\",\\\"path\\\":\\\"$p\\\",\\\"session\\\":\\\"$s\\\",\\\"checked\\\":\\\"$e\\\"}\"; exit 4;;\n"+
+		"other) "+refuse("$p.other")+
+		"*) "+refuse("$p.bak")+
 		"esac\n")
 	r.m.Host.Archive = archive
 	require.NoError(t, os.Truncate(r.journal, size))
 	return f
+}
+
+// lines reads the rig file name's lines; none when it does not exist.
+func (f *f1Rig) lines(
+	t *testing.T,
+	name string,
+) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.dir, name))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+// restoreLaunches returns the stock launches that restore a journal: successors.
+func (f *f1Rig) restoreLaunches(t *testing.T) []string {
+	t.Helper()
+	var out []string
+	for _, l := range f.lines(t, "launches") {
+		if strings.Contains(l, restoreFlag) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// signalsTo counts the retirement signals generation g's process logged. The host signals synchronously and
+// waits for the signalled family to settle, and the trap logs before it exits, so once the host's dispatch returned
+// every signal it sent is logged: that return is the barrier.
+func (f *f1Rig) signalsTo(
+	t *testing.T,
+	g *Generation,
+) int {
+	t.Helper()
+	n := 0
+	for _, l := range f.lines(t, "successor-terms") {
+		if l == strconv.Itoa(g.Pid()) {
+			n++
+		}
+	}
+	return n
+}
+
+// successorOnLaunch plays a launched successor's extension: once stock logged a --restore launch, generation gen
+// reports file and id with the file identity at the path then. Without a launch there is no Hello.
+func (f *f1Rig) successorOnLaunch(
+	gen GenerationNumber,
+	file string,
+	id SessionID,
+) {
+	conn := f.s.conn
+	launches := filepath.Join(f.dir, "launches")
+	go func() {
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if data, err := os.ReadFile(launches); err == nil && strings.Contains(string(data), restoreFlag) {
+				hello := ControlMessage{Op: OpHello, Generation: gen, Conn: conn, SessionFile: file, SessionID: id}
+				if info, err := os.Stat(file); err == nil {
+					v := identityOf(info)
+					hello.FileID = strconv.FormatUint(v.Dev, 10) + ":" + strconv.FormatUint(v.Ino, 10)
+				}
+				f.m.Control.events <- hello
+				return
+			}
+		}
+	}()
+}
+
+// fsEvent waits for the real watch event naming the current journal and hands it to the host's watch dispatch.
+func (f *f1Rig) fsEvent(
+	t *testing.T,
+	w *fsnotify.Watcher,
+) {
+	t.Helper()
+	for deadline := time.After(5 * time.Second); ; {
+		select {
+		case ev := <-w.Events:
+			if ev.Name == f.s.journal {
+				f.m.onWatchEvent(context.Background(), f.s, ev)
+				return
+			}
+		case <-deadline:
+			t.Fatal("no watch event for the journal")
+		}
+	}
+}
+
+// drain discards queued watch events.
+func drain(w *fsnotify.Watcher) {
+	for {
+		select {
+		case <-w.Events:
+		default:
+			return
+		}
+	}
 }
 
 // placementsOf returns the logged place calls for journal.
@@ -284,64 +412,63 @@ func (f *f1Rig) recordOf(
 	return readUnmet(t, unmetrecord.Path(f.m.UnmetDir, canonicalJournal(journal)))
 }
 
-// alive asserts g still runs.
-func alive(
-	t *testing.T,
-	g *Generation,
-) {
-	t.Helper()
-	select {
-	case <-g.Exited():
-		t.Fatal("the successor was stopped")
-	default:
-	}
-}
-
 func TestF1RefusalEpisodesAreKeptPerAttachment(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	t.Run("FA-01_FA-02_FA-03_FA-04_FA-05_FC-2", func(t *testing.T) {
-		t.Parallel()
-		f := newF1Rig(t, ceilingSize+1, "refuse", "refuse")
+	// switched refuses A above the ceiling, switches A→B→A on the same successor and returns the rig, the refused
+	// stopped version, A's refusal record and a watcher of A's directory.
+	switched := func(t *testing.T, modes ...string) (*f1Rig, unmetrecord.Version, UnmetBound, *fsnotify.Watcher) {
+		t.Helper()
+		f := newF1Rig(t, ceilingSize+1, modes...)
 		w, err := fsnotify.NewWatcher()
 		require.NoError(t, err)
-		defer w.Close()
+		t.Cleanup(func() { _ = w.Close() })
 		stopped := f.refuseA(t)
 		refused := f.recordOf(t, f.journal)
 		require.Equal(t, UnmetOutstanding, refused.State)
 		b := filepath.Join(f.dir, "b.jsonl")
 		writeJournal(t, b, "B", int64(len(headerLine("B"))))
-		successor := f.s.gen
-
 		f.switchTo(t, w, b, "B")
 		f.switchTo(t, w, f.journal, "S")
+		drain(w)
+		return f, stopped, refused, w
+	}
+	t.Run("FA-01_FA-02_FA-03_FA-04_FA-05_FC-2", func(t *testing.T) {
+		t.Parallel()
+		f, stopped, refused, w := switched(t, "refuse", "refuse")
+		successor := f.s.gen
+		assert.Equal(t, UnmetOutstanding, f.recordOf(t, f.journal).State, "FA-01: A's record is not retired")
 
-		got := f.recordOf(t, f.journal)
-		assert.Equal(t, UnmetOutstanding, got.State, "FA-01: A's record is not retired by the switch")
 		require.NoError(t, os.Truncate(f.journal, stopped.Size+maintenanceSize-1))
-		f.m.evaluate(ctx, f.s)
+		f.fsEvent(t, w)
+
 		info, err := os.Lstat(f.journal)
 		require.NoError(t, err)
-		got = f.recordOf(t, f.journal)
+		got := f.recordOf(t, f.journal)
 		assert.Equal(t, unmetrecord.VersionOf(info), got.Identity.Version, "FA-02: the append updates A's record")
 		assert.Equal(t, refused.Episode, got.Episode, "FC-2: the original episode")
-		assert.Equal(t, refused.Location, got.Location, "FA-03: with the refusal's backup")
+		assert.Equal(t, f.journal+".bak", got.Location, "FA-03: the refusal receipt's exact backup")
 		assert.Equal(t, UnmetOutstanding, got.State)
 		f.dispatchPending(t)
 		f.ready(t)
-		assert.Len(t, f.placementsOf(t, f.journal), 1, "FA-04: no cut above the ceiling below the increment")
-		assert.Same(t, successor, f.s.gen)
-		alive(t, successor)
+		assert.Zero(t, f.signalsTo(t, successor), "FA-04: no retirement signal above the ceiling below the increment")
+		assert.Len(t, f.placementsOf(t, f.journal), 1)
 
 		require.NoError(t, os.Truncate(f.journal, stopped.Size+maintenanceSize))
-		f.m.evaluate(ctx, f.s)
+		f.fsEvent(t, w)
 		f.dispatchPending(t)
 
 		calls := f.placementsOf(t, f.journal)
 		require.Len(t, calls, 2, "FA-05: exactly one new attempt at the threshold")
-		next, err := unmetrecord.ParseVersion(argOf(calls[1], "-expect"))
+		info, err = os.Lstat(f.journal)
 		require.NoError(t, err)
-		assert.Equal(t, stopped.Size+maintenanceSize, next.Size)
+		assert.Equal(t, unmetrecord.VersionOf(info).String(), argOf(calls[1], "-expect"),
+			"FA-05: for exactly the grown stopped version")
+	})
+	t.Run("FA-03/backup control", func(t *testing.T) {
+		t.Parallel()
+		f, _, _, _ := switched(t, "other")
+		assert.Equal(t, f.journal+".other", f.recordOf(t, f.journal).Location, "the backup is the receipt's, not a default")
 	})
 	t.Run("FA-06_FC-3", func(t *testing.T) {
 		t.Parallel()
@@ -360,48 +487,66 @@ func TestF1RefusalEpisodesAreKeptPerAttachment(t *testing.T) {
 		f.switchTo(t, w, f.journal, "S")
 		info, err := os.Lstat(f.journal)
 		require.NoError(t, err)
-		require.True(t, sameFile(unmetrecord.VersionOf(info), stopped), "A is the refused file itself")
+		require.Equal(t, stopped, unmetrecord.VersionOf(info), "A is the untouched refused file itself")
 		successor := f.s.gen
-		require.NoError(t, os.Truncate(f.journal, stopped.Size+maintenanceSize-1))
 		f.m.evaluate(ctx, f.s)
 		f.dispatchPending(t)
 		f.ready(t)
 
-		assert.Len(t, f.placementsOf(t, f.journal), 1, "FA-06: B's refusal does not rearm A")
-		alive(t, successor)
+		assert.Zero(t, f.signalsTo(t, successor), "FA-06: B's refusal does not rearm untouched A")
+		assert.Len(t, f.placementsOf(t, f.journal), 1)
+		drain(w)
+		require.NoError(t, os.Truncate(f.journal, stopped.Size+maintenanceSize-1))
+		f.fsEvent(t, w)
+		f.dispatchPending(t)
+		f.ready(t)
+		assert.Len(t, f.placementsOf(t, f.journal), 1, "FC-3: nor does A's growth below the increment")
+		drain(w)
 		require.NoError(t, os.Truncate(f.journal, stopped.Size+maintenanceSize))
-		f.m.evaluate(ctx, f.s)
+		f.fsEvent(t, w)
 		f.dispatchPending(t)
 		assert.Len(t, f.placementsOf(t, f.journal), 2, "FC-3: one A attempt at exactly +100 MiB")
 	})
 	t.Run("FA-07_FB-1_FB-2", func(t *testing.T) {
 		t.Parallel()
 		f := newF1Rig(t, maintenanceSize+1, "refuse", "refuse")
+		w, err := fsnotify.NewWatcher()
+		require.NoError(t, err)
+		defer w.Close()
+		require.NoError(t, w.Add(f.dir))
 		stopped := f.refuseA(t)
 		successor := f.s.gen
 		aside := f.journal + ".aside"
+		drain(w)
 		require.NoError(t, os.Rename(f.journal, aside))
 		writeJournal(t, f.journal, "S", int64(len(headerLine("S"))))
-		f.m.evaluate(ctx, f.s)
+		f.fsEvent(t, w)
 		require.NoError(t, os.Rename(aside, f.journal))
 		info, err := os.Lstat(f.journal)
 		require.NoError(t, err)
 		require.Equal(t, stopped, unmetrecord.VersionOf(info), "the original is back unchanged")
-
-		f.m.evaluate(ctx, f.s)
+		drain(w)
+		require.NoError(t, os.Truncate(f.journal, stopped.Size+maintenanceSize-1))
+		f.fsEvent(t, w)
 		f.dispatchPending(t)
 		f.ready(t)
 
+		assert.Zero(t, f.signalsTo(t, successor), "FA-07/FB-1: no retirement signal at N−1 after a path event")
 		assert.Len(t, f.placementsOf(t, f.journal), 1, "FB-2: a path event did not rearm the refusal")
-		assert.Same(t, successor, f.s.gen, "FB-1/FA-07: the successor was not replaced")
-		alive(t, successor)
+		assert.Same(t, successor, f.s.gen)
 	})
 	t.Run("FA-08", func(t *testing.T) {
 		t.Parallel()
-		f := newF1Rig(t, maintenanceSize+1, "nobackup")
-		f.sampleAndDecide(t)
+		// The predecessor's trap exits before the cut rig's own successor Hello can fire: a Hello now only follows a
+		// logged launch, so the dispatch's return is the barrier for every launch attempt.
+		f := newF1RigWith(t, "exit 0; ", maintenanceSize+1, "nobackup")
+		f.successorOnLaunch(2, f.journal, "S")
+		f.m.evaluate(ctx, f.s)
+		require.NotZero(t, f.s.seq)
+		err := f.m.onMessage(ctx, f.s, nil, f.next(t))
 		require.Len(t, f.placementsOf(t, f.journal), 1)
-		assert.Nil(t, f.s.gen, "no successor without a backup")
+		assert.ErrorAs(t, err, &PlaceUnprovenError{}, "a not_compactable receipt without a backup is unproven")
+		assert.Empty(t, f.restoreLaunches(t), "no successor launch is attempted without a backup")
 	})
 	t.Run("FC-1", func(t *testing.T) {
 		t.Parallel()
@@ -418,4 +563,106 @@ func TestF1RefusalEpisodesAreKeptPerAttachment(t *testing.T) {
 		assert.Equal(t, UnmetResolved, got.State, "the refusal is resolved by the verified replacement")
 		assert.Equal(t, PlacePlaced.String(), got.Archive)
 	})
+	t.Run("RG-1/replacement while away", func(t *testing.T) {
+		t.Parallel()
+		f := newF1Rig(t, maintenanceSize+1, "refuse")
+		w, err := fsnotify.NewWatcher()
+		require.NoError(t, err)
+		defer w.Close()
+		stopped := f.refuseA(t)
+		refused := f.recordOf(t, f.journal)
+		b := filepath.Join(f.dir, "b.jsonl")
+		writeJournal(t, b, "B", int64(len(headerLine("B"))))
+		f.switchTo(t, w, b, "B")
+		// While away, another file for the same session takes A's path.
+		writeJournal(t, f.journal+".new", "S", int64(len(headerLine("S"))))
+		require.NoError(t, os.Rename(f.journal+".new", f.journal))
+		f.switchTo(t, w, f.journal, "S")
+		f.m.evaluate(ctx, f.s)
+
+		got := f.recordOf(t, f.journal)
+		if got.Episode == refused.Episode {
+			assert.Equal(t, stopped.Ino, got.Identity.Version.Ino, "the old episode keeps the refused file's identity")
+			assert.NotEqual(t, UnmetOutstanding, got.State, "and is no longer the new writer's wait")
+		}
+		// The replacement grows past the bound while busy: a wait of its own.
+		f.target.Store(&f1Target{gen: f.s.gen.Number, file: f.journal, id: "S"})
+		require.NoError(t, os.Truncate(f.journal, maintenanceSize+28))
+		f.m.evaluate(ctx, f.s)
+		f.dispatchPendingBusy(t)
+		got = f.recordOf(t, f.journal)
+		info, err := os.Lstat(f.journal)
+		require.NoError(t, err)
+		assert.NotEqual(t, refused.Episode, got.Episode, "a new outstanding episode")
+		assert.Equal(t, UnmetOutstanding, got.State)
+		assert.Equal(t, unmetrecord.VersionOf(info), got.Identity.Version, "for the replacement")
+		assert.Empty(t, got.Location, "without the old file's backup")
+	})
+	t.Run("RG-1/cold archival while away", func(t *testing.T) {
+		t.Parallel()
+		f := newF1Rig(t, maintenanceSize+1, "refuse")
+		w, err := fsnotify.NewWatcher()
+		require.NoError(t, err)
+		defer w.Close()
+		f.refuseA(t)
+		refused := f.recordOf(t, f.journal)
+		b := filepath.Join(f.dir, "b.jsonl")
+		writeJournal(t, b, "B", int64(len(headerLine("B"))))
+		f.switchTo(t, w, b, "B")
+		// The cold owner archives A's exact refused version and puts a small bounded file in its place.
+		writeJournal(t, f.journal+".new", "S", int64(len(headerLine("S"))))
+		require.NoError(t, os.Rename(f.journal+".new", f.journal))
+		info, err := os.Lstat(f.journal)
+		require.NoError(t, err)
+		changed, err := unmetrecord.Reconcile(f.m.UnmetDir, unmetrecord.ColdOutcome{Journal: refused.Identity.Journal,
+			SessionID: "S", Version: refused.Identity.Version, Archive: "cold-replaced", Location: "/cold/a",
+			Size: info.Size(), Episode: refused.Episode}, maintenanceSize)
+		require.NoError(t, err)
+		require.True(t, changed)
+		f.switchTo(t, w, f.journal, "S")
+		f.target.Store(&f1Target{gen: f.s.gen.Number, file: f.journal, id: "S"})
+		require.NoError(t, os.Truncate(f.journal, maintenanceSize+28))
+		f.m.evaluate(ctx, f.s)
+		f.dispatchPendingBusy(t)
+
+		got := f.recordOf(t, f.journal)
+		assert.NotEqual(t, refused.Episode, got.Episode, "the regrowth is reported as a new episode")
+		assert.Equal(t, UnmetOutstanding, got.State)
+	})
+	for name, mode := range map[string]string{"RG-2/no backup": "conflict", "RG-2/own backup": "conflict-backup"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newF1Rig(t, maintenanceSize+1, "refuse", mode)
+			stopped := f.refuseA(t)
+			refused := f.recordOf(t, f.journal)
+			require.NoError(t, os.Truncate(f.journal, stopped.Size+maintenanceSize))
+			f.m.evaluate(ctx, f.s)
+			f.dispatchPending(t)
+			calls := f.placementsOf(t, f.journal)
+			require.Len(t, calls, 2)
+
+			got := f.recordOf(t, f.journal)
+			assert.Equal(t, UnmetOutstanding, got.State)
+			assert.Equal(t, PlaceConflict.String(), got.Archive)
+			assert.Equal(t, argOf(calls[1], "-expect"), got.Identity.Version.String(), "the attempt's checked version")
+			assert.Equal(t, unmetrecord.ContinuationNone, got.Continuation)
+			want := ""
+			if mode == "conflict-backup" {
+				want = f.journal + ".cbak"
+			}
+			assert.Equal(t, want, got.Location, "exactly the conflict's own reported backup")
+			assert.NotEqual(t, refused.Episode, got.Episode, "this attempt's own episode")
+		})
+	}
+}
+
+// dispatchPendingBusy answers a pending status request as a running turn and acts on it.
+func (f *f1Rig) dispatchPendingBusy(t *testing.T) {
+	t.Helper()
+	if f.s.seq == 0 {
+		return
+	}
+	msg := f.next(t)
+	msg.Idle = false
+	f.settled(t, f.m.onMessage(context.Background(), f.s, nil, msg))
 }

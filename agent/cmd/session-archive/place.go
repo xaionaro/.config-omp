@@ -132,6 +132,9 @@ type PlaceResult struct {
 	// Refusal, on a not-compactable receipt only, tells a structurally irreducible journal from one whose candidate
 	// the verifier refused.
 	Refusal Refusal `json:"refusal,omitempty"`
+	// Blocker, on a conflict that found the journal in use only, says what holds it: the journal's own session, a
+	// session continuing it, or a lease omp could not attribute. Reason stays the display text.
+	Blocker Blocker `json:"blocker,omitempty"`
 }
 
 // Refusal is why a not-compactable placement kept the original: a closed set, written as its wire name; the zero
@@ -216,7 +219,7 @@ func (a Archiver) Place(
 	if err != nil {
 		// An operational failure is never a placed, refused or conflicting receipt; Published, Backup and Result
 		// still say what was observed.
-		res.Outcome, res.Unchanged, res.Refusal = placeFailed, false, refusalNone
+		res.Outcome, res.Unchanged, res.Refusal, res.Blocker = placeFailed, false, refusalNone, BlockerNone
 	}
 	return res, err
 }
@@ -249,9 +252,9 @@ func (a Archiver) place(
 	if v.Size <= a.BigLimit {
 		return PlaceResult{}, NotOversizedError{Path: path, Size: v.Size, Limit: a.BigLimit}
 	}
-	t, why, err := a.placeTarget(ctx, groupEntry{Path: path, Version: v}, sessionID)
-	if err != nil || why != "" {
-		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: why}, err
+	t, live, err := a.placeTarget(ctx, groupEntry{Path: path, Version: v}, sessionID)
+	if err != nil || live.Reason != "" {
+		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: live.Reason, Blocker: live.Blocker}, err
 	}
 	backup, why, err := a.keepIndependentCopy(t)
 	if err != nil || why != "" {
@@ -275,29 +278,29 @@ func canonical(path string) bool {
 }
 
 // placeTarget classifies the observed hosted journal e and checks that nothing holds it: a reason when it changed,
-// is no transcript, is another session's transcript than sessionID, or is live.
+// is no transcript, is another session's transcript than sessionID, or is live, and for a live one what holds it.
 //
-// Example: t, why, err := a.placeTarget(ctx, groupEntry{Path: p, Version: v}, "01a2").
+// Example: t, live, err := a.placeTarget(ctx, groupEntry{Path: p, Version: v}, "01a2").
 func (a Archiver) placeTarget(
 	ctx context.Context,
 	e groupEntry,
 	sessionID SessionID,
-) (bigTarget, Reason, error) {
+) (bigTarget, Liveness, error) {
 	class, err := classifyEntry(e)
 	if why, err := asChanged(err); err != nil || why != "" {
-		return bigTarget{}, why, err
+		return bigTarget{}, Liveness{Reason: why}, err
 	}
 	t := bigTarget{Entry: e, Class: class}
 	h, transcript := class.Transcript()
 	switch {
 	case !transcript:
-		return t, reasonNotTranscript, nil
+		return t, Liveness{Reason: reasonNotTranscript}, nil
 	case h.ID != sessionID:
 		// The file must be the stopped session itself before anything is backed up or compacted.
-		return t, reasonOtherSession, nil
+		return t, Liveness{Reason: reasonOtherSession}, nil
 	}
-	why, err := a.bigLive(ctx, t, true)
-	return t, why, err
+	live, err := a.bigLive(ctx, t, true)
+	return t, live, err
 }
 
 // keepIndependentCopy clones t's journal (reflink, else a byte copy) into the scratch dir, confirms the journal is
@@ -383,9 +386,9 @@ func (a Archiver) publishPlacement(
 		removeJoin(&err, candidate)
 		return res, err
 	}
-	if why, err := a.finalGuard(ctx, t); err != nil || why != "" {
+	if live, err := a.finalGuard(ctx, t); err != nil || live.Reason != "" {
 		removeJoin(&err, candidate)
-		res.Outcome, res.Reason = placeConflict, why
+		res.Outcome, res.Reason, res.Blocker = placeConflict, live.Reason, live.Blocker
 		return res, err
 	}
 	if err := os.Rename(candidate, t.Entry.Path); err != nil {
@@ -502,12 +505,12 @@ func (a Archiver) refusePlacement(
 	if err := os.Remove(candidate); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return res, err
 	}
-	why, err := a.finalGuard(ctx, t)
+	live, err := a.finalGuard(ctx, t)
 	if err != nil {
 		return res, err
 	}
-	if why != "" {
-		res.Outcome, res.Reason = placeConflict, why
+	if live.Reason != "" {
+		res.Outcome, res.Reason, res.Blocker = placeConflict, live.Reason, live.Blocker
 		return res, nil
 	}
 	res.Unchanged, res.Refusal = true, refusal
@@ -515,30 +518,31 @@ func (a Archiver) refusePlacement(
 }
 
 // finalGuard is the last check before a placement acts or receipts: nothing holds t (liveness and ancestry), the
-// journal is still t's version, and the selected stock is still the build the verdict came from.
+// journal is still t's version, and the selected stock is still the build the verdict came from; a hold carries
+// what holds t.
 //
-// Example: why, err := a.finalGuard(ctx, t).
+// Example: live, err := a.finalGuard(ctx, t).
 func (a Archiver) finalGuard(
 	ctx context.Context,
 	t bigTarget,
-) (Reason, error) {
-	why, err := a.targetBlocker(ctx, t, true)
-	if err != nil || why != "" {
-		return why, err
+) (Liveness, error) {
+	live, err := a.targetBlocker(ctx, t, true)
+	if err != nil || live.Reason != "" {
+		return live, err
 	}
 	if a.Stock != nil {
 		if err := a.Stock.Check(); err != nil {
-			return "", err
+			return Liveness{}, err
 		}
 	}
 	now, err := statVersion(t.Entry.Path)
 	if err != nil {
-		return "", err
+		return Liveness{}, err
 	}
 	if now != t.Entry.Version {
-		return reasonChanged, nil
+		return Liveness{Reason: reasonChanged}, nil
 	}
-	return "", nil
+	return Liveness{}, nil
 }
 
 // PlacedIdentityError is a published placement whose path, after the rename and sync, is not the staged candidate.

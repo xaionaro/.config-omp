@@ -172,9 +172,9 @@ func (a Archiver) groupBlocker(
 			return "", err
 		}
 	}
-	why, err := a.Live.ScopeLive(ctx, facts.Scope, descendants)
-	if err != nil || why != "" {
-		return why, err
+	live, err := a.Live.ScopeLive(ctx, facts.Scope, descendants)
+	if err != nil || live.Reason != "" {
+		return live.Reason, err
 	}
 	now, err := a.Store.RelistGroup(g.Key)
 	if err != nil {

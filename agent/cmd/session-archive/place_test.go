@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -369,4 +370,43 @@ func TestHostedLeaseQueryUsesThePinnedBuildAcrossAnUpdate(t *testing.T) {
 	require.NoError(t, os.Remove(stock))
 	_, err = OmpLeaseQuery{Binary: stock, Build: build}.Query(context.Background(), []SessionID{"B"})
 	assert.NoError(t, err, "an absent path is no change either")
+}
+
+func TestPlaceFinalGuardHoldIsTyped(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	path := writeHostedJournal(t, e, "p/live.jsonl", "", testNow)
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	// No summarized compaction: the placement refuses structurally and reaches its final guard without a verifier.
+	require.NoError(t, os.WriteFile(path, []byte(strings.ReplaceAll(string(content), `"summary":`, `"summary_":`)), 0o600))
+	sum := fileSum(t, path)
+	queries := 0
+	var holder *os.File
+	t.Cleanup(func() {
+		if holder != nil {
+			_ = holder.Close()
+		}
+	})
+	// The journal is opened for real only once the final guard asks, after the first liveness check passed.
+	leases := fakeLeases{OnQuery: func() {
+		queries++
+		if queries == 2 {
+			holder, err = os.Open(path)
+			require.NoError(t, err)
+		}
+	}}
+
+	res, placeErr := e.archiver(t, leases, nil, false).Place(e.ctx(), path, stopped(t, path), headerID(t, path))
+
+	require.NoError(t, placeErr)
+	require.Equal(t, 2, queries, "the hold appeared at the final guard")
+	assert.Equal(t, placeConflict, res.Outcome)
+	assert.Equal(t, BlockerTarget, res.Blocker, "a hold found by the final guard is typed too")
+	assert.Equal(t, openReason(path), res.Reason, "the reason text is unchanged")
+	assert.False(t, res.Unchanged)
+	assert.Equal(t, sum, fileSum(t, path))
+	line, err := json.Marshal(res)
+	require.NoError(t, err)
+	assert.Contains(t, string(line), `"blocker":"target"`)
 }

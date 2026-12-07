@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -177,9 +176,70 @@ type PlaceReport struct {
 	Outcome string `json:"outcome"`
 	// Refusal says why a completed refusal kept the original; set only on not_compactable.
 	Refusal Refusal `json:"refusal"`
+	// Blocker says what the archiver's liveness check found holding the journal; set only on a conflict for that.
+	Blocker PlaceBlocker `json:"blocker"`
 	// Known says the body claims the outcome the exit status reports: without that it is no receipt, though what it
 	// observed (a backup, a publication) is still shown.
 	Known bool `json:"-"`
+}
+
+// PlaceBlocker is what a placement's liveness check found in use, as session-archive names it: a closed set; the
+// zero PlaceBlocker is none.
+//
+// Example: BlockerDescendant.
+type PlaceBlocker uint8
+
+const (
+	// BlockerNone is no liveness blocker: a clear check, or a conflict for another reason.
+	//
+	// Example: {"outcome":"conflict","reason":"not the stopped session"}.
+	BlockerNone PlaceBlocker = iota
+	// BlockerTarget is the journal's own session held: its lease, or its files open.
+	//
+	// Example: {"blocker":"target"}.
+	BlockerTarget
+	// BlockerDescendant is a session continuing the journal (parentSession) held; the journal itself may be open
+	// nowhere.
+	//
+	// Example: {"blocker":"descendant"}.
+	BlockerDescendant
+	// BlockerUnknown is a lease omp could not attribute: no holder is known, none is ruled out.
+	//
+	// Example: {"blocker":"unknown"}.
+	BlockerUnknown
+)
+
+// blockerNames are the blockers' wire names, as session-archive names them.
+//
+// Example: blockerNames[BlockerDescendant] is "descendant".
+var blockerNames = map[PlaceBlocker]string{BlockerNone: "", BlockerTarget: "target", BlockerDescendant: "descendant",
+	BlockerUnknown: "unknown"}
+
+// UnmarshalText reads a blocker's wire name; any other is a BlockerTextError.
+//
+// Example: json.Unmarshal([]byte(`"target"`), &b) sets BlockerTarget.
+func (b *PlaceBlocker) UnmarshalText(text []byte) error {
+	for blocker, name := range blockerNames {
+		if name == string(text) {
+			*b = blocker
+			return nil
+		}
+	}
+	return BlockerTextError{Text: string(text)}
+}
+
+// BlockerTextError is a receipt blocker outside the closed set.
+//
+// Example: BlockerTextError{Text: "bogus"}.
+type BlockerTextError struct {
+	Text string
+}
+
+// Error quotes the text.
+//
+// Example: `unknown placement blocker "bogus"`.
+func (e BlockerTextError) Error() string {
+	return "unknown placement blocker " + strconv.Quote(e.Text)
 }
 
 // ParsePlaceResult reads a placement's outcome from its exit status and stdout: the status decides the outcome,
@@ -389,9 +449,7 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 		case <-statusDeadline(s):
 			m.statusExpired(ctx, s)
 		case ev := <-watcher.Events:
-			if ev.Name == s.journal {
-				m.evaluate(ctx, s)
-			}
+			m.onWatchEvent(ctx, s, ev)
 		case err := <-watcher.Errors:
 			if !errors.Is(err, fsnotify.ErrEventOverflow) {
 				logger.Warnf(ctx, "omp-hosted: journal watch: %v", err)
@@ -493,13 +551,11 @@ func (m Maintainer) attach(
 	}
 	*s = session{gen: s.gen, journal: hello.SessionFile, id: hello.SessionID, stock: s.stock, conn: hello.Conn,
 		lastSeq: s.lastSeq, refusals: s.refusals}
-	if episode := s.refusals[refusalKey{Journal: s.journal, Session: s.id}]; episode != nil {
-		s.record, episode.Record = episode.Record, nil
-	}
 	if s.journal == "" {
 		return
 	}
 	s.version = liveIdentity(hello)
+	m.resumeRefusal(ctx, s)
 	s.foreign = !m.inHostedStore(s.journal)
 	if s.foreign {
 		m.Term.Notice("omp-hosted: this session is outside the hosted store; its journal is not bounded while it is open")
@@ -537,8 +593,15 @@ func (m Maintainer) evaluate(
 	}
 	s.size = v.Size
 	s.trigger = TriggerFor(s.size)
-	if s.record != nil && s.record.Identity.Version != s.version {
-		if err := s.record.Grow(m.UnmetDir, s.version); err != nil {
+	if rv := s.recordVersion(); s.record != nil && s.version.Ino != 0 && rv != s.version {
+		if rv.Ino != 0 && !sameFile(rv, s.version) {
+			// The writer is bound to another file now: the record's episode was about the old one. End that watch
+			// with its facts intact; the new file's own wait starts afresh.
+			if err := s.record.Retire(m.UnmetDir, "the journal was replaced by another file"); err != nil {
+				logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+			}
+			s.record = nil
+		} else if err := s.record.Grow(m.UnmetDir, s.version); err != nil {
 			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 		}
 	}
@@ -552,6 +615,58 @@ func (m Maintainer) evaluate(
 	s.oversize = s.trigger != TriggerNone
 	if s.cuttable() && s.seq == 0 {
 		m.requestStatus(ctx, s)
+	}
+}
+
+// recordVersion returns the version the held record names; zero without one.
+//
+// Example: if rv := s.recordVersion(); rv != s.version { the record is behind }.
+func (s *session) recordVersion() unmetrecord.Version {
+	if s.record == nil {
+		return unmetrecord.Version{}
+	}
+	return s.record.Identity.Version
+}
+
+// onWatchEvent applies one watch event of the journal's directory: an event naming the current journal is
+// evaluated; others are about other files.
+//
+// Example: case ev := <-watcher.Events: m.onWatchEvent(ctx, s, ev).
+func (m Maintainer) onWatchEvent(
+	ctx context.Context,
+	s *session,
+	ev fsnotify.Event,
+) {
+	if ev.Name == s.journal {
+		m.evaluate(ctx, s)
+	}
+}
+
+// resumeRefusal settles a returning attachment's refused episode before anything uses it: the same refused file,
+// as the Hello observed it live, resumes with its checkpoint and its outstanding record; another file verified by
+// that observation ends the episode, and the old record's watch is retired with its facts (a cold result kept). A
+// Hello without an observed file leaves the episode parked: an unknown writer resumes nothing.
+//
+// Example: s.version = liveIdentity(hello); m.resumeRefusal(ctx, s).
+func (m Maintainer) resumeRefusal(
+	ctx context.Context,
+	s *session,
+) {
+	key := refusalKey{Journal: s.journal, Session: s.id}
+	episode := s.refusals[key]
+	switch {
+	case episode == nil, s.version.Ino == 0:
+		return
+	case sameFile(s.version, episode.Stopped):
+		s.record, episode.Record = episode.Record, nil
+		return
+	}
+	delete(s.refusals, key)
+	if episode.Record == nil {
+		return
+	}
+	if err := episode.Record.Retire(m.UnmetDir, "the journal was replaced while its session was away"); err != nil {
+		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
 	}
 }
 
@@ -919,15 +1034,16 @@ func (m Maintainer) finishHandoff(
 	sealed ControlMessage,
 	sel *stockbuild.Binding,
 ) error {
-	// The settled predecessor is detached and closed here, once: until a successor starts the session owns no
-	// generation, and only the predecessor's number carries on, to the record and the successor.
-	predecessor := s.gen
-	s.gen = nil
-	if err := predecessor.Close(); err != nil {
+	// The settled predecessor's number is taken first; the generation is then detached and closed here, once, and
+	// is not touched again: until a successor starts the session owns no generation, and only that number carries
+	// on, to the record and the successor.
+	predecessor := s.gen.Number
+	if err := s.gen.Close(); err != nil {
 		logger.Warnf(ctx, "omp-hosted: closing the retired generation: %v", err)
 	}
+	s.gen = nil
 	s.releaseStock(ctx)
-	id := JournalIdentity{Generation: predecessor.Number, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID,
+	id := JournalIdentity{Generation: predecessor, Journal: s.journal, SessionID: s.id, GoalID: sealed.GoalID,
 		Version: s.version}
 	stopped, err := stoppedTarget(s)
 	if err != nil {
@@ -981,7 +1097,7 @@ func (m Maintainer) finishHandoff(
 	case SealForcedGoal:
 		notice = joinNotice(notice, "omp-hosted: the goal was cut mid-step at 200 MiB and continues from the journal")
 	}
-	continuation, err := m.restore(ctx, s, watcher, cut, predecessor.Number, sealed, notice, sel, anchor)
+	continuation, err := m.restore(ctx, s, watcher, cut, predecessor, sealed, notice, sel, anchor)
 	if err != nil && continuation == ContinuationNone {
 		// A successor that did not take over is no restored session, whatever the archive did.
 		continuation = ContinuationFailed
@@ -1613,24 +1729,28 @@ const (
 	// Example: a conflict body checking another stopped version.
 	recoveryUnproven recoveryKind = iota
 	// recoveryConflict is a settled conflict for exactly this journal, session and stopped version, for another
-	// reason than a live holder.
+	// reason than something in use.
 	//
 	// Example: "not the stopped session".
 	recoveryConflict
-	// recoveryHeld is a settled conflict for exactly this journal, session and stopped version because something
-	// still holds it: an open descriptor or a session lease.
+	// recoveryUnknownLease is a settled exact conflict on a lease omp could not attribute: nothing is known to hold
+	// the journal, and nothing is ruled out.
+	//
+	// Example: "live: lease held [] unknown [S]".
+	recoveryUnknownLease
+	// recoveryHeld is a settled exact conflict because the journal's own session is held: its lease, or its files
+	// open.
 	//
 	// Example: `live: "/h/p/x.jsonl" is open`.
 	recoveryHeld
+	// recoveryDescendantHeld is a settled exact conflict because a session continuing the journal is held.
+	//
+	// Example: `ancestor of a live session: live: "/h/p/child.jsonl" is open`.
+	recoveryDescendantHeld
 )
 
-// liveReasonPrefix begins the archiver's conflict reasons that name a live holder (an open descriptor, a lease).
-//
-// Example: `live: "/h/p/x.jsonl" is open`.
-const liveReasonPrefix = "live:"
-
 // recoveryOf classifies a placement that started no successor: only a settled conflict naming exactly the journal,
-// session and stopped version asked about is a conflict, and a held one when its reason names a live holder.
+// session and stopped version asked about is a conflict, classified further by the archiver's typed blocker.
 //
 // Example: kind := recoveryOf(outcome, report, s.journal, s.id, stopped).
 func recoveryOf(
@@ -1640,20 +1760,25 @@ func recoveryOf(
 	sessionID SessionID,
 	stopped unmetrecord.Version,
 ) recoveryKind {
-	switch {
-	case outcome != PlaceConflict || !receiptNames(report, journal, sessionID, stopped):
+	if outcome != PlaceConflict || !receiptNames(report, journal, sessionID, stopped) {
 		return recoveryUnproven
-	case strings.HasPrefix(report.Reason, liveReasonPrefix):
+	}
+	switch report.Blocker {
+	case BlockerTarget:
 		return recoveryHeld
+	case BlockerDescendant:
+		return recoveryDescendantHeld
+	case BlockerUnknown:
+		return recoveryUnknownLease
 	default:
 		return recoveryConflict
 	}
 }
 
 // manualRecoveryNotice tells the user how to recover a journal whose placement started no successor, by what it
-// proved: a held journal is to be released first; a settled conflict says nothing was placed; an unproven
-// placement says only that its state is unproven. A publication and a backup (and restoring from it) appear only
-// when the archiver reported them.
+// proved: a held journal, or a held session continuing it, is to be released first; a lease omp could not attribute
+// claims no holder; a settled conflict says nothing was placed; an unproven placement says only that its state is
+// unproven. A publication and a backup (and restoring from it) appear only when the archiver reported them.
 //
 // Example: m.Term.Notice(manualRecoveryNotice(s.journal, report, kind)).
 func manualRecoveryNotice(
@@ -1661,11 +1786,19 @@ func manualRecoveryNotice(
 	report PlaceReport,
 	kind recoveryKind,
 ) string {
-	var text string
+	var text, release string
 	switch kind {
 	case recoveryHeld:
 		text = "omp-hosted: archiving " + journal + " found it held by another process (" + report.Reason + "), so " +
 			"nothing was replaced and the session is not restarted"
+		release = "Release whatever still holds the journal, then "
+	case recoveryDescendantHeld:
+		text = "omp-hosted: archiving " + journal + " found a session that continues it still in use (" +
+			report.Reason + "), so nothing was replaced and the session is not restarted"
+		release = "Release whatever still holds that session, then "
+	case recoveryUnknownLease:
+		text = "omp-hosted: archiving " + journal + " could not tell whether its session is still in use (" +
+			report.Reason + "), so nothing was replaced and the session is not restarted"
 	case recoveryConflict:
 		text = "omp-hosted: archiving " + journal + " was refused (" + report.Reason + "), so nothing was placed and " +
 			"the session is not restarted"
@@ -1678,11 +1811,7 @@ func manualRecoveryNotice(
 	if report.Backup != "" {
 		text += "; the original is backed up at " + report.Backup
 	}
-	text += ". "
-	if kind == recoveryHeld {
-		text += "Release whatever still holds the journal, then "
-	}
-	text += "check the journal"
+	text += ". " + release + "check the journal"
 	if report.Backup != "" {
 		text += ", restore it from the backup if needed,"
 	}

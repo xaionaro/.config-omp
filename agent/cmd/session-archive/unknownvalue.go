@@ -36,6 +36,10 @@ const (
 	//
 	// Example: UnknownValueError{Kind: refusalEnum, Value: 9}.
 	refusalEnum
+	// blockerEnum is Blocker.
+	//
+	// Example: UnknownValueError{Kind: blockerEnum, Value: 9}.
+	blockerEnum
 )
 
 // String names the enum as messages show it.
@@ -57,6 +61,8 @@ func (k EnumKind) String() string {
 		return "placement outcome"
 	case refusalEnum:
 		return "placement refusal"
+	case blockerEnum:
+		return "liveness blocker"
 	default:
 		return "EnumKind(" + strconv.Itoa(int(k)) + ")"
 	}

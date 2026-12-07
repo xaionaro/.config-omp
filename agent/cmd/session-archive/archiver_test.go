@@ -1848,28 +1848,36 @@ func TestScopeLiveAttribution(t *testing.T) {
 	for name, tc := range map[string]struct {
 		leases fakeLeases
 		target liveScope
-		want   Reason
+		want   Liveness
 	}{
 		"target open, descendant held": {
 			fakeLeases{Held: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{open}},
-			Reason(fmt.Sprintf("live: %q is open", open)),
+			Liveness{BlockerTarget, Reason(fmt.Sprintf("live: %q is open", open))},
 		},
 		"target open, descendant unknown": {
 			fakeLeases{Unknown: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{open}},
-			Reason(fmt.Sprintf("live: %q is open", open)),
+			Liveness{BlockerTarget, Reason(fmt.Sprintf("live: %q is open", open))},
 		},
 		"descendant held only": {
 			fakeLeases{Held: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{idle}},
-			reasonAncestor + "live: lease held [D] unknown []",
+			Liveness{BlockerDescendant, reasonAncestor + "live: lease held [D] unknown []"},
+		},
+		"descendant unknown only": {
+			fakeLeases{Unknown: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{idle}},
+			Liveness{BlockerUnknown, reasonAncestor + "live: lease held [] unknown [D]"},
+		},
+		"target unknown only": {
+			fakeLeases{Unknown: map[SessionID]bool{"R": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{idle}},
+			Liveness{BlockerUnknown, "live: lease held [] unknown [R]"},
 		},
 		"same id on both sides is the target's": {
 			fakeLeases{Held: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"D"}, Paths: []string{idle}},
-			"live: lease held [D] unknown []",
+			Liveness{BlockerTarget, "live: lease held [D] unknown []"},
 		},
 	} {
-		why, err := LiveCheck{Leases: tc.leases}.ScopeLive(context.Background(), tc.target, descendant)
+		live, err := LiveCheck{Leases: tc.leases}.ScopeLive(context.Background(), tc.target, descendant)
 		require.NoError(t, err, name)
-		assert.Equal(t, tc.want, why, name)
+		assert.Equal(t, tc.want, live, name)
 	}
 }
 

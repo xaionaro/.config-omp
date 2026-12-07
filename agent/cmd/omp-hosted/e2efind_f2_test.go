@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -22,13 +24,13 @@ import (
 )
 
 // f2Stock is a fake stock omp for Run: it answers the settings and the session lease query the host and the real
-// archiver ask, runs a generation that holds the journal open for writing, records SIGTERM in $DIR/termed, and as a successor (--restore) runs
+// archiver ask, (the lease from $DIR/lease when the test wrote one), runs a generation that holds the journal open for writing, records SIGTERM in $DIR/termed, and as a successor (--restore) runs
 // $DIR/on-restore first when that exists.
 const f2Stock = `#!/bin/sh
 case "$*" in
 *goal.continuationModes*) echo '{"key":"goal.continuationModes","value":["interactive","rpc"]}'; exit 0;;
 *extensionHandlers.modeControl*) echo '{"key":"extensionHandlers.modeControl","value":true}'; exit 0;;
-*"session lease"*) echo '{"held":[],"unknown":[]}'; exit 0;;
+*"session lease"*) if [ -f DIR/lease ]; then cat DIR/lease; else echo '{"held":[],"unknown":[]}'; fi; exit 0;;
 *--restore*) [ -x DIR/on-restore ] && DIR/on-restore;;
 esac
 exec 4>>"$(cat DIR/journal)"; touch DIR/held
@@ -56,6 +58,7 @@ func startF2Run(
 	journal string,
 	archive string,
 	onRestore string,
+	lease string,
 ) *f2Run {
 	t.Helper()
 	dir := t.TempDir()
@@ -74,6 +77,9 @@ func startF2Run(
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "journal"), []byte(journal), 0o600))
 	writeExecutable(t, stock, strings.ReplaceAll(f2Stock, "DIR", dir))
 	writeExecutable(t, filepath.Join(dir, "on-restore"), "#!/bin/sh\ntouch "+dir+"/successor\n"+onRestore+"\n")
+	if lease != "" {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "lease"), []byte(lease), 0o600))
+	}
 	r := &cutRig{dir: dir, journal: journal}
 	r.m = Maintainer{
 		Host:     Host{Stock: stock, Archive: archive, Scope: testScope, SessionDir: filepath.Dir(journal)},
@@ -119,8 +125,9 @@ func (f *f2Run) unmetOf(
 }
 
 // f2Journal writes a valid oversize transcript for session S below a scratch hosted store and returns its
-// canonical path and the store's agent dir. It has no summarized compaction, so placing it finds no candidate.
-func f2Journal(t *testing.T) (string, string) {
+// canonical path, the store's agent dir and the SHA-256 of the bytes written, hashed as they were generated (the
+// file is never read back for it). It has no summarized compaction, so placing it finds no candidate.
+func f2Journal(t *testing.T) (string, string, [32]byte) {
 	t.Helper()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
@@ -130,15 +137,32 @@ func f2Journal(t *testing.T) (string, string) {
 	journal := filepath.Join(project, "x.jsonl")
 	f, err := os.Create(journal)
 	require.NoError(t, err)
-	_, err = f.WriteString(`{"type":"session","version":3,"id":"S","cwd":"/x","timestamp":"2026-12-07T10:00:00.000Z"}` + "\n" +
+	sum := sha256.New()
+	w := io.MultiWriter(f, sum)
+	_, err = io.WriteString(w, `{"type":"session","version":3,"id":"S","cwd":"/x","timestamp":"2026-12-07T10:00:00.000Z"}`+"\n"+
 		`{"type":"message","id":"p","parentId":null,"timestamp":"2026-12-07T10:00:01.000Z","message":{"role":"user","content":"`)
 	require.NoError(t, err)
-	_, err = f.Write(bytes.Repeat([]byte("x"), maintenanceSize+1))
+	_, err = w.Write(bytes.Repeat([]byte("x"), maintenanceSize+1))
 	require.NoError(t, err)
-	_, err = f.WriteString(`"}}` + "\n")
+	_, err = io.WriteString(w, `"}}`+"\n")
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
-	return journal, agent
+	var digest [32]byte
+	copy(digest[:], sum.Sum(nil))
+	return journal, agent, digest
+}
+
+// f2Fork writes a fork transcript C beside journal whose header continues journal (parentSession): a descendant
+// whose liveness protects journal too.
+func f2Fork(
+	t *testing.T,
+	journal string,
+) string {
+	t.Helper()
+	child := filepath.Join(filepath.Dir(journal), "child.jsonl")
+	require.NoError(t, os.WriteFile(child, []byte(`{"type":"session","version":3,"id":"C","cwd":"/x",`+
+		`"timestamp":"2026-12-07T11:00:00.000Z","parentSession":`+strconv.Quote(journal)+`}`+"\n"), 0o600))
+	return child
 }
 
 // f2ArchiverDir is the directory f2Archiver built into, if it ran; TestMain removes it.
@@ -240,7 +264,7 @@ func digest(
 // notice meanings, classified by claim rather than prose.
 const (
 	claimsHolder    = "held by another process"
-	releaseAdvice   = "Release whatever still holds the journal"
+	releaseAdvice   = "Release whatever still holds"
 	unprovenClaim   = "without proof of its state"
 	noReplaceClaim  = "nothing was replaced"
 	publishedClaim  = "replaced at the path"
@@ -251,31 +275,27 @@ const (
 
 func TestF2RealHeldDescriptor(t *testing.T) {
 	t.Parallel()
-	journal, agent := f2Journal(t)
+	journal, agent, sum := f2Journal(t)
+	// The stopped inputs, captured before any holder exists; both placements use exactly these.
+	before := stoppedOf(t, journal)
 	events := filepath.Join(t.TempDir(), "events")
 	archive := realArchive(t, agent, events)
 	h := holdOpen(t, journal)
-	before, sum := stoppedOf(t, journal), [32]byte{}
 
-	run := startF2Run(t, journal, archive, "")
+	run := startF2Run(t, journal, archive, "", "")
 	res := run.wait(t)
 
-	require.NoError(t, os.WriteFile(events, append(mustRead(t, events), "observer-read\n"...), 0o600))
 	after, afterSum := digest(t, journal)
-	_, sum = after, afterSum
 	text := termText(t, run.rig)
 	rec := run.unmetOf(t, journal)
 	t.Run("FB-6 FA-20 the real archiver vetoes the held journal", func(t *testing.T) {
-		require.ErrorAs(t, res.err, &PlaceConflictError{})
 		var conflict PlaceConflictError
 		require.ErrorAs(t, res.err, &conflict)
 		assert.Contains(t, conflict.Reason, "open", "the veto is the open descriptor")
 	})
 	t.Run("FB-7 FA-20 the original is intact", func(t *testing.T) {
-		assert.Equal(t, before.Dev, after.Dev)
-		assert.Equal(t, before.Ino, after.Ino, "no replacement was published")
-		assert.Equal(t, before.Size, after.Size)
-		assert.Equal(t, sum, afterSum)
+		assert.Equal(t, before, after, "the same file version: no replacement was published")
+		assert.Equal(t, sum, afterSum, "the same bytes as generated before the holder existed")
 		assert.NoFileExists(t, filepath.Join(filepath.Dir(agent), "b", "hosted-sessions", "p", "x.jsonl"), "no backup")
 	})
 	t.Run("FB-8 no successor", func(t *testing.T) {
@@ -307,19 +327,56 @@ func TestF2RealHeldDescriptor(t *testing.T) {
 		assert.NotContains(t, text, restoreAdvice)
 		assert.NotContains(t, text, publishedClaim)
 	})
-	t.Run("FA-22 nothing reads the journal while placement runs", func(t *testing.T) {
-		assert.Equal(t, "start\nend\nobserver-read\n", string(mustRead(t, events)))
-	})
-	t.Run("FA-21 after the holder releases, the real archiver places", func(t *testing.T) {
+	t.Run("FA-21 after the holder releases, the identical inputs place", func(t *testing.T) {
 		h.release(t)
-		stopped := stoppedOf(t, journal)
-		outcome, report, err := run.rig.m.place(context.Background(), journal, stopped, "S",
+		outcome, report, err := run.rig.m.place(context.Background(), journal, before, "S",
 			bindStock(t, run.rig.m.Host.Stock))
 		require.NoError(t, err)
 		assert.NotEqual(t, PlaceConflict, outcome)
-		_, proven := placementReceipt(outcome, report, journal, "S", stopped)
+		_, proven := placementReceipt(outcome, report, journal, "S", before)
 		assert.True(t, proven, "a guarded receipt with its backup: %+v", report)
-		assert.FileExists(t, report.Backup)
+		backup, err := os.Stat(report.Backup)
+		require.NoError(t, err)
+		original, err := os.Stat(journal)
+		require.NoError(t, err)
+		assert.False(t, os.SameFile(backup, original), "the backup is an independent file")
+		_, backupSum := digest(t, report.Backup)
+		assert.Equal(t, sum, backupSum, "holding the original bytes")
+	})
+}
+
+func TestF2DescendantAndUnknownLeases(t *testing.T) {
+	t.Parallel()
+	t.Run("RG-3 a descendant holder gets the release advice", func(t *testing.T) {
+		t.Parallel()
+		journal, agent, _ := f2Journal(t)
+		child := f2Fork(t, journal)
+		archive := realArchive(t, agent, filepath.Join(t.TempDir(), "events"))
+		holdOpen(t, child)
+
+		run := startF2Run(t, journal, archive, "", "")
+		res := run.wait(t)
+
+		var conflict PlaceConflictError
+		require.ErrorAs(t, res.err, &conflict, "the veto stands")
+		assert.Contains(t, conflict.Reason, "child.jsonl", "the descendant's descriptor is the veto")
+		text := termText(t, run.rig)
+		assert.Contains(t, text, releaseAdvice, "a held descendant is a holder to release before reopening")
+		assert.NotContains(t, text, claimsHolder, "the journal itself is not claimed open")
+	})
+	t.Run("RG-3 an unknown-only lease claims no holder", func(t *testing.T) {
+		t.Parallel()
+		journal, agent, _ := f2Journal(t)
+		archive := realArchive(t, agent, filepath.Join(t.TempDir(), "events"))
+
+		run := startF2Run(t, journal, archive, "", `{"held":[],"unknown":["S"]}`)
+		res := run.wait(t)
+
+		require.ErrorAs(t, res.err, &PlaceConflictError{}, "the veto stands")
+		assert.Equal(t, "conflict", run.unmetOf(t, journal).Archive)
+		text := termText(t, run.rig)
+		assert.NotContains(t, text, claimsHolder, "an unknown lease proves no holder")
+		assert.NotContains(t, text, releaseAdvice)
 	})
 }
 
@@ -350,7 +407,7 @@ func TestF2UnprovenConflictIsFailed(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			journal, _ := f2Journal(t)
+			journal, _, _ := f2Journal(t)
 			cg := filepath.Join(t.TempDir(), "cg")
 			archive := filepath.Join(t.TempDir(), "archive")
 			writeExecutable(t, archive, "#!/bin/sh\n"+archiveArgs+strings.ReplaceAll(tc.body, "CG", cg)+"\n")
@@ -363,7 +420,7 @@ func TestF2UnprovenConflictIsFailed(t *testing.T) {
 			})
 			before, sum := digest(t, journal)
 
-			run := startF2Run(t, journal, archive, "")
+			run := startF2Run(t, journal, archive, "", "")
 			res := run.wait(t)
 
 			text := termText(t, run.rig)
@@ -408,14 +465,13 @@ func TestF2NoticeAndErrorDiscloseOnlyWhatWasReported(t *testing.T) {
 
 func TestF2ThePredecessorIsDetachedOnce(t *testing.T) {
 	t.Parallel()
-	t.Run("FA-09 FA-11", func(t *testing.T) {
+	t.Run("FA-09", func(t *testing.T) {
 		t.Parallel()
 		r := newCutRig(t, fakeState{})
 		r.m.Budget = 5 * time.Second
 		barrier := filepath.Join(r.dir, "go-on")
 		archiveWith(t, r, `touch `+r.dir+`/placing; while [ ! -f `+barrier+` ]; do sleep 0.01; done; `+
 			`echo "{\"outcome\":\"conflict\",\"path\":\"$p\",\"session\":\"$s\",\"checked\":\"$e\",\"reason\":\"live: open\"}"; exit 4`)
-		g := r.s.gen
 		decided := make(chan error, 1)
 		go func() { decided <- r.decide(t, false, maintenanceSize+1) }()
 		require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(r.dir, "placing")); return err == nil },
@@ -424,38 +480,19 @@ func TestF2ThePredecessorIsDetachedOnce(t *testing.T) {
 		owned := r.s.gen
 
 		require.NoError(t, os.WriteFile(barrier, nil, 0o600))
-		err := <-decided
-		_, abandonErr := r.m.abandon(context.Background(), r.s, err)
+		<-decided
 		assert.Nil(t, owned, "while placement runs the session owns no generation")
-		assert.NotErrorIs(t, abandonErr, os.ErrClosed, "the predecessor was closed once")
-		assert.ErrorIs(t, g.Close(), os.ErrClosed, "and it was closed")
 	})
-	t.Run("FA-10", func(t *testing.T) {
+	t.Run("FA-10 FA-12", func(t *testing.T) {
 		t.Parallel()
-		r := newCutRig(t, fakeState{})
-		number := r.s.gen.Number
-		require.NoError(t, os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600))
-		<-r.s.gen.Exited()
-		require.NoError(t, r.s.gen.Close())
-		r.s.gen = nil
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-
-		_, err := r.m.restore(ctx, r.s, nil, SealNormal, number, ControlMessage{}, "", bindStock(t, r.m.Host.Stock),
-			stoppedOf(t, r.journal))
-
-		require.Error(t, err, "the unreporting successor fails")
-		require.NotNil(t, r.s.gen, "restore started generation number+1 from the scalar alone")
-		assert.Equal(t, number+1, r.s.gen.Number)
-		_, _ = r.m.abandon(context.Background(), r.s, err)
-	})
-	t.Run("FA-12", func(t *testing.T) {
-		t.Parallel()
-		journal, _ := f2Journal(t)
+		journal, _, _ := f2Journal(t)
 		archive := unchangedArchive(t, t.TempDir())
-		cg := filepath.Join(t.TempDir(), "successor-cg")
-		// The successor makes its own leaf unremovable (a child cgroup) and never reports.
-		run := startF2Run(t, journal, archive, `c=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir $c/block; echo $c > `+cg)
+		dir := t.TempDir()
+		cg, number := filepath.Join(dir, "successor-cg"), filepath.Join(dir, "successor-number")
+		// The successor records the generation number the real handoff started it as, makes its own leaf
+		// unremovable (a child cgroup) and never reports.
+		run := startF2Run(t, journal, archive, `echo "$OMP_HOSTED_GENERATION" > `+number+`; `+
+			`c=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir $c/block; echo $c > `+cg, "")
 		t.Cleanup(func() {
 			if data, err := os.ReadFile(cg); err == nil {
 				_ = os.Remove(filepath.Join(strings.TrimSpace(string(data)), "block"))
@@ -465,8 +502,76 @@ func TestF2ThePredecessorIsDetachedOnce(t *testing.T) {
 
 		res := run.wait(t)
 
+		assert.Equal(t, "2\n", string(mustRead(t, number)), "FA-10: restore started the predecessor's number plus one")
 		require.Error(t, res.err)
-		assert.ErrorIs(t, res.err, syscall.EBUSY, "the successor's cleanup failure is kept")
+		assert.ErrorIs(t, res.err, syscall.EBUSY, "FA-12: the successor's cleanup failure is kept")
 		assert.ErrorAs(t, res.err, &LeafError{})
+	})
+}
+
+// removedLeaves counts, in an strace trace of unlinkat, the directory removals of leaves named use.N.
+func removedLeaves(
+	trace string,
+	use string,
+) int {
+	n := 0
+	for _, line := range strings.Split(trace, "\n") {
+		if strings.Contains(line, "unlinkat(") && strings.Contains(line, "AT_REMOVEDIR") &&
+			strings.Contains(line, "/"+use+".") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestF2PredecessorClosesOnceThroughRun traces this test process itself, so it does not run in parallel: every
+// predecessor close attempt is a removal of its leaf directory, observed as the syscall Run's own goroutines make.
+func TestF2PredecessorClosesOnceThroughRun(t *testing.T) {
+	t.Run("FA-11", func(t *testing.T) {
+		journal, _, _ := f2Journal(t)
+		archive := filepath.Join(t.TempDir(), "archive")
+		writeExecutable(t, archive, "#!/bin/sh\n"+archiveArgs+`echo "{\"outcome\":\"conflict\",\"path\":\"$p\",`+
+			`\"session\":\"$s\",\"checked\":\"$e\",\"reason\":\"live: open\"}"; exit 4`+"\n")
+		trace := filepath.Join(t.TempDir(), "trace")
+		args := []string{"-f", "-e", "trace=unlinkat", "-o", trace}
+		// -f with the process ID attaches every thread of this test binary, and follows new ones.
+		args = append(args, "-p", strconv.Itoa(os.Getpid()))
+		tracer := exec.Command("strace", args...)
+		stderr, err := tracer.StderrPipe()
+		require.NoError(t, err)
+		require.NoError(t, tracer.Start())
+		// The attach is acknowledged before Run starts.
+		lines := bufio.NewScanner(stderr)
+		for lines.Scan() && !strings.Contains(lines.Text(), "attached") {
+		}
+		require.Contains(t, lines.Text(), "attached")
+		go func() { _, _ = io.Copy(io.Discard, stderr) }()
+
+		res := startF2Run(t, journal, archive, "", "").wait(t)
+
+		require.NoError(t, tracer.Process.Signal(syscall.SIGINT))
+		_ = tracer.Wait()
+		require.ErrorAs(t, res.err, &PlaceConflictError{})
+		assert.Equal(t, 1, removedLeaves(string(mustRead(t, trace)), "gen-1"),
+			"exactly one predecessor close from retirement to Run's end")
+	})
+}
+
+func TestF2FinalGuardHoldGetsReleaseAdvice(t *testing.T) {
+	t.Parallel()
+	t.Run("RG-3 final guard", func(t *testing.T) {
+		stopped := unmetrecord.Version{Dev: 42, Ino: 7, Size: 66448, ModNs: 5}
+		// The receipt session-archive writes when its final guard finds the journal open (TestPlaceFinalGuardHoldIsTyped).
+		body := `{"outcome":"conflict","path":"/h/p/x.jsonl","backup":"/b/p/x.jsonl","reason":"live: \"/h/p/x.jsonl\" is open",` +
+			`"session":"S","unchanged":false,"checked":"` + stopped.String() + `","published":false,"blocker":"target"}`
+		outcome, report, err := ParsePlaceResult([]byte(body), placeExitConflict)
+		require.NoError(t, err)
+
+		kind := recoveryOf(outcome, report, "/h/p/x.jsonl", "S", stopped)
+
+		assert.Equal(t, recoveryHeld, kind)
+		text := manualRecoveryNotice("/h/p/x.jsonl", report, kind)
+		assert.Contains(t, text, releaseAdvice)
+		assert.Contains(t, text, backupClaim+" /b/p/x.jsonl", "the backup it reported is named")
 	})
 }
