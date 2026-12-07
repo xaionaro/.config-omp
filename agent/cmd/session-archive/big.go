@@ -297,6 +297,7 @@ func (a Archiver) moveBig(
 		return err
 	}
 	header, transcript := t.Class.Transcript()
+	episode := a.captureEpisode(ctx, t.Entry.Path)
 	why, err = a.targetBlocker(ctx, t, transcript)
 	if err != nil || why != "" {
 		logSkip(ctx, t.Entry.Path, why)
@@ -307,8 +308,10 @@ func (a Archiver) moveBig(
 		return err
 	}
 	logger.Infof(ctx, "moved %s -> %s, preserved %d blob names", t.Entry.Path, dst, n)
-	a.reconcileUnmet(ctx, unmetrecord.ColdOutcome{Journal: t.Entry.Path, SessionID: string(header.ID),
-		Version: recordVersion(t.Entry.Version), Archive: coldMoved, Location: dst})
+	if transcript {
+		a.reconcileUnmet(ctx, unmetrecord.ColdOutcome{Journal: t.Entry.Path, SessionID: string(header.ID),
+			Version: recordVersion(t.Entry.Version), Archive: coldMoved, Location: dst, Episode: episode})
+	}
 	return nil
 }
 
@@ -471,7 +474,9 @@ func (a Archiver) publishCandidate(
 	if err != nil {
 		return 0, err
 	}
+	episode := ""
 	if why == "" {
+		episode = a.captureEpisode(ctx, t.Entry.Path)
 		why, err = a.targetBlocker(ctx, t, false)
 	}
 	if err != nil {
@@ -502,7 +507,7 @@ func (a Archiver) publishCandidate(
 		t.Entry.Version.Size, info.Size(), dst, n)
 	if header, transcript := t.Class.Transcript(); transcript {
 		a.reconcileUnmet(ctx, unmetrecord.ColdOutcome{Journal: t.Entry.Path, SessionID: string(header.ID),
-			Version: recordVersion(t.Entry.Version), Archive: coldReplaced, Location: dst, Size: info.Size()})
+			Version: recordVersion(t.Entry.Version), Archive: coldReplaced, Location: dst, Size: info.Size(), Episode: episode})
 	}
 	return replaceDone, nil
 }

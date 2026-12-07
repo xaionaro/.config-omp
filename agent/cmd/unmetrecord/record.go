@@ -360,3 +360,21 @@ type ForeignRecordError struct {
 func (e ForeignRecordError) Error() string {
 	return "the record for " + strconv.Quote(e.Journal) + " names " + strconv.Quote(e.Recorded)
 }
+
+// EpisodeOf reads journal's current record without locking or creating anything and returns its episode; found is
+// false without a record.
+//
+// Example: episode, found, err := EpisodeOf(dir, journal).
+func EpisodeOf(
+	dir string,
+	journal string,
+) (string, bool, error) {
+	r, err := read(Path(dir, journal))
+	if err != nil || r == nil {
+		return "", false, err
+	}
+	if r.Identity.Journal != journal {
+		return "", false, ForeignRecordError{Journal: journal, Recorded: r.Identity.Journal}
+	}
+	return r.Episode, true, nil
+}

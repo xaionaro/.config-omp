@@ -2112,6 +2112,7 @@ func unmetEpisode(
 	r := unmetrecord.Record{
 		Identity: unmetrecord.Identity{Generation: 1, Journal: path, SessionID: string(h.ID), Version: v},
 		State:    unmetrecord.Outstanding, Since: testNow.UTC(), Reason: "busy", Continuation: "failed",
+		Episode: unmetrecord.NewEpisode(),
 	}
 	require.NoError(t, unmetrecord.Update(dir, path, func(*unmetrecord.Record) *unmetrecord.Record { return &r }))
 	return r
@@ -2172,4 +2173,62 @@ func TestColdArchivalReconcilesOnlyItsExactEpisode(t *testing.T) {
 			assert.Equal(t, "failed", got.Continuation, "an independent continuation result survives")
 		})
 	}
+}
+
+func TestUnusedReconcilesOnlyCommittedExactEpisodes(t *testing.T) {
+	t.Parallel()
+	t.Run("an exact episode resolves after the move", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		path := e.write(t, "p/x.jsonl", header("X"), old)
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		unmet := t.TempDir()
+		unmetEpisode(t, unmet, path, unmetrecord.VersionOf(info))
+		a := e.archiver(t, fakeLeases{}, nil, false)
+		a.UnmetDir = unmet
+
+		require.NoError(t, a.Unused(e.ctx()))
+
+		got := unmetRead(t, unmet, path)
+		assert.Equal(t, unmetrecord.Resolved, got.State)
+		assert.Equal(t, coldMoved, got.Archive)
+	})
+	t.Run("a source changing at the last validation moves nothing and records nothing", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		path := e.write(t, "p/x.jsonl", header("X"), old)
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		unmet := t.TempDir()
+		before := unmetEpisode(t, unmet, path, unmetrecord.VersionOf(info))
+		grow := func() {
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+			if err == nil {
+				_, _ = f.WriteString("{}\n")
+				_ = f.Close()
+				_ = os.Chtimes(path, old, old)
+			}
+		}
+		a := e.archiver(t, fakeLeases{OnQuery: grow}, nil, false)
+		a.UnmetDir = unmet
+
+		require.NoError(t, a.Unused(e.ctx()))
+
+		assert.FileExists(t, path, "the changed source stays")
+		assert.Equal(t, before, unmetRead(t, unmet, path), "and its record is untouched")
+	})
+	t.Run("a move without a record creates no state", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		path := e.write(t, "p/x.jsonl", header("X"), old)
+		unmet := filepath.Join(t.TempDir(), "unmet")
+		a := e.archiver(t, fakeLeases{}, nil, false)
+		a.UnmetDir = unmet
+
+		require.NoError(t, a.Unused(e.ctx()))
+
+		assert.NoFileExists(t, path, "the idle group moved")
+		assert.NoDirExists(t, unmet, "no state directory appears for a journal without a record")
+	})
 }

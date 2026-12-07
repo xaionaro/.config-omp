@@ -68,7 +68,17 @@ func (a Archiver) archiveUnusedGroup(
 		logSkip(ctx, fmt.Sprint(g.Members), why)
 		return nil
 	}
-	why, err := a.groupBlocker(ctx, g, entries)
+	// What a move would commit is captured from the checked snapshot before the final guard; nothing is read again
+	// after it.
+	journals, why, err := a.checkedJournals(ctx, g, entries)
+	switch {
+	case err != nil:
+		return err
+	case why != "":
+		logSkip(ctx, fmt.Sprint(g.Members), why)
+		return nil
+	}
+	why, err = a.groupBlocker(ctx, g, entries)
 	switch {
 	case err != nil:
 		return err
@@ -80,7 +90,13 @@ func (a Archiver) archiveUnusedGroup(
 		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", g.Members, a.Store.Backup, n)
 		return nil
 	}
-	journals := a.checkedJournals(g, entries)
+	// The guarded moves run back to back; their records are updated after the loop, also after a partial success.
+	var committed []unmetrecord.ColdOutcome
+	defer func() {
+		for _, o := range committed {
+			a.reconcileUnmet(ctx, o)
+		}
+	}()
 	for _, src := range g.Members {
 		dst, err := a.Store.SessionBackupPath(src)
 		if err != nil {
@@ -92,23 +108,26 @@ func (a Archiver) archiveUnusedGroup(
 		logger.Infof(ctx, "moved %s -> %s", src, dst)
 		if o, ok := journals[src]; ok {
 			o.Location = dst
-			a.reconcileUnmet(ctx, o)
+			committed = append(committed, o)
 		}
 	}
 	logger.Infof(ctx, "preserved %d blob names for %v", n, g.Members)
 	return nil
 }
 
-// checkedJournals returns, for each member of g that is a transcript in the checked snapshot entries, the cold
-// outcome its move commits: its session ID and checked version. Unreadable members are left out.
+// checkedJournals returns, for each member of g that is a transcript in the checked snapshot entries and has an
+// unmet-bound record, the cold outcome its move commits: session ID, checked version and the record's episode.
+// A member that changed since the snapshot is reasonChanged for the whole group; members without a record write
+// nothing.
 //
-// Example: journals := a.checkedJournals(g, entries).
+// Example: journals, why, err := a.checkedJournals(ctx, g, entries).
 func (a Archiver) checkedJournals(
+	ctx context.Context,
 	g Group,
 	entries []groupEntry,
-) map[string]unmetrecord.ColdOutcome {
+) (map[string]unmetrecord.ColdOutcome, Reason, error) {
 	if a.UnmetDir == "" {
-		return nil
+		return nil, "", nil
 	}
 	members := make(map[string]struct{}, len(g.Members))
 	for _, m := range g.Members {
@@ -120,15 +139,19 @@ func (a Archiver) checkedJournals(
 			continue
 		}
 		class, err := classifyEntry(e)
-		if err != nil {
+		if why, err := asChanged(err); err != nil || why != "" {
+			return nil, why, err
+		}
+		header, transcript := class.Transcript()
+		if !transcript {
 			continue
 		}
-		if header, transcript := class.Transcript(); transcript {
+		if episode := a.captureEpisode(ctx, e.Path); episode != "" {
 			journals[e.Path] = unmetrecord.ColdOutcome{Journal: e.Path, SessionID: string(header.ID),
-				Version: recordVersion(e.Version), Archive: coldMoved}
+				Version: recordVersion(e.Version), Archive: coldMoved, Episode: episode}
 		}
 	}
-	return journals
+	return journals, "", nil
 }
 
 // groupBlocker is unused's final check right before the move: why g, whose checked snapshot is entries, may not move

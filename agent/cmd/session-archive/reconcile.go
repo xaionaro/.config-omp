@@ -31,6 +31,24 @@ func recordVersion(v fileVersion) unmetrecord.Version {
 	return unmetrecord.Version{Dev: v.Dev, Ino: v.Ino, Size: v.Size, ModNs: v.ModTime().UnixNano()}
 }
 
+// captureEpisode reads, before an archival's final guard, the episode of journal's unmet-bound record; "" when
+// there is no record (nothing will be written then) or it cannot be read, which is logged.
+//
+// Example: episode := a.captureEpisode(ctx, t.Entry.Path).
+func (a Archiver) captureEpisode(
+	ctx context.Context,
+	journal string,
+) string {
+	if a.UnmetDir == "" {
+		return ""
+	}
+	episode, _, err := unmetrecord.EpisodeOf(a.UnmetDir, journal)
+	if err != nil {
+		logger.Errorf(ctx, "reading the unmet-bound record of %s: %v", journal, err)
+	}
+	return episode
+}
+
 // reconcileUnmet records the committed cold outcome o on its matching episode, if there is one; it logs, and never
 // returns, a failure, since the archival itself has committed.
 //
@@ -39,7 +57,7 @@ func (a Archiver) reconcileUnmet(
 	ctx context.Context,
 	o unmetrecord.ColdOutcome,
 ) {
-	if a.UnmetDir == "" || o.SessionID == "" {
+	if a.UnmetDir == "" || o.SessionID == "" || o.Episode == "" {
 		return
 	}
 	changed, err := unmetrecord.Reconcile(a.UnmetDir, o, a.BigLimit)
