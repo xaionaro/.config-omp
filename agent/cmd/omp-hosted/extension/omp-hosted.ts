@@ -168,7 +168,8 @@ export default function ompHosted(pi: HostedAPI): void {
 	/** The launcher's connection closed: no intent or confirmation can arrive any more. */
 	let disconnected = false;
 	/** The confirmed resume whose first native continuation turn is being watched for, by token. */
-	let watching: { token: string; tagged: boolean; started: boolean } | undefined;
+	/** The armed C4 watch: running is a run in progress now; queued is the tagged message seen outside a run. */
+	let watching: { token: string; running: boolean; queued: boolean } | undefined;
 
 	/** Writes m, tagged with this generation, to the launcher. */
 	const send = (m: ControlMessage): void => {
@@ -322,22 +323,35 @@ export default function ompHosted(pi: HostedAPI): void {
 			c.shutdown();
 			return;
 		}
-		watching = { token: intent.token, tagged: false, started: false };
+		watching = { token: intent.token, running: false, queued: false };
 	};
 
 	/**
 	 * Reports the first native continuation turn after a confirmed resume: stock's goal-continuation message and a
 	 * run start, in either order. A generic start alone is not that turn.
 	 */
-	const witness = (tagged: boolean, started: boolean): void => {
+	/**
+	 * Admits the first native continuation turn: the tagged message within a run, or queued just before the run that
+	 * starts next. A run without it, or one that ended before it, is not that turn.
+	 */
+	const admit = (w: { token: string }): void => {
+		watching = undefined;
+		send({ op: "continuationStarted", token: w.token });
+	};
+	const runStarted = (): void => {
 		const w = watching;
 		if (!w) return;
-		w.tagged ||= tagged;
-		w.started ||= started;
-		if (w.tagged && w.started) {
-			watching = undefined;
-			send({ op: "continuationStarted", token: w.token });
-		}
+		w.running = true;
+		if (w.queued) admit(w);
+	};
+	const runEnded = (): void => {
+		if (watching) watching.running = false;
+	};
+	const taggedMessage = (): void => {
+		const w = watching;
+		if (!w) return;
+		if (w.running) admit(w);
+		else w.queued = true;
 	};
 
 	/** Marks stock's tagged goal-continuation message. */
@@ -345,7 +359,7 @@ export default function ompHosted(pi: HostedAPI): void {
 		if (!event || typeof event !== "object" || !("message" in event)) return;
 		const message = event.message;
 		if (message && typeof message === "object" && "customType" in message && message.customType === GOAL_CONTINUATION_TYPE) {
-			witness(true, false);
+			taggedMessage();
 		}
 	};
 
@@ -354,7 +368,8 @@ export default function ompHosted(pi: HostedAPI): void {
 		description: "omp-hosted: resume the goal a launcher handoff paused (internal)",
 		handler: goalRestore,
 	});
-	pi.on("agent_start", () => witness(false, true));
+	pi.on("agent_start", runStarted);
+	pi.on("agent_end", runEnded);
 	pi.on("message_start", continuationMessage);
 	pi.on("message_end", continuationMessage);
 

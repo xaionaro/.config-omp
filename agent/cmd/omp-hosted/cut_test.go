@@ -32,6 +32,8 @@ type fakeState struct {
 	c4 string
 	// goalID, when set, makes status samples report that goal active.
 	goalID string
+	// continuationModes is the fake stock's goal.continuationModes JSON value; empty is stock's default.
+	continuationModes string
 	// busyFrom, when set, makes the busyFrom-th status answer and later ones report a running turn.
 	busyFrom int
 }
@@ -54,7 +56,15 @@ func newCutRig(t *testing.T, state fakeState) *cutRig {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = out.Close() })
 	stock := filepath.Join(dir, "stock")
-	writeExecutable(t, stock, "#!/bin/sh\nexec sleep 300\n")
+	modes := state.continuationModes
+	if modes == "" {
+		modes = `["interactive","rpc"]`
+	}
+	// The fake stock answers the two settings the host reads and otherwise runs like a session.
+	writeExecutable(t, stock, "#!/bin/sh\ncase \"$*\" in\n"+
+		"*goal.continuationModes*) echo '{\"key\":\"goal.continuationModes\",\"value\":"+modes+"}'; exit 0;;\n"+
+		"*extensionHandlers.modeControl*) echo '{\"key\":\"extensionHandlers.modeControl\",\"value\":true}'; exit 0;;\n"+
+		"esac\nexec sleep 300\n")
 	r.m = Maintainer{
 		Host:     Host{Stock: stock, Archive: "/bin/false", Scope: testScope},
 		Term:     &Terminal{in: devnull, out: out},
@@ -257,14 +267,18 @@ func (r *cutRig) appendJournal(line string) {
 
 func TestGoalContinuationNeedsTheTaggedNativeTurn(t *testing.T) {
 	t.Parallel()
-	for scenario, want := range map[string]ContinuationOutcome{
-		"admitted": ContinuationAdmitted,
-		"untagged": ContinuationFailed,
-		"gated":    ContinuationGated,
+	for scenario, tc := range map[string]struct {
+		state fakeState
+		want  ContinuationOutcome
+	}{
+		"admitted":                {fakeState{c4: "admitted"}, ContinuationAdmitted},
+		"untagged":                {fakeState{c4: "untagged"}, ContinuationFailed},
+		"budget gate":             {fakeState{c4: "gated"}, ContinuationGated},
+		"interactive mode is off": {fakeState{c4: "untagged", continuationModes: `["rpc"]`}, ContinuationGated},
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
-			r := newCutRig(t, fakeState{c4: scenario})
+			r := newCutRig(t, tc.state)
 			r.m.Budget = time.Second
 			ctx, cancel := context.WithTimeout(context.Background(), r.m.Budget)
 			defer cancel()
@@ -273,7 +287,7 @@ func TestGoalContinuationNeedsTheTaggedNativeTurn(t *testing.T) {
 			require.NoError(t, err)
 			got := r.m.continueGoal(ctx, r.s, nil, 0, SealQuiet, "G", "p", identityOf(info), 0)
 
-			assert.Equal(t, want, got, "a generic run start next to a resume record is not admission")
+			assert.Equal(t, tc.want, got, "a generic run start next to a resume record is not admission")
 			require.NoError(t, r.s.gen.Retire(context.Background()))
 		})
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -128,7 +129,7 @@ func (m Maintainer) continueGoal(
 	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpConfirm, Token: intent.Token, OK: durable}); err != nil || !durable {
 		return ContinuationFailed
 	}
-	if status == goalBudgetLimited {
+	if status == goalBudgetLimited || m.interactiveContinuationOff(ctx, s.stock) {
 		return ContinuationGated
 	}
 	if !m.awaitAdmission(ctx, s, watcher, offset, resumed.EntryID, intent.Token) {
@@ -326,6 +327,16 @@ const (
 	// Example: omp config get extensionHandlers.modeControl --json.
 	modeControlKey = "extensionHandlers.modeControl"
 
+	// continuationModesKey is stock's setting naming the run modes in which an active goal auto-continues.
+	//
+	// Example: ["interactive","rpc"].
+	continuationModesKey = "goal.continuationModes"
+
+	// interactiveMode is the continuation mode of a terminal session.
+	//
+	// Example: "interactive".
+	interactiveMode = "interactive"
+
 	// unmetReasonModeControlDisabled is the recorded reason of an active goal stock does not let the fence pause.
 	//
 	// Example: extensionHandlers.modeControl is false in the operator's config.
@@ -366,17 +377,10 @@ func (m Maintainer) goalRouteBlocked(
 	ctx context.Context,
 	b *stockbuild.Binding,
 ) string {
-	var args []string
-	for _, opt := range m.Host.Runtime {
-		if strings.HasPrefix(opt, "--config"+flagValueSeparator) {
-			args = append(args, opt)
-		}
-	}
-	args = append(args, "config", "get", modeControlKey, "--json")
-	out, err := stockOutput(ctx, b, args...)
 	var v settingValue
+	err := m.stockSetting(ctx, b, modeControlKey, &v)
 	switch {
-	case err != nil, json.Unmarshal(out, &v) != nil, v.Key != modeControlKey, v.Value == nil:
+	case err != nil, v.Key != modeControlKey, v.Value == nil:
 		logger.Warnf(ctx, "omp-hosted: reading %s: %v", modeControlKey, err)
 		return unmetReasonModeControlUnknown
 	case !*v.Value:
@@ -384,6 +388,47 @@ func (m Maintainer) goalRouteBlocked(
 	default:
 		return ""
 	}
+}
+
+// stockSetting decodes stock build b's effective value of key, with the session's own --config overlays, into v.
+//
+// Example: err := m.stockSetting(ctx, s.stock, modeControlKey, &v).
+func (m Maintainer) stockSetting(
+	ctx context.Context,
+	b *stockbuild.Binding,
+	key string,
+	v any,
+) error {
+	var args []string
+	for _, opt := range m.Host.Runtime {
+		if strings.HasPrefix(opt, "--config"+flagValueSeparator) {
+			args = append(args, opt)
+		}
+	}
+	out, err := stockOutput(ctx, b, append(args, "config", "get", key, "--json")...)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(out, v)
+}
+
+// interactiveContinuationOff reports whether stock build b positively disables goal auto-continuation in an
+// interactive session; an unreadable setting is not such proof.
+//
+// Example: if m.interactiveContinuationOff(ctx, s.stock) { gated }.
+func (m Maintainer) interactiveContinuationOff(
+	ctx context.Context,
+	b *stockbuild.Binding,
+) bool {
+	var v struct {
+		Key   string    `json:"key"`
+		Value *[]string `json:"value"`
+	}
+	if err := m.stockSetting(ctx, b, continuationModesKey, &v); err != nil || v.Key != continuationModesKey || v.Value == nil {
+		logger.Warnf(ctx, "omp-hosted: reading %s: %v", continuationModesKey, err)
+		return false
+	}
+	return !slices.Contains(*v.Value, interactiveMode)
 }
 
 // stockOutput runs stock build b with args and returns its stdout.

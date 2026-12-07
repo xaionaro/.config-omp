@@ -881,8 +881,15 @@ func (m Maintainer) restore(
 		return fail("opening the restored session", err)
 	}
 	m.Term.Open(g.PTY)
-	if sealed.Draft != "" || notice != "" {
-		draft := ControlMessage{Op: OpDraft, Text: sealed.Draft, Notice: notice}
+	// The staged draft goes back to an empty editor only after an admitted continuation (or with no goal to
+	// continue); after a gate it is only shown, so stock's own continuation and composer stay untouched.
+	text := sealed.Draft
+	if continuation == ContinuationGated && text != "" {
+		notice = joinNotice(notice, "omp-hosted: the goal is paused by stock's own gate; your unsent draft was: "+text)
+		text = ""
+	}
+	if text != "" || notice != "" {
+		draft := ControlMessage{Op: OpDraft, Text: text, Notice: notice}
 		if err := m.Control.Send(ctx, s.conn, draft); err != nil {
 			m.Term.Notice(notice)
 		}
