@@ -122,8 +122,6 @@ type Maintainer struct {
 	Term      *Terminal
 	Control   *Control
 	Extension string
-	// Overlay is the enrolled generations' stock config overlay (mode control for the goal fence).
-	Overlay string
 	// UnmetDir holds the unmet-bound records.
 	UnmetDir string
 	// Budget bounds one sealed handoff; zero is handoffBudget.
@@ -442,6 +440,12 @@ func (m Maintainer) decide(
 	status ControlMessage,
 ) error {
 	decision := DecideSeal(readinessOf(status), s.trigger)
+	if decision == SealQuiet || decision == SealForcedGoal {
+		if reason := m.goalRouteBlocked(ctx); reason != "" {
+			m.deferBusy(ctx, s, status, reason)
+			return nil
+		}
+	}
 	switch decision {
 	case SealNotNeeded:
 		return nil
@@ -817,7 +821,7 @@ func (m Maintainer) restore(
 	if err != nil {
 		return ContinuationNone, HandoffError{Journal: s.journal, Step: "reading the placed journal", Err: err}
 	}
-	g, err := m.start(ctx, s.gen.Number+1, successor.Args(m.Host.CLI.SuccessorArgs(m.Host.Args), s.journal))
+	g, err := m.start(ctx, s.gen.Number+1, successor.Args(m.Host.Runtime, s.journal))
 	if err != nil {
 		return ContinuationNone, HandoffError{Journal: s.journal, Step: "starting the successor", Err: err}
 	}
@@ -903,7 +907,7 @@ func (m Maintainer) start(
 	return StartGeneration(ctx, GenerationSpec{
 		Number: number,
 		Binary: m.Host.Stock,
-		Args:   m.Host.generationArgs(m.Extension, m.Overlay, args),
+		Args:   m.Host.generationArgs(m.Extension, args),
 		Env:    append(os.Environ(), controlEnv+"="+m.Control.Path),
 		Size:   m.Term.Size(),
 	}, m.Term.Output())

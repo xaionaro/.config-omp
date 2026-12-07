@@ -2075,3 +2075,17 @@ func TestBlobPreparationSeesSwappedFIFO(t *testing.T) {
 
 	require.ErrorAs(t, err, &VersionChangedError{}, "a FIFO swapped in after the snapshot is a change, not a hang")
 }
+
+func TestHostedDirNeedsNoColdStore(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	agent := filepath.Join(root, "agent")
+	var out strings.Builder
+
+	err = run(context.Background(), []string{"hosted-dir", "-agent-dir", agent, "-backup", filepath.Join(t.TempDir(), "b"),
+		"-cwd", "/home/u/proj"}, &out)
+
+	require.NoError(t, err, "first use needs no existing sessions root or backup")
+	assert.Equal(t, filepath.Join(agent, hostedSessionsDirName, "--home-u-proj--")+"\n", out.String())
+}

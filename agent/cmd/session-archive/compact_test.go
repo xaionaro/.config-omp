@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -146,4 +147,43 @@ func TestCompactionKeepsEvalWitness(t *testing.T) {
 	got, err = compactBytes(t, append(append([]string(nil), withEvalBefore...), tailEval))
 	require.NoError(t, err)
 	assert.NotContains(t, string(got), `"id":"e1"`, "a tail that shows eval needs no witness")
+}
+
+// TestScanDoesNotCopyMessagePayloads scans one large tool-result line and one genuine eval call: the eval witness
+// is still found, and the scan allocates about one copy of the line (the reader's), not the message and content
+// copies that a raw-message decode makes.
+func TestScanDoesNotCopyMessagePayloads(t *testing.T) {
+	payload := strings.Repeat("x", 8<<20)
+	big := `{"type":"message","id":"r","parentId":"q","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"` +
+		payload + `"}]}}` + "\n"
+	call := `{"type":"message","id":"e","parentId":"r","message":{"role":"assistant","content":[{"type":"text","text":"` +
+		payload + `"},{"type":"toolCall","name":"eval","arguments":{"code":"1"}}]}}` + "\n"
+
+	entries, err := scanEntries(strings.NewReader(big + call))
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	assert.False(t, entries[0].ShowsEval, "a bash result is no eval witness")
+	assert.True(t, entries[1].ShowsEval, "an assistant eval call stays a witness")
+
+	// The same bytes in records without a message cost only the line reader: the baseline.
+	plain := `{"type":"custom","id":"r","parentId":"q","data":"` + strings.Repeat("x", len(big)-48) + `"}` + "\n" +
+		`{"type":"custom","id":"e","parentId":"r","data":"` + strings.Repeat("x", len(call)-48) + `"}` + "\n"
+	baseline := scanAllocs(t, plain)
+	messages := scanAllocs(t, big+call)
+	assert.Less(t, messages, baseline+uint64(len(big)+len(call))/4, "message payloads are not copied")
+}
+
+// scanAllocs returns the bytes allocated by scanning journal.
+func scanAllocs(
+	t *testing.T,
+	journal string,
+) uint64 {
+	t.Helper()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := scanEntries(strings.NewReader(journal))
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	return after.TotalAlloc - before.TotalAlloc
 }

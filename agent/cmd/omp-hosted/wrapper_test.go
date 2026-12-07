@@ -1,0 +1,138 @@
+package main
+
+import (
+	"context"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/creack/pty"
+	"github.com/stretchr/testify/require"
+)
+
+// wrapperBuild is the omp-hosted binary built once for the wrapper tests.
+var wrapperBuild struct {
+	once sync.Once
+	path string
+	err  error
+}
+
+// wrapperBinary builds omp-hosted once into a temp dir shared by the wrapper tests.
+func wrapperBinary(t *testing.T) string {
+	t.Helper()
+	wrapperBuild.once.Do(func() {
+		dir, err := os.MkdirTemp("", "omp-hosted-wrapper-")
+		if err != nil {
+			wrapperBuild.err = err
+			return
+		}
+		wrapperBuild.path = filepath.Join(dir, "omp-hosted")
+		if out, err := exec.Command("go", "build", "-o", wrapperBuild.path, ".").CombinedOutput(); err != nil {
+			wrapperBuild.err = errorString(string(out))
+		}
+	})
+	require.NoError(t, wrapperBuild.err)
+	return wrapperBuild.path
+}
+
+// errorString is a build failure's output as an error.
+type errorString string
+
+// Error returns the output.
+func (e errorString) Error() string { return string(e) }
+
+// fakeStock is a PATH dir holding a fake stock `omp` that records its argv, one word per line, and exits 0; the
+// returned record path holds what it saw. No session-archive is on that PATH.
+func fakeStock(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	record := filepath.Join(dir, "argv")
+	script := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > " + record + "\nexit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "omp"), []byte(script), 0o700))
+	return dir, record
+}
+
+// runWrapper runs `omp-hosted run args...` with PATH=pathDir (plus the system dirs the fake needs) on a pty when
+// tty is set, and returns its combined terminal output once it exits.
+func runWrapper(
+	t *testing.T,
+	pathDir string,
+	tty bool,
+	args ...string,
+) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, wrapperBinary(t), append([]string{"run"}, args...)...)
+	cmd.Env = []string{"PATH=" + pathDir + ":/usr/bin:/bin", "HOME=" + t.TempDir(), "XDG_RUNTIME_DIR=" + t.TempDir()}
+	if !tty {
+		out, _ := cmd.CombinedOutput()
+		return string(out)
+	}
+	ptmx, err := pty.Start(cmd)
+	require.NoError(t, err)
+	defer ptmx.Close()
+	var out strings.Builder
+	_, _ = io.Copy(&out, ptmx)
+	_ = cmd.Wait()
+	return out.String()
+}
+
+// recordedArgv returns the argv the fake stock recorded, or nil when it never ran.
+func recordedArgv(
+	t *testing.T,
+	record string,
+) []string {
+	t.Helper()
+	data, err := os.ReadFile(record)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	if len(data) == 0 {
+		return []string{}
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+}
+
+func TestWrapperFixtureRunsFakeStock(t *testing.T) {
+	t.Parallel()
+	dir, record := fakeStock(t)
+	runWrapper(t, dir, true, "update")
+	require.Equal(t, []string{"update"}, recordedArgv(t, record), "a pass-through reaches stock with argv unchanged")
+}
+
+// TestMain runs the package's tests and removes the shared wrapper build.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if wrapperBuild.path != "" {
+		_ = os.RemoveAll(filepath.Dir(wrapperBuild.path))
+	}
+	os.Exit(code)
+}
+
+func TestWrapperPassThroughNeedsNoArchiver(t *testing.T) {
+	t.Parallel()
+	for name, args := range map[string][]string{
+		"update":         {"update"},
+		"print mode":     {"-p", "hi there"},
+		"excluded start": {"--cwd", "/x", "fix it"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir, record := fakeStock(t)
+			out := runWrapper(t, dir, true, args...)
+			require.Equal(t, args, recordedArgv(t, record), "stock gets the argv unchanged with no archiver on PATH")
+			if name == "excluded start" {
+				require.Contains(t, out, "running omp unhosted", "an excluded interactive start is reported")
+			} else {
+				require.NotContains(t, out, "omp-hosted:", "a stock command or mode passes silently")
+			}
+		})
+	}
+}

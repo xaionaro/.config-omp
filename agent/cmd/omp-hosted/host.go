@@ -19,22 +19,6 @@ const (
 	// Example: -e /run/user/1000/omp-hosted-1234/omp-hosted.ts.
 	extensionFlag = "-e"
 
-	// configFlag is stock omp's flag loading a config overlay for this run.
-	//
-	// Example: --config /run/user/1000/omp-hosted-1234/overlay.yml.
-	configFlag = "--config"
-
-	// overlayFileName is the enrolled generations' overlay in the runtime dir.
-	//
-	// Example: "/run/user/1000/omp-hosted-1234/overlay.yml".
-	overlayFileName = "overlay.yml"
-
-	// modeControlOverlay lets the host extension pause and resume the goal through stock's mode API, for hosted
-	// generations only; the user's own config is never edited.
-	//
-	// Example: written to overlay.yml.
-	modeControlOverlay = "extensionHandlers:\n  modeControl: true\n"
-
 	// privateDirPerm is the mode of the host's runtime dir holding its extension file and control socket.
 	//
 	// Example: 0o700.
@@ -43,13 +27,14 @@ const (
 
 // Host runs one enrolled interactive session as successive stock omp generations on the outer terminal.
 //
-// Example: code, err := Host{Stock: stock, Archive: archive, CLI: cli, Args: args, SessionDir: dir}.Run(ctx).
+// Example: code, err := Host{Stock: stock, Archive: archive, Runtime: rt, Args: args, SessionDir: dir}.Run(ctx).
 type Host struct {
 	// Stock is the resolved stock omp binary every generation and the verifier run.
 	Stock string
 	// Archive is the session-archive binary that places journals.
 	Archive string
-	CLI     StockCLI
+	// Runtime are the user's runtime options a successor repeats, normalized by Enroll.
+	Runtime []string
 	// Args are the user's omp arguments for the first generation.
 	Args []string
 	// SessionDir is the project's private hosted session store.
@@ -80,10 +65,6 @@ func (h Host) Run(ctx context.Context) (_ int, _err error) {
 	if err := os.WriteFile(extension, extensionSource, privateFilePerm); err != nil {
 		return 1, err
 	}
-	overlay := filepath.Join(runtime, overlayFileName)
-	if err := os.WriteFile(overlay, []byte(modeControlOverlay), privateFilePerm); err != nil {
-		return 1, err
-	}
 	unmetDir, err := UnmetDir()
 	if err != nil {
 		return 1, err
@@ -102,19 +83,17 @@ func (h Host) Run(ctx context.Context) (_ int, _err error) {
 	observability.Go(ctx, t.PumpInput)
 	observability.Go(ctx, t.RelayResize)
 
-	m := Maintainer{Host: h, Term: t, Control: control, Extension: extension, Overlay: overlay, UnmetDir: unmetDir}
+	m := Maintainer{Host: h, Term: t, Control: control, Extension: extension, UnmetDir: unmetDir}
 	return m.Run(ctx)
 }
 
-// generationArgs returns the stock arguments of a generation: its own arguments, then the hosted store, the host's
-// extension and the enrolled-only config overlay, which no user argument may displace.
+// generationArgs returns the stock arguments of a generation: its own arguments, then the hosted store and the
+// host's extension, which no user argument may displace. Stock's own effective settings stay in force.
 //
-// Example: h.generationArgs(ext, overlay, []string{"--restore", path}).
+// Example: h.generationArgs(ext, []string{"--restore", path}).
 func (h Host) generationArgs(
 	extension string,
-	overlay string,
 	args []string,
 ) []string {
-	return append(append([]string(nil), args...),
-		sessionDirFlag, h.SessionDir, extensionFlag, extension, configFlag, overlay)
+	return append(append([]string(nil), args...), sessionDirFlag, h.SessionDir, extensionFlag, extension)
 }

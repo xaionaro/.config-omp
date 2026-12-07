@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -240,5 +243,55 @@ func (m Maintainer) placeAfterExit(
 	}
 	if err := s.record.Resolve(m.UnmetDir, r); err != nil {
 		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+	}
+}
+
+const (
+	// modeControlKey is stock's setting that lets extensions change modes, the goal fence's capability.
+	//
+	// Example: omp config get extensionHandlers.modeControl --json.
+	modeControlKey = "extensionHandlers.modeControl"
+
+	// unmetReasonModeControlDisabled is the recorded reason of an active goal stock does not let the fence pause.
+	//
+	// Example: extensionHandlers.modeControl is false in the operator's config.
+	unmetReasonModeControlDisabled = "mode control disabled; the active goal cannot be fenced"
+
+	// unmetReasonModeControlUnknown is the recorded reason of an active goal whose fence capability cannot be read.
+	//
+	// Example: `omp config get` failed.
+	unmetReasonModeControlUnknown = "mode control capability unknown; the active goal cannot be fenced"
+)
+
+// settingValue is the part of `omp config get --json` output this host reads.
+//
+// Example: {"key":"extensionHandlers.modeControl","value":true}.
+type settingValue struct {
+	Key   string `json:"key"`
+	Value *bool  `json:"value"`
+}
+
+// goalRouteBlocked asks stock, with the session's own --config overlays, for its effective mode-control setting
+// and returns why the active-goal route cannot be taken: disabled, unknown, or "" when stock allows the fence.
+//
+// Example: if reason := m.goalRouteBlocked(ctx); reason != "" { defer with reason }.
+func (m Maintainer) goalRouteBlocked(ctx context.Context) string {
+	var args []string
+	for _, opt := range m.Host.Runtime {
+		if strings.HasPrefix(opt, "--config"+flagValueSeparator) {
+			args = append(args, opt)
+		}
+	}
+	args = append(args, "config", "get", modeControlKey, "--json")
+	out, err := exec.CommandContext(ctx, m.Host.Stock, args...).Output()
+	var v settingValue
+	switch {
+	case err != nil, json.Unmarshal(out, &v) != nil, v.Key != modeControlKey, v.Value == nil:
+		logger.Warnf(ctx, "omp-hosted: reading %s: %v", modeControlKey, err)
+		return unmetReasonModeControlUnknown
+	case !*v.Value:
+		return unmetReasonModeControlDisabled
+	default:
+		return ""
 	}
 }

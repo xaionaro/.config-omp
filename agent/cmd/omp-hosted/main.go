@@ -62,12 +62,6 @@ const (
 	//
 	// Example: omp-hosted all -h exits 2.
 	exitUsage = 2
-
-	// anyHostedDir is the root, within which every session path lies: classifying with it decides pass-through on
-	// everything but the session store, before the hosted store is known.
-	//
-	// Example: cli.Classify(args, true, anyHostedDir).
-	anyHostedDir = "/"
 )
 
 // main runs the launcher and exits with its status.
@@ -102,9 +96,9 @@ func launch(
 }
 
 // runOmp resolves the stock binary and execs it in place with the arguments unchanged unless the invocation is an
-// interactive session the launcher can host: a definite pass-through (no terminal, a stock command such as
-// `update`, print/RPC, an external store) never needs the archiver, and a hosted prerequisite that fails (stock
-// help, the archiver, its store) runs stock omp unhosted with a warning instead of failing the user's command.
+// interactive session the launcher hosts by its closed grammar (Enroll): a pass-through never needs the archiver,
+// and a hosted prerequisite that fails runs stock omp unhosted with a warning instead of failing the user's
+// command.
 //
 // Example: code, err := runOmp(ctx, []string{"--model", "opus"}).
 func runOmp(
@@ -115,62 +109,67 @@ func runOmp(
 	if err != nil {
 		return 1, err
 	}
-	help := func() (StockCLI, error) {
-		out, err := exec.CommandContext(ctx, stock, "--help").Output()
-		if err != nil {
-			return StockCLI{}, StockHelpError{Binary: stock, Err: err}
-		}
-		return ParseStockHelp(string(out))
-	}
-	plan := planLaunch(args, IsTerminal(os.Stdin, os.Stdout), help, func() (string, string, error) { return hostedStore(ctx) })
-	if plan.Kind == LaunchPassthrough {
-		if plan.Unhosted != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "omp-hosted: running omp unhosted, its journal is not bounded: %v\n", plan.Unhosted)
+	plan := planLaunch(args, IsTerminal(os.Stdin, os.Stdout), os.Getenv,
+		func() (string, string, error) { return hostedStore(ctx) })
+	if !plan.Hosted {
+		if plan.Report != "" {
+			_, _ = fmt.Fprintf(os.Stderr, "omp-hosted: running omp unhosted, its journal is not bounded: %s\n", plan.Report)
 		}
 		return 1, syscall.Exec(stock, append([]string{stockName}, args...), os.Environ())
 	}
-	h := Host{Stock: stock, Archive: plan.Archive, CLI: plan.CLI, Args: args, SessionDir: plan.SessionDir}
+	h := Host{Stock: stock, Archive: plan.Archive, Runtime: plan.Enrollment.Runtime, Args: args, SessionDir: plan.SessionDir}
 	return h.Run(ctx)
 }
 
-// launchPlan is how an invocation runs: hosted with its CLI table, archiver and store, or passed through,
-// with Unhosted naming the hosted prerequisite that failed, if one did.
+// launchPlan is how an invocation runs: hosted with its enrollment, archiver and store, or passed through, with
+// Report naming why an interactive start is not hosted (empty for a silent pass-through).
 //
-// Example: launchPlan{Kind: LaunchPassthrough}.
+// Example: launchPlan{Report: "unsupported argument --cwd"}.
 type launchPlan struct {
-	Kind       LaunchKind
-	CLI        StockCLI
+	Hosted     bool
+	Enrollment Enrollment
 	Archive    string
 	SessionDir string
-	Unhosted   error
+	Report     string
 }
 
-// planLaunch decides how args run, asking for each hosted prerequisite only when the previous answer still allows
-// hosting: no terminal passes through at once; stock's help classifies commands, print/RPC and the like before
-// the archiver is consulted; the archiver's store decides session paths last.
+// planLaunch decides how args run, consulting the archiver only for an invocation the grammar enrolls, and
+// proving an explicitly selected journal to be a canonical regular file in the hosted project store.
 //
-// Example: plan := planLaunch(args, true, help, store).
+// Example: plan := planLaunch(args, true, os.Getenv, store).
 func planLaunch(
 	args []string,
 	terminal bool,
-	help func() (StockCLI, error),
+	getenv func(string) string,
 	store func() (string, string, error),
 ) launchPlan {
-	if !terminal {
-		return launchPlan{Kind: LaunchPassthrough}
-	}
-	cli, err := help()
-	if err != nil {
-		return launchPlan{Kind: LaunchPassthrough, Unhosted: err}
-	}
-	if cli.Classify(args, terminal, anyHostedDir) == LaunchPassthrough {
-		return launchPlan{Kind: LaunchPassthrough}
+	e, report, ok := Enroll(args, terminal, getenv)
+	if !ok {
+		return launchPlan{Report: report}
 	}
 	archive, sessionDir, err := store()
 	if err != nil {
-		return launchPlan{Kind: LaunchPassthrough, Unhosted: err}
+		return launchPlan{Report: err.Error()}
 	}
-	return launchPlan{Kind: cli.Classify(args, terminal, sessionDir), CLI: cli, Archive: archive, SessionDir: sessionDir}
+	if e.SessionPath != "" && !journalIn(e.SessionPath, sessionDir) {
+		return launchPlan{Report: "the selected session " + e.SessionPath + " is not in the hosted store " + sessionDir}
+	}
+	return launchPlan{Hosted: true, Enrollment: e, Archive: archive, SessionDir: sessionDir}
+}
+
+// journalIn reports whether path is a canonical (symlink-free) regular file in dir.
+//
+// Example: journalIn("/h/p/x.jsonl", "/h/p").
+func journalIn(
+	path string,
+	dir string,
+) bool {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved != filepath.Clean(path) || !within(path, dir) {
+		return false
+	}
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // hostedStore finds the archiver and asks it for the current project's hosted session dir.
@@ -216,28 +215,6 @@ func resolveStock() (string, error) {
 		return "", StockIsLauncherError{Path: stock}
 	}
 	return stock, nil
-}
-
-// StockHelpError is a failure to read the stock command line from `omp --help`.
-//
-// Example: StockHelpError{Binary: "/usr/bin/omp", Err: err}.
-type StockHelpError struct {
-	Binary string
-	Err    error
-}
-
-// Error names the binary and the cause.
-//
-// Example: `reading "/usr/bin/omp" --help: exit status 1`.
-func (e StockHelpError) Error() string {
-	return "reading " + strconv.Quote(e.Binary) + " --help: " + e.Err.Error()
-}
-
-// Unwrap returns the cause.
-//
-// Example: errors.As(err, &exitErr).
-func (e StockHelpError) Unwrap() error {
-	return e.Err
 }
 
 // StockIsLauncherError is a PATH whose omp is the launcher itself.

@@ -234,7 +234,7 @@ type entryRecord struct {
 	Summary                      json.RawMessage `json:"summary"`
 	FirstKeptEntryID             EntryID         `json:"firstKeptEntryId"`
 	ProviderReplayThroughEntryID EntryID         `json:"providerReplayThroughEntryId"`
-	Message                      json.RawMessage `json:"message"`
+	Message                      messageView     `json:"message"`
 }
 
 const (
@@ -260,13 +260,78 @@ const (
 	contentToolCall = "toolCall"
 )
 
-// messageHead is the part of a message entry's message that shows whether it belongs to an eval exchange.
+// messageView is what a message entry's message shows about eval, decoded in place from the record's bytes: its
+// role and tool name, and for an assistant message whether its content calls eval. No payload (tool output,
+// assistant text, arguments) is copied.
+//
+// Example: {"role":"toolResult","toolName":"eval"} gives Role "toolResult", ToolName "eval".
+type messageView struct {
+	Role      string
+	ToolName  string
+	CallsEval bool
+}
+
+// messageHead is the role and tool name of a message; the decoder skips every other field without copying it.
 //
 // Example: {"role":"toolResult","toolName":"eval"}.
 type messageHead struct {
-	Role     string          `json:"role"`
-	ToolName string          `json:"toolName"`
-	Content  json.RawMessage `json:"content"`
+	Role     string `json:"role"`
+	ToolName string `json:"toolName"`
+}
+
+// assistantContent is an assistant message's content, read only for eval tool calls.
+//
+// Example: {"content":[{"type":"toolCall","name":"eval"}]}.
+type assistantContent struct {
+	Content evalCalls `json:"content"`
+}
+
+// evalCalls reports whether a content array has an eval tool call; any other content shape has none.
+//
+// Example: [{"type":"toolCall","name":"eval"}] is true.
+type evalCalls bool
+
+// UnmarshalJSON reads data, a content value the decoder already validated, keeping only each block's type and
+// name; a value of another shape is no eval call.
+//
+// Example: json.Unmarshal(line, &rec) decodes rec.Message's content through it.
+func (c *evalCalls) UnmarshalJSON(data []byte) error {
+	*c = false
+	if len(data) == 0 || data[0] != '[' {
+		return nil
+	}
+	var blocks []contentBlock
+	if json.Unmarshal(data, &blocks) != nil {
+		return nil
+	}
+	for _, b := range blocks {
+		if b.Type == contentToolCall && b.Name == evalToolName {
+			*c = true
+			return nil
+		}
+	}
+	return nil
+}
+
+// UnmarshalJSON reads data, a message value the decoder already validated, in place: role and tool name first,
+// and the content's tool calls only for an assistant message. A value of another JSON shape shows no eval.
+//
+// Example: json.Unmarshal(line, &rec) decodes rec.Message through it.
+func (v *messageView) UnmarshalJSON(data []byte) error {
+	*v = messageView{}
+	var head messageHead
+	if len(data) == 0 || data[0] != '{' || json.Unmarshal(data, &head) != nil {
+		return nil
+	}
+	v.Role, v.ToolName = head.Role, head.ToolName
+	if head.Role != messageRoleAssistant {
+		return nil
+	}
+	var content assistantContent
+	if json.Unmarshal(data, &content) == nil {
+		v.CallsEval = bool(content.Content)
+	}
+	return nil
 }
 
 // contentBlock is the part of an assistant content block that names a tool call.
@@ -284,26 +349,16 @@ type contentBlock struct {
 //
 // Example: {"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"eval"}]}}.
 func (r entryRecord) showsEval() bool {
-	var m messageHead
-	if r.Type != entryMessage || json.Unmarshal(r.Message, &m) != nil {
+	if r.Type != entryMessage {
 		return false
 	}
-	switch m.Role {
+	switch r.Message.Role {
 	case messageRolePythonExecution:
 		return true
 	case messageRoleToolResult:
-		return m.ToolName == evalToolName
+		return r.Message.ToolName == evalToolName
 	case messageRoleAssistant:
-		var blocks []contentBlock
-		if json.Unmarshal(m.Content, &blocks) != nil {
-			return false
-		}
-		for _, b := range blocks {
-			if b.Type == contentToolCall && b.Name == evalToolName {
-				return true
-			}
-		}
-		return false
+		return r.Message.CallsEval
 	default:
 		return false
 	}

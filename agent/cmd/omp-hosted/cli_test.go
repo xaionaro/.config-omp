@@ -1,83 +1,76 @@
 package main
 
 import (
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
-// stockFixture parses the captured `omp --help` of the installed stock build.
-func stockFixture(t *testing.T) StockCLI {
-	t.Helper()
-	help, err := os.ReadFile("testdata/omp-help.txt")
-	require.NoError(t, err)
-	cli, err := ParseStockHelp(string(help))
-	require.NoError(t, err)
-	return cli
-}
+// noEnv is an environment with nothing set.
+func noEnv(string) string { return "" }
 
-func TestParseStockHelp(t *testing.T) {
+func TestEnroll(t *testing.T) {
 	t.Parallel()
-	cli := stockFixture(t)
-
-	assert.True(t, cli.Flags["--model"].TakesValue)
-	assert.True(t, cli.Flags["-r"].TakesValue, "a short alias shares its long flag's spec")
-	assert.False(t, cli.Flags["-p"].TakesValue)
-	assert.False(t, cli.Flags["--continue"].TakesValue)
-	assert.Contains(t, cli.Commands, "update")
-	assert.Contains(t, cli.Commands, "zsh")
-	assert.NotContains(t, cli.Commands, "omp", "usage and example lines are no commands")
-
-	_, err := ParseStockHelp("omp v1\n")
-	require.ErrorAs(t, err, &HelpFormatError{}, "a help text without FLAGS cannot drive classification")
-}
-
-func TestClassifyLaunch(t *testing.T) {
-	t.Parallel()
-	cli := stockFixture(t)
-	hosted := "/a/hosted-sessions/p"
 	cases := map[string]struct {
 		args     []string
 		terminal bool
-		want     LaunchKind
+		hosted   bool
+		reported bool
 	}{
-		"bare interactive":               {nil, true, LaunchHosted},
-		"initial prompt and model":       {[]string{"--model", "opus", "fix it"}, true, LaunchHosted},
-		"prompt naming a command word":   {[]string{"--model", "update", "hi"}, true, LaunchHosted},
-		"continue in the hosted store":   {[]string{"-c"}, true, LaunchHosted},
-		"restore of a hosted journal":    {[]string{"--restore", hosted + "/x.jsonl"}, true, LaunchHosted},
-		"not a terminal":                 {nil, false, LaunchPassthrough},
-		"print mode":                     {[]string{"-p", "hi"}, true, LaunchPassthrough},
-		"rpc mode":                       {[]string{"--mode=rpc"}, true, LaunchPassthrough},
-		"subcommand":                     {[]string{"update"}, true, LaunchPassthrough},
-		"help":                           {[]string{"--help"}, true, LaunchPassthrough},
-		"explicit external store":        {[]string{"--session-dir", "/elsewhere"}, true, LaunchPassthrough},
-		"ephemeral":                      {[]string{"--no-session"}, true, LaunchPassthrough},
-		"extensions disabled":            {[]string{"--no-tools"}, true, LaunchPassthrough},
-		"resume of a journal elsewhere":  {[]string{"--resume", "/s/p/x.jsonl"}, true, LaunchPassthrough},
-		"restore of a journal elsewhere": {[]string{"--restore=/s/p/x.jsonl"}, true, LaunchPassthrough},
-		"export":                         {[]string{"--export", "/s/p/x.jsonl"}, true, LaunchPassthrough},
+		"bare interactive":            {nil, true, true, false},
+		"positional prompt":           {[]string{"fix it"}, true, true, false},
+		"prompt and @file":            {[]string{"--model", "opus", "@notes.md", "fix it"}, true, true, false},
+		"prompt naming a command":     {[]string{"--model", "opus", "fix", "update"}, true, true, false},
+		"continue":                    {[]string{"-c"}, true, true, false},
+		"goal":                        {[]string{"--goal", "ship it"}, true, true, false},
+		"absolute resume":             {[]string{"--resume", "/h/p/x.jsonl"}, true, true, false},
+		"inline restore":              {[]string{"--restore=/h/p/x.jsonl"}, true, true, false},
+		"runtime booleans":            {[]string{"--no-lsp", "--hide-thinking"}, true, true, false},
+		"not a terminal":              {nil, false, false, false},
+		"subcommand":                  {[]string{"update"}, true, false, false},
+		"subcommand after options":    {[]string{"--model", "opus", "config"}, true, false, false},
+		"print mode":                  {[]string{"-p", "hi"}, true, false, false},
+		"rpc mode":                    {[]string{"--mode=rpc"}, true, false, false},
+		"help":                        {[]string{"--help"}, true, false, false},
+		"end of options":              {[]string{"--", "-x"}, true, false, true},
+		"unknown option":              {[]string{"--auto-approve"}, true, false, true},
+		"explicit store":              {[]string{"--session-dir", "/elsewhere"}, true, false, true},
+		"cwd":                         {[]string{"--cwd", "/x"}, true, false, true},
+		"extensions disabled":         {[]string{"--no-extensions"}, true, false, true},
+		"resume by id":                {[]string{"--resume", "abc"}, true, false, true},
+		"resume without a value":      {[]string{"--resume"}, true, false, true},
+		"value that looks like flag":  {[]string{"--model", "--no-lsp"}, true, false, true},
+		"two session selectors":       {[]string{"-c", "--goal", "x"}, true, false, true},
+		"boolean with an inline":      {[]string{"--no-lsp=1"}, true, false, true},
+		"variable-arity resume alias": {[]string{"-r"}, true, false, true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, cli.Classify(tc.args, tc.terminal, hosted))
+			_, report, ok := Enroll(tc.args, tc.terminal, noEnv)
+			assert.Equal(t, tc.hosted, ok)
+			assert.Equal(t, tc.reported, report != "", "report: %q", report)
 		})
+	}
+	for _, name := range excludingEnv {
+		_, report, ok := Enroll(nil, true, func(key string) string {
+			if key == name {
+				return "x"
+			}
+			return ""
+		})
+		assert.False(t, ok, "%s passes through", name)
+		assert.NotEmpty(t, report)
 	}
 }
 
-func TestSuccessorArgs(t *testing.T) {
+func TestEnrollmentKeepsOnlyRuntimeOptions(t *testing.T) {
 	t.Parallel()
-	cli := stockFixture(t)
-	args := []string{
-		"--model", "opus", "--goal", "ship it", "-c", "--thinking=high", "--resume", "abc", "--session-id", "u",
-		"@notes.md", "first prompt", "--auto-approve", "-e", "/x/ext.ts", "--plan-yolo",
-	}
+	e, _, ok := Enroll([]string{"--model", "opus", "--goal", "ship it", "--thinking=high", "@notes.md", "first prompt",
+		"--no-lsp", "--config", "/c.yml"}, true, noEnv)
 
-	got := cli.SuccessorArgs(args)
-
-	assert.Equal(t, []string{"--model", "opus", "--thinking=high", "--auto-approve", "-e", "/x/ext.ts"}, got,
-		"runtime options stay; prompts, session selection and one-shot launch flags do not")
+	assert.True(t, ok)
+	assert.Equal(t, []string{"--model=opus", "--thinking=high", "--no-lsp", "--config=/c.yml"}, e.Runtime,
+		"a successor repeats runtime options in --name=value form; prompts, @files and one-shots never")
+	assert.Empty(t, e.SessionPath)
 }
