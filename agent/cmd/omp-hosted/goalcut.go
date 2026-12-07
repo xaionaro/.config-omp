@@ -95,9 +95,13 @@ func (m Maintainer) fence(
 	return msg.OK
 }
 
-// continueGoal arms the C4 successor with a one-use intent, waits for its resume report, confirms it only when the
-// successor's own active record of the goal is durable in the journal after offset, and returns the outcome; a
-// refusal, a missing record or the budget's end is ContinuationFailed and is never retried.
+// continueGoal arms the C4 successor with a one-use intent and waits for its resume report naming the new native
+// resume entry. It confirms the startup command only when that exact entry, for the same goal, is durable in the
+// journal after offset; it does not wait for the continuation there, which stock schedules only after the command
+// returns. A resume that stock persisted budget-limited is Gated. Otherwise the goal counts as admitted only on the
+// successor's first native continuation turn: stock's goal-continuation message on the branch grown from the resume
+// entry, and the extension's report that a run started with it, in either order. A refusal, a missing record or the
+// budget's end without that witness is ContinuationFailed and is never retried.
 //
 // Example: c := m.continueGoal(ctx, s, watcher, 1, SealQuiet, goalID, sizeAtStart).
 func (m Maintainer) continueGoal(
@@ -120,41 +124,108 @@ func (m Maintainer) continueGoal(
 	if err != nil || !resumed.OK {
 		return ContinuationFailed
 	}
-	durable := m.awaitDurableResume(ctx, s, watcher, offset, goalID)
+	status := ""
+	durable := m.awaitJournal(ctx, s, watcher, func() (bool, error) {
+		var found bool
+		var err error
+		status, found, err = ResumeRecord(s.journal, offset, goalID, resumed.EntryID)
+		return found, err
+	})
 	if err := m.Control.Send(ControlMessage{Op: OpConfirm, Token: intent.Token, OK: durable}); err != nil || !durable {
 		return ContinuationFailed
 	}
-	if ParseGoalStatus(resumed.Goal) != GoalActive {
+	if status == goalBudgetLimited {
 		return ContinuationGated
 	}
-	return ContinuationResumed
+	if !m.awaitAdmission(ctx, s, watcher, offset, resumed.EntryID, intent.Token) {
+		return ContinuationFailed
+	}
+	return ContinuationAdmitted
 }
 
-// awaitDurableResume checks the journal for the successor's resume record and re-checks on every write to it until
-// the record appears or ctx ends.
+// awaitJournal evaluates check now and again on every journal write until it holds, fails, or the generation or ctx
+// ends.
 //
-// Example: ok := m.awaitDurableResume(ctx, s, watcher, offset, goalID).
-func (m Maintainer) awaitDurableResume(
+// Example: ok := m.awaitJournal(ctx, s, watcher, func() (bool, error) { return ResumeRecord(...) }).
+func (m Maintainer) awaitJournal(
 	ctx context.Context,
 	s *session,
 	watcher *fsnotify.Watcher,
-	offset int64,
-	goalID string,
+	check func() (bool, error),
 ) bool {
 	for {
-		ok, err := GoalResumeDurable(s.journal, offset, goalID)
+		ok, err := check()
 		if err != nil || ok {
 			return ok
 		}
 		select {
-		case <-watcher.Events:
-		case <-watcher.Errors:
+		case <-watcherEvents(watcher):
+		case <-watcherErrors(watcher):
 		case <-s.gen.Exited():
 			return false
 		case <-ctx.Done():
 			return false
 		}
 	}
+}
+
+// awaitAdmission waits for both halves of the first native continuation turn: the tagged goal-continuation
+// message on the resumed branch in the journal, and the extension's continuationStarted report for token.
+//
+// Example: ok := m.awaitAdmission(ctx, s, watcher, offset, resumeID, token).
+func (m Maintainer) awaitAdmission(
+	ctx context.Context,
+	s *session,
+	watcher *fsnotify.Watcher,
+	offset int64,
+	resumeID string,
+	token string,
+) bool {
+	journaled, started := false, false
+	for {
+		if !journaled {
+			ok, err := ContinuationWitnessed(s.journal, offset, resumeID)
+			if err != nil {
+				return false
+			}
+			journaled = ok
+		}
+		if journaled && started {
+			return true
+		}
+		select {
+		case <-watcherEvents(watcher):
+		case <-watcherErrors(watcher):
+		case msg := <-m.Control.Events():
+			if msg.Generation == s.gen.Number && msg.Op == OpContinuationStarted && msg.Token == token {
+				started = true
+			}
+		case <-s.gen.Exited():
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// watcherEvents returns w's event channel, or nil (never ready) without a watcher.
+//
+// Example: case <-watcherEvents(w):.
+func watcherEvents(w *fsnotify.Watcher) <-chan fsnotify.Event {
+	if w == nil {
+		return nil
+	}
+	return w.Events
+}
+
+// watcherErrors returns w's error channel, or nil (never ready) without a watcher.
+//
+// Example: case <-watcherErrors(w):.
+func watcherErrors(w *fsnotify.Watcher) <-chan error {
+	if w == nil {
+		return nil
+	}
+	return w.Errors
 }
 
 // recordOutcome records a cut's archive and continuation outcomes for the predecessor's journal id: a cut of a

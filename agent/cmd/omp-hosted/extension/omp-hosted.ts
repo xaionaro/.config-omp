@@ -32,6 +32,8 @@ const GOAL_PAUSED_MODE = "goal_paused";
 const GOAL_RESTORE_FLAG = "omp-hosted-goal-restore";
 /** The command a C4 successor runs at startup to resume its goal once. */
 const GOAL_RESTORE_COMMAND = "goal-restore";
+/** The custom message type of stock's native goal continuation tick (goals/runtime.ts). */
+const GOAL_CONTINUATION_TYPE = "goal-continuation";
 
 /** One control line, in either direction. */
 interface ControlMessage {
@@ -47,6 +49,7 @@ interface ControlMessage {
 		| "arm"
 		| "resumed"
 		| "confirm"
+		| "continuationStarted"
 		| "quietShutdown"
 		| "shutdownAnswer";
 	seq?: number;
@@ -65,11 +68,11 @@ interface ControlMessage {
 	ok?: boolean;
 	reason?: string;
 	pauseEntryId?: string;
-	/** arm: the one-use intent; resumed/confirm: its token. */
+	/** arm: the one-use intent; resumed/confirm/continuationStarted: its token. */
 	intent?: GoalRestoreIntent;
 	token?: string;
-	/** draft: hold the text until the first goal continuation started. */
-	afterContinuation?: boolean;
+	/** resumed: the journal entry stock's resume wrote. */
+	entryId?: string;
 }
 
 /** The launcher's one-use authorization for one C4 resume (agent/cmd/omp-hosted/goalrestore.go). */
@@ -170,8 +173,8 @@ export default function ompHosted(pi: HostedAPI): void {
 	let onConfirm: ((ok: boolean) => void) | undefined;
 	/** The launcher's connection closed: no intent or confirmation can arrive any more. */
 	let disconnected = false;
-	/** A draft held until the first goal continuation started, so it cannot block the startup tick. */
-	let heldDraft: string | undefined;
+	/** The confirmed resume whose first native continuation turn is being watched for, by token. */
+	let watching: { token: string; tagged: boolean; started: boolean } | undefined;
 
 	/** Writes m, tagged with this generation, to the launcher. */
 	const send = (m: ControlMessage): void => {
@@ -282,11 +285,7 @@ export default function ompHosted(pi: HostedAPI): void {
 				return;
 			}
 			case "draft":
-				if (m.afterContinuation) {
-					heldDraft = m.text;
-				} else if (m.text && c.ui.getEditorText() === "") {
-					c.ui.setEditorText(m.text);
-				}
+				if (m.text && c.ui.getEditorText() === "") c.ui.setEditorText(m.text);
 				if (m.notice) c.ui.notify(m.notice, "warning");
 				return;
 			case "arm":
@@ -391,18 +390,44 @@ export default function ompHosted(pi: HostedAPI): void {
 		if (disconnected) confirmation.resolve(false);
 		const confirmed = confirmation.promise;
 		const result = await c.sessionModes.set({ mode: "goal", action: "resume" });
-		send({ op: "resumed", token: intent.token, ok: result.ok, goal: c.sessionModes.getState().goal.status });
+		const resume = latestGoalRecord(c);
+		send({
+			op: "resumed",
+			token: intent.token,
+			ok: result.ok,
+			goal: c.sessionModes.getState().goal.status,
+			entryId: resume?.data?.goal?.id === intent.goalId ? resume.id : undefined,
+		});
 		if (!result.ok || !(await confirmed)) {
 			c.ui.notify("omp-hosted: the goal resume was not confirmed in the journal; stopping", "error");
 			c.shutdown();
+			return;
+		}
+		watching = { token: intent.token, tagged: false, started: false };
+	};
+
+	/**
+	 * Reports the first native continuation turn after a confirmed resume: stock's goal-continuation message and a
+	 * run start, in either order. A generic start alone is not that turn.
+	 */
+	const witness = (tagged: boolean, started: boolean): void => {
+		const w = watching;
+		if (!w) return;
+		w.tagged ||= tagged;
+		w.started ||= started;
+		if (w.tagged && w.started) {
+			watching = undefined;
+			send({ op: "continuationStarted", token: w.token });
 		}
 	};
 
-	/** Restores a held draft once the first goal continuation started, unless the user typed meanwhile. */
-	const releaseDraft = (_event: unknown, c: HostedContext): void => {
-		const text = heldDraft;
-		heldDraft = undefined;
-		if (text && c.ui.getEditorText() === "") c.ui.setEditorText(text);
+	/** Marks stock's tagged goal-continuation message. */
+	const continuationMessage = (event: unknown): void => {
+		if (!event || typeof event !== "object" || !("message" in event)) return;
+		const message = event.message;
+		if (message && typeof message === "object" && "customType" in message && message.customType === GOAL_CONTINUATION_TYPE) {
+			witness(true, false);
+		}
 	};
 
 	pi.registerFlag(GOAL_RESTORE_FLAG, { description: "allow /goal-restore in an omp-hosted handoff", type: "boolean" });
@@ -410,7 +435,9 @@ export default function ompHosted(pi: HostedAPI): void {
 		description: "omp-hosted: resume the goal a launcher handoff paused (internal)",
 		handler: goalRestore,
 	});
-	pi.on("agent_start", releaseDraft);
+	pi.on("agent_start", () => witness(false, true));
+	pi.on("message_start", continuationMessage);
+	pi.on("message_end", continuationMessage);
 
 	pi.on("session_start", hello);
 	pi.on("session_switch", hello);

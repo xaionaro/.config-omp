@@ -35,6 +35,9 @@ type fakeState struct {
 	// silentClose never answers a quiet shutdown; with exitSilently the generation exits anyway.
 	silentClose  bool
 	exitSilently bool
+	// c4 scripts a C4 successor: "" answers nothing; "admitted" journals the tagged continuation and reports its run;
+	// "untagged" reports a run start but journals only an ordinary message; "gated" resumes budget-limited.
+	c4 string
 }
 
 // newCutRig starts generation 1 and a fake extension answering per state.
@@ -105,6 +108,24 @@ func (r *cutRig) fake(
 		case OpStatus:
 			send(ControlMessage{Op: OpStatus, Seq: m.Seq, Generation: 1, SessionFile: r.journal, SessionID: "S",
 				Goal: "inactive", Idle: !state.busy, Jobs: &jobs})
+		case OpArm:
+			status := "active"
+			if state.c4 == "gated" {
+				status = goalBudgetLimited
+			}
+			r.appendJournal(`{"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"` +
+				status + `"}}}`)
+			send(ControlMessage{Op: OpResumed, Generation: 1, Token: m.Intent.Token, OK: true, Goal: "active", EntryID: "r"})
+		case OpConfirm:
+			switch state.c4 {
+			case "admitted":
+				r.appendJournal(`{"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation"}`)
+			case "untagged":
+				r.appendJournal(`{"type":"message","id":"u","parentId":"r","message":{"role":"user"}}`)
+			}
+			if state.c4 != "gated" {
+				send(ControlMessage{Op: OpContinuationStarted, Generation: 1, Token: m.Token})
+			}
 		case OpQuietShutdown:
 			if state.silentClose {
 				if state.exitSilently {
@@ -328,4 +349,36 @@ func TestBusyCutOnlyAtTheCeiling(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, strings.Contains(string(out), forcedSealWarning), "the user is warned first")
 	})
+}
+
+// appendJournal appends one line to the rig's journal.
+func (r *cutRig) appendJournal(line string) {
+	f, err := os.OpenFile(r.journal, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line + "\n")
+	_ = f.Close()
+}
+
+func TestGoalContinuationNeedsTheTaggedNativeTurn(t *testing.T) {
+	t.Parallel()
+	for scenario, want := range map[string]ContinuationOutcome{
+		"admitted": ContinuationAdmitted,
+		"untagged": ContinuationFailed,
+		"gated":    ContinuationGated,
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			r := newCutRig(t, fakeState{c4: scenario})
+			r.m.Budget = time.Second
+			ctx, cancel := context.WithTimeout(context.Background(), r.m.Budget)
+			defer cancel()
+
+			got := r.m.continueGoal(ctx, r.s, nil, 0, SealQuiet, "G", 0)
+
+			assert.Equal(t, want, got, "a generic run start next to a resume record is not admission")
+			require.NoError(t, r.s.gen.Retire(context.Background()))
+		})
+	}
 }

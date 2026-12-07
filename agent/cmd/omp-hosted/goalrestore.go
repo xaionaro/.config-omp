@@ -39,6 +39,21 @@ const (
 	// Example: {"type":"mode_change","mode":"goal",...}.
 	modeChangeEntry = "mode_change"
 
+	// customMessageEntry is stock's journal entry type for a custom message.
+	//
+	// Example: {"type":"custom_message","customType":"goal-continuation",...}.
+	customMessageEntry = "custom_message"
+
+	// goalContinuationType tags stock's native goal continuation message.
+	//
+	// Example: {"customType":"goal-continuation"}.
+	goalContinuationType = "goal-continuation"
+
+	// goalBudgetLimited is the goal status stock persists when the goal's budget is spent: a native gate.
+	//
+	// Example: {"goal":{"status":"budget-limited"}}.
+	goalBudgetLimited = "budget-limited"
+
 	// goalActiveMode is stock's journal mode of an active goal (goals/runtime.ts persist "goal").
 	//
 	// Example: {"mode":"goal"}.
@@ -130,46 +145,45 @@ func NewGoalRestoreIntent(
 	}, nil
 }
 
-// modeChangeRecord is the part of a journal line GoalResumeDurable reads.
+// journalEntry is the part of a journal line the C4 checks read.
 //
-// Example: {"type":"mode_change","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}.
-type modeChangeRecord struct {
-	Type string `json:"type"`
-	Mode string `json:"mode"`
-	Data struct {
+// Example: {"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}.
+type journalEntry struct {
+	Type       string `json:"type"`
+	ID         string `json:"id"`
+	ParentID   string `json:"parentId"`
+	Mode       string `json:"mode"`
+	CustomType string `json:"customType"`
+	Data       struct {
 		Goal struct {
-			ID string `json:"id"`
+			ID     string `json:"id"`
+			Status string `json:"status"`
 		} `json:"goal"`
 	} `json:"data"`
 }
 
-// GoalResumeDurable reports whether journal holds, after offset (its size when the successor started), an
-// active-goal record of goalID: the successor's own durable resume, not a record that was already there.
+// scanAfter calls visit for each decodable entry of journal after offset until visit returns true or the file
+// ends; it reports whether visit stopped it.
 //
-// Example: ok, err := GoalResumeDurable(journal, sizeAtStart, intent.GoalID).
-func GoalResumeDurable(
+// Example: found, err := scanAfter(journal, offset, func(e journalEntry) bool { return e.ID == id }).
+func scanAfter(
 	journal string,
 	offset int64,
-	goalID string,
+	visit func(journalEntry) bool,
 ) (_ bool, _err error) {
 	f, err := os.Open(journal)
 	if err != nil {
 		return false, err
 	}
-	defer func() {
-		if closeErr := f.Close(); _err == nil {
-			_err = closeErr
-		}
-	}()
+	defer func() { _err = errors.Join(_err, f.Close()) }()
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return false, err
 	}
 	r := bufio.NewReader(f)
 	for {
 		line, err := r.ReadBytes('\n')
-		var rec modeChangeRecord
-		if json.Unmarshal(line, &rec) == nil && rec.Type == modeChangeEntry && rec.Mode == goalActiveMode &&
-			rec.Data.Goal.ID == goalID {
+		var e journalEntry
+		if json.Unmarshal(line, &e) == nil && visit(e) {
 			return true, nil
 		}
 		switch {
@@ -180,6 +194,54 @@ func GoalResumeDurable(
 			return false, err
 		}
 	}
+}
+
+// ResumeRecord finds, after offset (the journal's size when the successor started), the successor's reported
+// resume entry entryID: a mode_change to the goal mode of goalID, not a record that was already there. It returns
+// the goal status that record persists (stock persists "budget-limited" for an exhausted budget).
+//
+// Example: status, ok, err := ResumeRecord(journal, sizeAtStart, intent.GoalID, resumed.EntryID).
+func ResumeRecord(
+	journal string,
+	offset int64,
+	goalID string,
+	entryID string,
+) (string, bool, error) {
+	status := ""
+	found, err := scanAfter(journal, offset, func(e journalEntry) bool {
+		if entryID == "" || e.ID != entryID || e.Type != modeChangeEntry || e.Mode != goalActiveMode ||
+			e.Data.Goal.ID != goalID {
+			return false
+		}
+		status = e.Data.Goal.Status
+		return true
+	})
+	return status, found, err
+}
+
+// ContinuationWitnessed reports whether journal holds, after offset, stock's native goal-continuation message on
+// the branch that grows from the resume entry resumeID: a custom_message tagged goal-continuation whose parent chain
+// reaches resumeID.
+//
+// Example: ok, err := ContinuationWitnessed(journal, sizeAtStart, resumeID).
+func ContinuationWitnessed(
+	journal string,
+	offset int64,
+	resumeID string,
+) (bool, error) {
+	branch := map[string]struct{}{}
+	return scanAfter(journal, offset, func(e journalEntry) bool {
+		_, onBranch := branch[e.ParentID]
+		switch {
+		case e.ID == resumeID && resumeID != "":
+			branch[e.ID] = struct{}{}
+			return false
+		case !onBranch:
+			return false
+		}
+		branch[e.ID] = struct{}{}
+		return e.Type == customMessageEntry && e.CustomType == goalContinuationType
+	})
 }
 
 // GoalRestoreError is a C4 handoff that did not end in a confirmed resume of the same goal.

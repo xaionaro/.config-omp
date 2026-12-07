@@ -45,7 +45,7 @@ func TestUnmetBoundLifecycle(t *testing.T) {
 		"placement conflict":        {Kind: ResolvedCeiling, Archive: PlaceConflict, Goal: true, Continuation: ContinuationNone},
 		"placed but too big":        {Kind: ResolvedQuiet, Archive: PlacePlaced, Size: maintenanceSize + 1, Goal: true, Continuation: ContinuationGated},
 		"placed, activation failed": {Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20, Goal: true, Continuation: ContinuationFailed},
-		"placed, resume only":       {Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20, Goal: true, Continuation: ContinuationResumed},
+		"placed, no continuation":   {Kind: ResolvedQuiet, Archive: PlacePlaced, Size: 4 << 20, Goal: true, Continuation: ContinuationNone},
 		"exit without placement":    {Kind: ResolvedRestart, Archive: PlaceFailed},
 	} {
 		require.NoError(t, u.Resolve(dir, outcome), name)
@@ -84,40 +84,6 @@ func TestUnmetBoundSwitchRetiresWithoutClaim(t *testing.T) {
 	assert.NotEqual(t, UnmetResolved, got.State, "and never claims the old bound met")
 }
 
-func TestGoalResumeDurable(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	journal := filepath.Join(dir, "x.jsonl")
-	before := `{"type":"mode_change","id":"a","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}` + "\n"
-	require.NoError(t, os.WriteFile(journal, []byte(before), 0o600))
-	offset := int64(len(before))
-
-	ok, err := GoalResumeDurable(journal, offset, "G")
-	require.NoError(t, err)
-	assert.False(t, ok, "a preexisting record is no evidence of the successor's write")
-
-	f, err := os.OpenFile(journal, os.O_APPEND|os.O_WRONLY, 0)
-	require.NoError(t, err)
-	_, err = f.WriteString(`{"type":"mode_change","id":"b","mode":"goal","data":{"goal":{"id":"OTHER","status":"active"}}}` + "\n")
-	require.NoError(t, err)
-	ok, err = GoalResumeDurable(journal, offset, "G")
-	require.NoError(t, err)
-	assert.False(t, ok, "another goal's record does not confirm this goal")
-
-	_, err = f.WriteString(`{"type":"mode_change","id":"c","mode":"goal_paused","data":{"goal":{"id":"G","status":"paused"}}}` + "\n")
-	require.NoError(t, err)
-	ok, err = GoalResumeDurable(journal, offset, "G")
-	require.NoError(t, err)
-	assert.False(t, ok, "a pause record is no resume")
-
-	_, err = f.WriteString(`{"type":"mode_change","id":"d","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}` + "\n")
-	require.NoError(t, err)
-	require.NoError(t, f.Close())
-	ok, err = GoalResumeDurable(journal, offset, "G")
-	require.NoError(t, err)
-	assert.True(t, ok, "the successor's new active record of the same goal confirms it")
-}
-
 func TestHostNeverOverwritesAColdResolution(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -135,4 +101,68 @@ func TestHostNeverOverwritesAColdResolution(t *testing.T) {
 	got := readUnmet(t, u.Path(dir))
 	assert.Equal(t, UnmetResolved, got.State, "a stale host update must not reopen what the cold owner resolved")
 	assert.Equal(t, "cold-moved", got.Archive)
+}
+
+// journalWith writes lines, one JSON entry each, to a fresh journal and returns its path.
+func journalWith(
+	t *testing.T,
+	lines ...string,
+) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "x.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
+	return path
+}
+
+func TestResumeRecordNamesTheExactNewEntry(t *testing.T) {
+	t.Parallel()
+	before := `{"type":"mode_change","id":"old","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}`
+	journal := journalWith(t, before,
+		`{"type":"mode_change","id":"other","mode":"goal","data":{"goal":{"id":"OTHER","status":"active"}}}`,
+		`{"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"budget-limited"}}}`)
+	offset := int64(len(before) + 1)
+
+	for name, tc := range map[string]struct {
+		entry, goal string
+		found       bool
+	}{
+		"the reported entry":               {"r", "G", true},
+		"a preexisting record":             {"old", "G", false},
+		"another goal's record":            {"other", "G", false},
+		"no reported entry":                {"", "G", false},
+		"the reported entry, another goal": {"r", "OTHER", false},
+	} {
+		status, found, err := ResumeRecord(journal, offset, tc.goal, tc.entry)
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.found, found, name)
+		if found {
+			assert.Equal(t, goalBudgetLimited, status, "the persisted status decides a native gate")
+		}
+	}
+}
+
+func TestContinuationWitnessNeedsTheTaggedTurnOnTheResumedBranch(t *testing.T) {
+	t.Parallel()
+	resume := `{"type":"mode_change","id":"r","parentId":"p","mode":"goal","data":{"goal":{"id":"G","status":"active"}}}`
+	for name, tc := range map[string]struct {
+		lines   []string
+		witness bool
+	}{
+		"tagged continuation after the resume": {[]string{resume,
+			`{"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation"}`}, true},
+		"tagged continuation deeper on the branch": {[]string{resume, `{"type":"message","id":"m","parentId":"r"}`,
+			`{"type":"custom_message","id":"c","parentId":"m","customType":"goal-continuation"}`}, true},
+		"untagged run after the resume": {[]string{resume,
+			`{"type":"message","id":"u","parentId":"r","message":{"role":"user"}}`}, false},
+		"other custom message": {[]string{resume,
+			`{"type":"custom_message","id":"c","parentId":"r","customType":"async-result"}`}, false},
+		"tagged message on another branch": {[]string{resume,
+			`{"type":"custom_message","id":"c","parentId":"p","customType":"goal-continuation"}`}, false},
+		"tagged message before the resume": {[]string{
+			`{"type":"custom_message","id":"c","parentId":"r","customType":"goal-continuation"}`, resume}, false},
+	} {
+		ok, err := ContinuationWitnessed(journalWith(t, tc.lines...), 0, "r")
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.witness, ok, name)
+	}
 }

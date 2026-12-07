@@ -111,6 +111,10 @@ const (
 	//
 	// Example: {"op":"confirm","token":"ab12","ok":true}.
 	OpConfirm Op = "confirm"
+	// OpContinuationStarted is the successor's report that a run started with stock's goal-continuation message.
+	//
+	// Example: {"op":"continuationStarted","token":"ab12"}.
+	OpContinuationStarted Op = "continuationStarted"
 	// OpQuietShutdown asks the extension to recheck the quiet point and request stock's settled shutdown.
 	//
 	// Example: {"op":"quietShutdown","seq":5}.
@@ -134,17 +138,18 @@ type ControlMessage struct {
 	Compacting  bool   `json:"compacting,omitempty"`
 	Idle        bool   `json:"idle,omitempty"`
 	// Jobs is always sent by the extension, so a missing field never reads as zero live jobs.
-	Jobs              *int               `json:"jobs,omitempty"`
-	Goal              string             `json:"goal,omitempty"`
-	GoalID            string             `json:"goalId,omitempty"`
-	Draft             string             `json:"draft,omitempty"`
-	Text              string             `json:"text,omitempty"`
-	Notice            string             `json:"notice,omitempty"`
-	OK                bool               `json:"ok,omitempty"`
-	Reason            string             `json:"reason,omitempty"`
-	Token             string             `json:"token,omitempty"`
-	Intent            *GoalRestoreIntent `json:"intent,omitempty"`
-	AfterContinuation bool               `json:"afterContinuation,omitempty"`
+	Jobs   *int               `json:"jobs,omitempty"`
+	Goal   string             `json:"goal,omitempty"`
+	GoalID string             `json:"goalId,omitempty"`
+	Draft  string             `json:"draft,omitempty"`
+	Text   string             `json:"text,omitempty"`
+	Notice string             `json:"notice,omitempty"`
+	OK     bool               `json:"ok,omitempty"`
+	Reason string             `json:"reason,omitempty"`
+	Token  string             `json:"token,omitempty"`
+	Intent *GoalRestoreIntent `json:"intent,omitempty"`
+	// EntryID is the journal entry a resume report names.
+	EntryID string `json:"entryId,omitempty"`
 }
 
 // Control is the host's end of the control channel: at most one live connection, the current generation's.

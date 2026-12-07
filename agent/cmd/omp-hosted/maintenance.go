@@ -884,8 +884,7 @@ func (m Maintainer) restore(
 	}
 	m.Term.Open(g.PTY)
 	if sealed.Draft != "" || notice != "" {
-		draft := ControlMessage{Op: OpDraft, Text: sealed.Draft, Notice: notice,
-			AfterContinuation: continuation == ContinuationResumed}
+		draft := ControlMessage{Op: OpDraft, Text: sealed.Draft, Notice: notice}
 		if err := m.Control.Send(draft); err != nil {
 			m.Term.Notice(notice)
 		}

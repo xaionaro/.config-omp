@@ -108,7 +108,7 @@ func canonicalJournal(journal string) string {
 
 // ContinuationOutcome is what became of the goal after a goal cut.
 //
-// Example: ContinuationResumed.
+// Example: ContinuationAdmitted.
 type ContinuationOutcome string
 
 const (
@@ -116,11 +116,11 @@ const (
 	//
 	// Example: a restart resolution.
 	ContinuationNone ContinuationOutcome = ""
-	// ContinuationResumed is the same goal resumed, its active record durable in the journal; that a continuation
-	// run was admitted is not observed, so this does not prove the bound.
+	// ContinuationAdmitted is the same goal's first native continuation turn started on the resumed branch: the
+	// tagged goal-continuation message journaled and its run started. It claims no provider success.
 	//
-	// Example: the successor's active-goal record confirmed.
-	ContinuationResumed ContinuationOutcome = "resumed-unconfirmed"
+	// Example: the successor journaled goal-continuation after its resume entry and started that run.
+	ContinuationAdmitted ContinuationOutcome = "admitted"
 	// ContinuationGated is the same goal resumed into stock's budget gate, with no run claimed.
 	//
 	// Example: a spent token budget.
@@ -144,7 +144,7 @@ type Resolution struct {
 }
 
 // proves reports whether r establishes the bound: a placed journal within it and, after a goal cut, the goal's
-// continuation positively disposed by stock (gated); a resume record alone proves no admitted run.
+// continuation admitted on its first native turn or positively gated by stock; a resume record alone proves no run.
 //
 // Example: if r.proves() { record resolved }.
 func (r Resolution) proves() bool {
@@ -152,7 +152,7 @@ func (r Resolution) proves() bool {
 		return false
 	}
 	if r.Goal {
-		return r.Continuation == ContinuationGated
+		return r.Continuation == ContinuationAdmitted || r.Continuation == ContinuationGated
 	}
 	return true
 }
