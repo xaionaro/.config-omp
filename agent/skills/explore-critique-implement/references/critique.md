@@ -20,7 +20,7 @@ Voting critics follow the [selection vote](#selection-vote); the finding critic 
 
 ## Independent baseline and source discipline
 
-Before reading explorer output or findings, read the current target/code/prior art and write a 3–5 bullet independent baseline. Assume every suggestion is wrong until evidence supports it. Verify alleged duplication, current behavior, source citations, and coding-policy applicability from primary source/code. Fetch each load-bearing T1/T2 URL when available, quote the supporting passage, and mark unavailable material `unverified — could not fetch` with whether the dependent claim is load-bearing. Sample T3/T4 rather than blindly trusting it. A fabricated/misquoted URL or training recall dressed as T1 rejects the dependent conclusion.
+Read the current target/code/prior art and write a 3–5 bullet independent baseline before reading Explorer output (voting critics) or evaluating submitted conclusions (finding critic). Assume every suggestion is wrong until evidence supports it. Verify alleged duplication, current behavior, source citations, and coding-policy applicability from primary source/code. Fetch each load-bearing T1/T2 URL when available, quote the supporting passage, and mark unavailable material `unverified — could not fetch` with whether the dependent claim is load-bearing. Sample T3/T4 rather than blindly trusting it. A fabricated/misquoted URL or training recall dressed as T1 rejects the dependent conclusion.
 
 For interface or responsibility choices, include independently recovered [interface boundary evidence](../../references/review-investigation.md#interface-boundary-evidence) in the existing baseline and selection; an explorer or approved design is not its source.
 
@@ -36,7 +36,7 @@ As the finding critic, make the [finding decisions](../SKILL.md#step-handoffs) f
 
 ## Selection vote
 
-For each design selection, the Job owner dispatches two fresh, mutually blind `critic-step2` critics in parallel on the same Explorer options. Both read the candidate options, write an independent baseline, grade every option, and strictly rank every option they do not REJECT. Goal-fit checks requirements, option scope, plan, proof and forecast. Quality checks long-term health, interfaces, ownership and applicable coding requirements. Report material out-of-lens issues without waiving any hard requirement. A clean option needs no adverse grade. Apply [main ECI quality responsibility](fast-path.md#main-eci-quality-responsibility): assess a Fast design as a candidate on its merits; implementation status and passing tests alone do not justify ranking it higher.
+For each design selection, the Job owner dispatches two fresh, mutually blind `critic-step2` critics in parallel on the same Explorer options. Both grade every option and strictly rank every option they do not REJECT. Goal-fit checks requirements, option scope, plan, proof and forecast. Quality checks long-term health, interfaces, ownership and applicable coding requirements. Report material out-of-lens issues without waiving any hard requirement. A clean option needs no adverse grade.
 
 REJECT a sourced wrong-shaped option or one that needs re-exploration. Make a bounded same-design correction CONDITIONAL; it binds if the option wins. A NIT is optional. Judgment without an applicable rule breach or concrete qualifying consequence informs ranking only. Proof and other hard-contract failures keep their own consequences.
 
