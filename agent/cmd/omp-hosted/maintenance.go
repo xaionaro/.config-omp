@@ -269,6 +269,7 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 		select {
 		case <-s.gen.Exited():
 			m.Term.Seal()
+			m.drainAfterExit(ctx, s, watcher)
 			err := s.gen.Settle(ctx, settleGrace)
 			m.placeAfterExit(ctx, s, err)
 			return s.gen.ExitCode(), joinClose(err, s.gen)
@@ -352,6 +353,11 @@ func (m Maintainer) attach(
 	hello ControlMessage,
 ) {
 	if hello.SessionFile == s.journal {
+		// The same journal on a new connection (a successor, or a reconnect) is a new stream: adopt it and drop
+		// what was asked on the old one.
+		if hello.Conn != s.conn {
+			s.conn, s.seq, s.dirty = hello.Conn, 0, false
+		}
 		s.id = hello.SessionID
 		return
 	}
@@ -529,12 +535,21 @@ func (m Maintainer) await(
 		select {
 		case msg := <-m.Control.Events():
 			switch {
+			case msg.Op == OpClosed && msg.Conn == s.conn:
+				return ControlMessage{}, NotConnectedError{Op: OpClosed}
 			case msg.Generation != s.gen.Number:
-			case match(msg):
-				return msg, nil
 			case msg.Op == OpHello:
+				if match(msg) {
+					return msg, nil
+				}
 				s.switched = &msg
 				return ControlMessage{}, SessionSwitchedError{Journal: msg.SessionFile}
+			case msg.Conn != s.conn:
+			case match(msg):
+				return msg, nil
+			case msg.Op == OpChanged:
+				// A readiness change during the wait is kept for one more sample afterwards.
+				s.dirty = true
 			}
 		case <-s.gen.Exited():
 			return ControlMessage{}, GenerationExitedError{Number: s.gen.Number}
@@ -1241,4 +1256,46 @@ type PlaceUnprovenError struct {
 func (e PlaceUnprovenError) Error() string {
 	return "placement of " + strconv.Quote(e.Journal) + " is unproven (" + e.Cause + "); original at " +
 		strconv.Quote(e.Backup)
+}
+
+// drainAfterExit reads what the exited generation's stream still holds, in order, up to its end, within
+// settleGrace: a queued Hello (a first report or a final switch) names the journal the generation last wrote, for
+// placement only; nothing restarts from it.
+//
+// Example: m.drainAfterExit(ctx, s, watcher).
+func (m Maintainer) drainAfterExit(
+	ctx context.Context,
+	s *session,
+	watcher *fsnotify.Watcher,
+) {
+	ctx, cancel := context.WithTimeout(ctx, settleGrace)
+	defer cancel()
+	for {
+		select {
+		case msg := <-m.Control.Events():
+			switch {
+			case msg.Op == OpClosed && msg.Conn == s.conn:
+				return
+			case msg.Op == OpHello && msg.Generation == s.gen.Number:
+				m.attach(ctx, s, watcher, msg)
+				if s.journal != "" {
+					m.observe(s)
+				}
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// observe reads the journal's version as its writer's identity when none is known yet for this attachment.
+//
+// Example: m.observe(s) after attaching a journal.
+func (m Maintainer) observe(s *session) {
+	if s.version.Ino != 0 {
+		return
+	}
+	if info, err := os.Stat(s.journal); err == nil {
+		s.size, s.version = info.Size(), unmetrecord.VersionOf(info)
+	}
 }

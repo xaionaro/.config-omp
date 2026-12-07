@@ -1,10 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"net"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -85,4 +91,60 @@ func TestTheBridgeIsBoundToItsConnectionAndRequests(t *testing.T) {
 		assert.Greater(t, r.s.seq, pending, "the retained wake asks once more")
 		require.NoError(t, r.s.gen.Retire(ctx))
 	})
+}
+
+func TestASuccessorOnItsOwnConnectionIsAdopted(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := newCutRig(t, fakeState{})
+	defer func() { _ = r.s.gen.Retire(ctx) }()
+	old := r.s.conn
+	conn, err := net.Dial("unix", r.m.Control.Path)
+	require.NoError(t, err)
+	defer conn.Close()
+	hello, _ := json.Marshal(ControlMessage{Op: OpHello, Generation: 1, SessionFile: r.journal, SessionID: "S"})
+	_, err = conn.Write(append(hello, '\n'))
+	require.NoError(t, err)
+	var msg ControlMessage
+	require.Eventually(t, func() bool {
+		select {
+		case msg = <-r.m.Control.Events():
+			return msg.Op == OpHello && msg.Conn != old
+		default:
+			return false
+		}
+	}, 5*time.Second, 5*time.Millisecond)
+
+	require.NoError(t, r.m.onMessage(ctx, r.s, nil, msg))
+	require.NoError(t, os.Truncate(r.journal, maintenanceSize+1))
+	r.m.evaluate(ctx, r.s)
+
+	assert.Equal(t, msg.Conn, r.s.conn, "the same journal on a new connection moves the session to that stream")
+	require.NotZero(t, r.s.seq, "later maintenance asks on the new stream")
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	require.NoError(t, err)
+	var req ControlMessage
+	require.NoError(t, json.Unmarshal(line, &req))
+	assert.Equal(t, OpStatus, req.Op, "the request reached the successor's connection")
+}
+
+func TestAnOrderedExitPlacesTheLastReportedJournal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := newCutRig(t, fakeState{})
+	other := filepath.Join(r.dir, "switched.jsonl")
+	require.NoError(t, os.WriteFile(other, nil, 0o600))
+	r.m.Control.events <- ControlMessage{Op: OpHello, Generation: 1, Conn: r.s.conn, SessionFile: other, SessionID: "T"}
+	r.m.Control.events <- ControlMessage{Op: OpClosed, Conn: r.s.conn}
+	require.NoError(t, os.WriteFile(filepath.Join(r.dir, "close"), nil, 0o600))
+	<-r.s.gen.Exited()
+
+	watcher, err := fsnotify.NewWatcher()
+	require.NoError(t, err)
+	defer watcher.Close()
+
+	r.m.drainAfterExit(ctx, r.s, watcher)
+
+	assert.Equal(t, other, r.s.journal, "the queued final switch names the journal placement acts on")
+	assert.NotZero(t, r.s.version.Ino, "with the writer's identity read once")
 }
