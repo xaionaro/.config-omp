@@ -76,7 +76,6 @@ interface GoalRestoreIntent {
 interface JournalEntry {
 	type: string;
 	id: string;
-	parentId?: string;
 	customType?: string;
 	mode?: string;
 	data?: unknown;
