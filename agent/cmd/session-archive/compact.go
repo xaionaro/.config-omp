@@ -78,6 +78,22 @@ const (
 	//
 	// Example: {"type":"label"}.
 	entryLabel EntryType = "label"
+	// entryCustom is an extension or runtime record keyed by customType.
+	//
+	// Example: {"type":"custom","customType":"session_activation"}.
+	entryCustom EntryType = "custom"
+)
+
+const (
+	// sessionActivationType is the customType omp appends each time a process starts on a session; --restore reads
+	// the interval between the newest two.
+	//
+	// Example: {"type":"custom","customType":"session_activation","timestamp":"..."}.
+	sessionActivationType = "session_activation"
+	// subagentReactivationType is the customType omp appends for each subagent a restore revived, data naming it.
+	//
+	// Example: {"type":"custom","customType":"subagent_reactivation","data":"Worker"}.
+	subagentReactivationType = "subagent_reactivation"
 )
 
 // carriesState reports whether an entry of type t restores session state (model, thinking level, mode, extension
@@ -218,6 +234,79 @@ type entryRecord struct {
 	Summary                      json.RawMessage `json:"summary"`
 	FirstKeptEntryID             EntryID         `json:"firstKeptEntryId"`
 	ProviderReplayThroughEntryID EntryID         `json:"providerReplayThroughEntryId"`
+	Message                      json.RawMessage `json:"message"`
+}
+
+const (
+	// messageRolePythonExecution is the role of omp's python execution record.
+	//
+	// Example: {"role":"pythonExecution"}.
+	messageRolePythonExecution = "pythonExecution"
+	// messageRoleToolResult is the role of a tool result.
+	//
+	// Example: {"role":"toolResult","toolName":"eval"}.
+	messageRoleToolResult = "toolResult"
+	// messageRoleAssistant is the role of a model reply.
+	//
+	// Example: {"role":"assistant","content":[...]}.
+	messageRoleAssistant = "assistant"
+	// evalToolName is omp's eval tool.
+	//
+	// Example: {"type":"toolCall","name":"eval"}.
+	evalToolName = "eval"
+	// contentToolCall is the content block type of a tool call.
+	//
+	// Example: {"type":"toolCall","name":"eval"}.
+	contentToolCall = "toolCall"
+)
+
+// messageHead is the part of a message entry's message that shows whether it belongs to an eval exchange.
+//
+// Example: {"role":"toolResult","toolName":"eval"}.
+type messageHead struct {
+	Role     string          `json:"role"`
+	ToolName string          `json:"toolName"`
+	Content  json.RawMessage `json:"content"`
+}
+
+// contentBlock is the part of an assistant content block that names a tool call.
+//
+// Example: {"type":"toolCall","name":"eval"}.
+type contentBlock struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+// showsEval reports whether r is a message entry in an eval exchange by omp's own rule (agent-session's history
+// check): a python execution, an eval tool result, or an assistant message calling eval. On resume omp adds its
+// eval-state-context reminder when any message on the session's branch shows eval, compacted part included. A
+// message or content of another JSON shape (omp's user text, a test fixture's string) shows none.
+//
+// Example: {"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"eval"}]}}.
+func (r entryRecord) showsEval() bool {
+	var m messageHead
+	if r.Type != entryMessage || json.Unmarshal(r.Message, &m) != nil {
+		return false
+	}
+	switch m.Role {
+	case messageRolePythonExecution:
+		return true
+	case messageRoleToolResult:
+		return m.ToolName == evalToolName
+	case messageRoleAssistant:
+		var blocks []contentBlock
+		if json.Unmarshal(m.Content, &blocks) != nil {
+			return false
+		}
+		for _, b := range blocks {
+			if b.Type == contentToolCall && b.Name == evalToolName {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 // isSessionHeader reports whether r is a transcript's session header, by headerRecord's rule.
@@ -252,6 +341,8 @@ type entryMeta struct {
 	Summarized bool
 	// Kept are the ids a compaction names as kept (firstKeptEntryId, providerReplayThroughEntryId), when set.
 	Kept []EntryID
+	// ShowsEval is true for a message entry in an eval exchange (entryRecord.showsEval).
+	ShowsEval bool
 }
 
 // stateKey groups pre-tail state entries; only the newest entry per key is carried over.
@@ -264,7 +355,7 @@ type stateKey struct {
 
 // CompactionPlan selects which lines of a transcript form its tail-keep candidate.
 //
-// Example: plan, err := PlanCompaction(f); err = plan.Write(f, out).
+// Example: plan, err := PlanCompaction(f); err = plan.Write(f, out, compactLimit).
 type CompactionPlan struct {
 	// Prefix are the title-slot and header lines, kept byte-identical.
 	Prefix []entryMeta
@@ -326,16 +417,24 @@ func PlanCompaction(r io.Reader) (CompactionPlan, error) {
 		Tail:   entries[start],
 		Size:   last.Offset + last.Length,
 	}
+	window := activationWindowStart(entries)
+	evalWitness := evalWitnessIndex(entries, header, start)
 	newest := map[stateKey]int{}
 	for i := header + 1; i < start; i++ {
-		if e := entries[i]; carriesState(e.Type) && e.ID != "" {
+		if e := entries[i]; carriesState(e.Type) && e.ID != "" && !e.isActivationRecord() {
 			newest[stateKey{Type: e.Type, CustomType: e.CustomType}] = i
 		}
 	}
 	for i := header + 1; i < start; i++ {
-		if j, ok := newest[stateKey{Type: entries[i].Type, CustomType: entries[i].CustomType}]; ok && j == i {
-			plan.State = append(plan.State, entries[i])
-			plan.keptIDs = append(plan.keptIDs, entries[i].ID)
+		e := entries[i]
+		j, newestOfKind := newest[stateKey{Type: e.Type, CustomType: e.CustomType}]
+		keep := newestOfKind && j == i || i == evalWitness
+		if e.isActivationRecord() {
+			keep = i >= window && e.ID != ""
+		}
+		if keep {
+			plan.State = append(plan.State, e)
+			plan.keptIDs = append(plan.keptIDs, e.ID)
 		}
 	}
 	for _, e := range entries[start:] {
@@ -347,6 +446,54 @@ func PlanCompaction(r io.Reader) (CompactionPlan, error) {
 		plan.tailParents = append(plan.tailParents, e.ParentID)
 	}
 	return plan, nil
+}
+
+// evalWitnessIndex returns the newest pre-start message showing eval (entryMeta.ShowsEval) when no entry from
+// start on shows it, or -1. omp's resume adds its eval-state reminder when the session's branch shows eval anywhere,
+// so a candidate that dropped every such message would resume with one context message fewer; keeping one witness
+// before the retained start keeps the branch's answer without putting the message in context.
+//
+// Example: i := evalWitnessIndex(entries, header, start).
+func evalWitnessIndex(
+	entries []entryMeta,
+	header int,
+	start int,
+) int {
+	for _, e := range entries[start:] {
+		if e.ShowsEval {
+			return -1
+		}
+	}
+	for i := start - 1; i > header; i-- {
+		if entries[i].ShowsEval && entries[i].ID != "" {
+			return i
+		}
+	}
+	return -1
+}
+
+// isActivationRecord reports whether e is one of the records omp's --restore reads to decide which subagents to
+// revive: a session_activation (one per process start) or a subagent_reactivation (one per revived subagent).
+//
+// Example: {"type":"custom","customType":"session_activation"} is one.
+func (e entryMeta) isActivationRecord() bool {
+	return e.Type == entryCustom && (e.CustomType == sessionActivationType || e.CustomType == subagentReactivationType)
+}
+
+// activationWindowStart returns the index of the second-newest session_activation, or 0 when there are fewer than
+// two. omp's restore reads the interval between the newest two activations and every subagent_reactivation in it;
+// once the successor appends its own activation, the next restore reads the interval that now starts at the newest
+// one, so every activation record from the second-newest activation on is kept, wherever compaction cuts.
+//
+// Example: activations at 3, 9 and 20 give 9.
+func activationWindowStart(entries []entryMeta) int {
+	var newest, second int
+	for i, e := range entries {
+		if e.Type == entryCustom && e.CustomType == sessionActivationType {
+			second, newest = newest, i
+		}
+	}
+	return second
 }
 
 // retainedStart returns the earliest index named as kept by the compaction at boundary or any later compaction; a
@@ -412,6 +559,7 @@ func scanEntries(r io.Reader) ([]entryMeta, error) {
 			ParentID:   rec.ParentID,
 			Header:     rec.isSessionHeader(),
 			Summarized: rec.summarized(),
+			ShowsEval:  rec.showsEval(),
 		}
 		meta.Kept = rec.keptIDs()
 		entries = append(entries, meta)
@@ -481,12 +629,13 @@ func checkParent(
 
 // Write writes the planned candidate from transcript src to w: prefix lines byte-identical, state lines and the
 // retained start with only their top-level parentId relinked into one chain, then the rest byte-identical. It fails
-// with a NotCompactableError, before copying the tail, when the candidate would reach compactLimit.
+// with a NotCompactableError, before copying the tail, when the candidate would reach limit bytes.
 //
-// Example: err := plan.Write(f, tmp).
+// Example: err := plan.Write(f, tmp, compactLimit).
 func (p CompactionPlan) Write(
 	src io.ReaderAt,
 	w io.Writer,
+	limit int64,
 ) error {
 	var written int64
 	for _, e := range p.Prefix {
@@ -516,7 +665,7 @@ func (p CompactionPlan) Write(
 		}
 	}
 	tailRest := p.Tail.Offset + p.Tail.Length
-	if size := written + p.Size - tailRest; size >= compactLimit {
+	if size := written + p.Size - tailRest; size >= limit {
 		return NotCompactableError{Problem: candidateTooLargeProblem, Size: size}
 	}
 	_, err := io.Copy(w, io.NewSectionReader(src, tailRest, p.Size-tailRest))
@@ -557,12 +706,14 @@ func setParentID(
 	return nil, NotCompactableError{Problem: noParentIDProblem}
 }
 
-// writeCandidate plans, validates and writes the tail-keep candidate of transcript src into dst.
+// writeCandidate plans, validates and writes the tail-keep candidate of transcript src into dst, refusing one that
+// would reach limit bytes.
 //
-// Example: err := writeCandidate(orig, tmp).
+// Example: err := writeCandidate(orig, tmp, compactLimit).
 func writeCandidate(
 	src *os.File,
 	dst io.Writer,
+	limit int64,
 ) error {
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -574,5 +725,5 @@ func writeCandidate(
 	if err := plan.Validate(); err != nil {
 		return err
 	}
-	return plan.Write(src, dst)
+	return plan.Write(src, dst, limit)
 }

@@ -152,16 +152,19 @@ func (c *ancestryCollector) resolvePath(
 	return endpoint, nil
 }
 
-// observeAncestry indexes every transcript below s.Sessions and its parentSession reference: an absolute path
-// resolves inside the store (resolvePath), so a store-root alias such as the agent dir's sessions symlink resolves; a
-// bare id refers to every transcript with that id (a fork shares its id, and an ambiguous id protects every
-// candidate). Any failure to inspect a possible transcript or to resolve a reference is an AncestryError.
+// observeAncestry indexes every transcript below each session root and its parentSession reference: an absolute
+// path resolves inside the store (resolvePath), so a store-root alias such as the agent dir's sessions symlink
+// resolves; a bare id refers to every transcript with that id (a fork shares its id, and an ambiguous id protects
+// every candidate). Any failure to inspect a possible transcript or to resolve a reference is an AncestryError; a
+// root that does not exist holds none.
 //
 // Example: x, err := s.observeAncestry().
 func (s Store) observeAncestry() (ancestryIndex, error) {
 	c := ancestryCollector{headers: map[string]transcriptHeader{}}
-	if err := filepath.WalkDir(s.Sessions, c.visit); err != nil {
-		return ancestryIndex{}, err
+	for _, r := range s.roots() {
+		if err := filepath.WalkDir(r.Dir, c.visit); err != nil {
+			return ancestryIndex{}, err
+		}
 	}
 	x := ancestryIndex{
 		ids:            make(map[string]SessionID, len(c.headers)),
@@ -393,17 +396,21 @@ func (c *pathCollector) visit(
 	return nil
 }
 
-// groupKeyOf returns the group key of a path below a project dir of s.Sessions, from its project entry alone
-// (groupMember), or false for a path directly in the sessions root.
+// groupKeyOf returns the group key of a path below a project dir of a session root, from its project entry alone
+// (groupMember), or false for a path directly in a root or below none.
 //
 // Example: key, ok := s.groupKeyOf(s.Sessions + "/p/x/Worker.jsonl") is session x of project p.
 func (s Store) groupKeyOf(path string) (GroupKey, bool) {
-	rel := strings.TrimPrefix(path, s.Sessions+string(filepath.Separator))
+	r, ok := s.rootOf(path)
+	if !ok {
+		return GroupKey{}, false
+	}
+	rel := strings.TrimPrefix(path, r.Dir+string(filepath.Separator))
 	parts := strings.SplitN(rel, string(filepath.Separator), 3)
 	if len(parts) < 2 {
 		return GroupKey{}, false
 	}
-	key, _ := groupMember(filepath.Join(s.Sessions, parts[0]), parts[1], len(parts) > 2)
+	key, _ := groupMember(filepath.Join(r.Dir, parts[0]), parts[1], len(parts) > 2)
 	return key, true
 }
 

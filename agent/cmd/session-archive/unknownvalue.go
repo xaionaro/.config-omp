@@ -28,6 +28,10 @@ const (
 	//
 	// Example: UnknownValueError{Kind: replaceOutcomeEnum, Value: 9}.
 	replaceOutcomeEnum
+	// placeOutcomeEnum is PlaceOutcome.
+	//
+	// Example: UnknownValueError{Kind: placeOutcomeEnum, Value: 9}.
+	placeOutcomeEnum
 )
 
 // String names the enum as messages show it.
@@ -45,6 +49,8 @@ func (k EnumKind) String() string {
 		return "file role"
 	case replaceOutcomeEnum:
 		return "replace outcome"
+	case placeOutcomeEnum:
+		return "placement outcome"
 	default:
 		return "EnumKind(" + strconv.Itoa(int(k)) + ")"
 	}

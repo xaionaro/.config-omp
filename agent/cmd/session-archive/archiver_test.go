@@ -641,13 +641,13 @@ func TestUsageFailure(t *testing.T) {
 		args []string
 		line string
 	}{
-		"no subcommand":      {nil, "usage: session-archive {unused|big|all} [flags]"},
-		"unknown subcommand": {[]string{"gc"}, `unknown subcommand "gc", want unused, big or all`},
+		"no subcommand":      {nil, "usage: session-archive {unused|big|all|place|hosted-dir} [flags]"},
+		"unknown subcommand": {[]string{"gc"}, `unknown subcommand "gc", want unused, big, all, place or hosted-dir`},
 		"extra argument":     {[]string{"all", "x"}, "unexpected arguments [x]"},
 		"help flag":          {[]string{"all", "-h"}, ""},    // the flag package already printed the usage text
 		"bad flag":           {[]string{"all", "-nope"}, ""}, // the flag package already printed it
 	} {
-		line, isUsage := usageLine(run(ctx, tc.args))
+		line, isUsage := usageLine(run(ctx, tc.args, io.Discard))
 		assert.True(t, isUsage, name)
 		assert.Equal(t, tc.line, line, name)
 	}
@@ -1003,10 +1003,10 @@ func TestDryRunRunSweepsNothing(t *testing.T) {
 	require.NoError(t, os.MkdirAll(staleDir, 0o700))
 	require.NoError(t, os.Chtimes(staleDir, old, old))
 
-	require.NoError(t, run(e.ctx(), []string{"all", "-dry-run", "-agent-dir", e.AgentDir, "-backup", e.Backup}))
+	require.NoError(t, run(e.ctx(), []string{"all", "-dry-run", "-agent-dir", e.AgentDir, "-backup", e.Backup}, io.Discard))
 	assert.DirExists(t, staleDir)
 
-	require.NoError(t, run(e.ctx(), []string{"all", "-agent-dir", e.AgentDir, "-backup", e.Backup}))
+	require.NoError(t, run(e.ctx(), []string{"all", "-agent-dir", e.AgentDir, "-backup", e.Backup}, io.Discard))
 	assert.NoDirExists(t, staleDir)
 }
 

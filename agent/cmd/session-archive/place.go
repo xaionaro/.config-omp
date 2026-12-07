@@ -1,0 +1,322 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/facebookincubator/go-belt/tool/logger"
+)
+
+// `place` is the live counterpart of `big` for omp-hosted: the launcher has stopped the generation that wrote a
+// hosted journal and needs that journal bounded at the same path before it restores the session there. It shares
+// big's size policy, liveness and version checks, blob preservation, compactor, verifier and publication; it differs
+// where a journal the launcher must reopen differs from a cold file: the launcher's proof that the writer stopped
+// replaces the recent-modification skip, a rejected candidate leaves the original in place instead of moving it,
+// and the backup is an independent copy, so no later write through the journal's path can reach it.
+
+const (
+	// placeCopyPattern names the scratch dir in which a placement clones the journal before backing it up.
+	//
+	// Example: "<backup>/.session-archive-tmp/place-123".
+	placeCopyPattern = "place-*"
+
+	// lockRetryInterval is how often a bounded run-lock wait retries; flock(2) release raises no event to wait on.
+	//
+	// Example: a run releasing the lock is noticed within 100 ms.
+	lockRetryInterval = 100 * time.Millisecond
+
+	// projectSlugEdge frames a hosted project directory name, as omp frames its own project directories.
+	//
+	// Example: "--home-u-proj--".
+	projectSlugEdge = "--"
+)
+
+// PlaceOutcome is how a placement ended when the tool itself did not fail.
+//
+// Example: placePlaced.
+type PlaceOutcome int
+
+const (
+	// placePlaced means a verified candidate within the size bound now is the journal at the same path.
+	//
+	// Example: a 230 MiB journal became a 4 MiB one.
+	placePlaced PlaceOutcome = iota
+	// placeNotCompactable means no verified candidate within the bound exists; the original stays in place.
+	//
+	// Example: a journal without a summarized compaction.
+	placeNotCompactable
+	// placeConflict means the journal is held, open, changed or no transcript; nothing was changed.
+	//
+	// Example: another omp holds the session's lease.
+	placeConflict
+)
+
+// placeOutcomeNames are the wire names of PlaceOutcome values, which omp-hosted reads.
+//
+// Example: placeOutcomeNames[placePlaced] is "placed".
+var placeOutcomeNames = map[PlaceOutcome]string{
+	placePlaced:         "placed",
+	placeNotCompactable: "not_compactable",
+	placeConflict:       "conflict",
+}
+
+// MarshalText writes the outcome's wire name.
+//
+// Example: json.Marshal(placePlaced) is `"placed"`.
+func (o PlaceOutcome) MarshalText() ([]byte, error) {
+	name, ok := placeOutcomeNames[o]
+	if !ok {
+		return nil, UnknownValueError{Kind: placeOutcomeEnum, Value: int(o)}
+	}
+	return []byte(name), nil
+}
+
+// ExitCode is the process status main reports for the outcome: 0 placed, 3 not compactable, 4 conflict.
+//
+// Example: os.Exit(res.Outcome.ExitCode()).
+func (o PlaceOutcome) ExitCode() int {
+	switch o {
+	case placePlaced:
+		return 0
+	case placeNotCompactable:
+		return 3
+	case placeConflict:
+		return 4
+	default:
+		return 1
+	}
+}
+
+// PlaceResult is a placement's outcome as omp-hosted reads it (one JSON line on stdout).
+//
+// Example: {"outcome":"placed","path":"/h/p/x.jsonl","backup":"/b/hosted-sessions/p/x.jsonl","size":4194304,
+// "preferred":true}.
+type PlaceResult struct {
+	Outcome PlaceOutcome `json:"outcome"`
+	Path    string       `json:"path"`
+	// Backup is the independent byte-exact copy of the version that was placed or kept; empty on a conflict.
+	Backup string `json:"backup,omitempty"`
+	// Size is the journal's size at Path afterwards.
+	Size int64 `json:"size"`
+	// Preferred reports a placed candidate below compactLimit.
+	Preferred bool `json:"preferred"`
+	// Reason says why nothing was placed.
+	Reason Reason `json:"reason,omitempty"`
+}
+
+// Place bounds the hosted journal path, whose writer the caller has stopped: it records an independent byte-exact
+// backup of the version it found, then publishes a verified tail-keep candidate of at most a.BigLimit bytes at the
+// same path. A journal that is held or open, changes, or is no transcript is a placeConflict and nothing changes;
+// a journal without such a candidate stays in place, unchanged, as placeNotCompactable. A path below no hosted root
+// is a NotHostedError and one within the bound a NotOversizedError; every other failure is an error and leaves the
+// original in place.
+//
+// Example: res, err := a.Place(ctx, "/a/hosted-sessions/--p--/2026-12-07T10-00-00-000Z_01a2.jsonl").
+func (a Archiver) Place(
+	ctx context.Context,
+	path string,
+) (PlaceResult, error) {
+	if err := a.Validate(); err != nil {
+		return PlaceResult{}, err
+	}
+	if r, ok := a.Store.rootOf(path); !ok || r.Dir != a.Store.Hosted {
+		return PlaceResult{}, NotHostedError{Path: path, Hosted: a.Store.Hosted}
+	}
+	v, err := statVersion(path)
+	if err != nil {
+		return PlaceResult{}, err
+	}
+	if v.Size <= a.BigLimit {
+		return PlaceResult{}, NotOversizedError{Path: path, Size: v.Size, Limit: a.BigLimit}
+	}
+	t, why, err := a.placeTarget(ctx, groupEntry{Path: path, Version: v})
+	if err != nil || why != "" {
+		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: why}, err
+	}
+	backup, why, err := a.keepIndependentCopy(t)
+	if err != nil || why != "" {
+		return PlaceResult{Outcome: placeConflict, Path: path, Size: v.Size, Reason: why}, err
+	}
+	if _, why, err := a.preserveTargetBlobs(ctx, t); err != nil || why != "" {
+		return PlaceResult{Outcome: placeConflict, Path: path, Backup: backup, Size: v.Size, Reason: why}, err
+	}
+	return a.publishPlacement(ctx, t, backup)
+}
+
+// placeTarget classifies the observed hosted journal e and checks that nothing holds it: a reason when it changed,
+// is no transcript, or is live.
+//
+// Example: t, why, err := a.placeTarget(ctx, groupEntry{Path: p, Version: v}).
+func (a Archiver) placeTarget(
+	ctx context.Context,
+	e groupEntry,
+) (bigTarget, Reason, error) {
+	class, err := classifyEntry(e)
+	if why, err := asChanged(err); err != nil || why != "" {
+		return bigTarget{}, why, err
+	}
+	t := bigTarget{Entry: e, Class: class}
+	if _, transcript := class.Transcript(); !transcript {
+		return t, reasonNotTranscript, nil
+	}
+	why, err := a.bigLive(ctx, t, false)
+	return t, why, err
+}
+
+// keepIndependentCopy clones t's journal (reflink, else a byte copy) into the scratch dir, confirms the journal is
+// still t's version, and places the clone at its backup path without overwriting; it returns the backup path, or
+// reasonChanged when the journal changed during the copy.
+//
+// Example: backup, why, err := a.keepIndependentCopy(t).
+func (a Archiver) keepIndependentCopy(t bigTarget) (_ string, _ Reason, _err error) {
+	dst, err := a.Store.SessionBackupPath(t.Entry.Path)
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(a.Store.Scratch(), backupDirPerm); err != nil {
+		return "", "", err
+	}
+	scratch, err := os.MkdirTemp(a.Store.Scratch(), placeCopyPattern)
+	if err != nil {
+		return "", "", err
+	}
+	defer removeJoin(&_err, scratch)
+
+	clone := filepath.Join(scratch, filepath.Base(t.Entry.Path))
+	if err := cloneFile(t.Entry.Path, clone); err != nil {
+		return "", "", err
+	}
+	now, err := statVersion(t.Entry.Path)
+	if err != nil {
+		return "", "", err
+	}
+	if now != t.Entry.Version {
+		return "", reasonChanged, nil
+	}
+	if err := os.Chtimes(clone, time.Time{}, t.Entry.Version.ModTime()); err != nil {
+		return "", "", err
+	}
+	placed, err := a.Mover.Move(clone, dst)
+	return placed, "", err
+}
+
+// publishPlacement builds t's candidate within a.BigLimit, verifies it against the original and renames it over
+// the journal; a rejected candidate leaves the original in place.
+//
+// Example: res, err := a.publishPlacement(ctx, t, backup).
+func (a Archiver) publishPlacement(
+	ctx context.Context,
+	t bigTarget,
+	backup string,
+) (PlaceResult, error) {
+	res := PlaceResult{Path: t.Entry.Path, Backup: backup, Size: t.Entry.Version.Size}
+	candidate, rejection, err := buildCandidate(t.Entry, a.BigLimit+1)
+	if why, err := asChanged(err); err != nil || why != "" {
+		res.Outcome, res.Reason = placeConflict, why
+		return res, err
+	}
+	if rejection == "" {
+		rejection, err = a.Verifier.Verify(ctx, t.Entry.Path, candidate)
+	}
+	if err != nil || rejection != "" {
+		removeJoin(&err, candidate)
+		res.Outcome, res.Reason = placeNotCompactable, rejection
+		return res, err
+	}
+	why, err := a.targetBlocker(ctx, t, false)
+	if err != nil || why != "" {
+		removeJoin(&err, candidate)
+		res.Outcome, res.Reason = placeConflict, why
+		return res, err
+	}
+	if err := os.Chtimes(candidate, time.Time{}, t.Entry.Version.ModTime()); err != nil {
+		removeJoin(&err, candidate)
+		return res, err
+	}
+	if err := os.Rename(candidate, t.Entry.Path); err != nil {
+		removeJoin(&err, candidate)
+		return res, err
+	}
+	info, err := os.Stat(t.Entry.Path)
+	if err != nil {
+		return res, err
+	}
+	res.Outcome, res.Size, res.Preferred = placePlaced, info.Size(), info.Size() < compactLimit
+	logger.Infof(ctx, "placed %s (%d -> %d bytes), original at %s", t.Entry.Path, t.Entry.Version.Size, res.Size, backup)
+	return res, syncDir(filepath.Dir(t.Entry.Path))
+}
+
+// HostedProjectDir returns the private session directory omp-hosted gives omp for project directory cwd: one
+// directory per project below the hosted root, named as omp names its own project directories.
+//
+// Example: s.HostedProjectDir("/home/u/proj") is s.Hosted + "/--home-u-proj--".
+func (s Store) HostedProjectDir(cwd string) string {
+	slug := projectSlugEdge + strings.ReplaceAll(strings.Trim(filepath.Clean(cwd), "/"), "/", "-") + projectSlugEdge
+	return filepath.Join(s.Hosted, slug)
+}
+
+// AcquireRunLockWait takes the run lock (AcquireRunLock), retrying until wait elapses or ctx ends; the lock still
+// held then is a LockHeldError, so a caller that must act, unlike the timer, fails instead of skipping.
+//
+// Example: lock, err := AcquireRunLockWait(ctx, os.Getenv("XDG_RUNTIME_DIR"), 30*time.Second).
+func AcquireRunLockWait(
+	ctx context.Context,
+	runtimeDir string,
+	wait time.Duration,
+) (*RunLock, error) {
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	retry := time.NewTicker(lockRetryInterval)
+	defer retry.Stop()
+	for {
+		lock, err := AcquireRunLock(runtimeDir)
+		if !errors.As(err, &LockHeldError{}) {
+			return lock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(err, ctx.Err())
+		case <-deadline.C:
+			return nil, err
+		case <-retry.C:
+		}
+	}
+}
+
+// NotHostedError is a placement of a path below no hosted project directory: `place` bounds only journals that
+// omp-hosted owns.
+//
+// Example: NotHostedError{Path: "/s/p/x.jsonl", Hosted: "/a/hosted-sessions"}.
+type NotHostedError struct {
+	Path   string
+	Hosted string
+}
+
+// Error names the path and the hosted root.
+//
+// Example: `"/s/p/x.jsonl" is not below the hosted sessions root "/a/hosted-sessions"`.
+func (e NotHostedError) Error() string {
+	return strconv.Quote(e.Path) + " is not below the hosted sessions root " + strconv.Quote(e.Hosted)
+}
+
+// NotOversizedError is a placement of a journal of Size bytes, within Limit: there is nothing to bound.
+//
+// Example: NotOversizedError{Path: "/h/p/x.jsonl", Size: 10, Limit: 104857600}.
+type NotOversizedError struct {
+	Path  string
+	Size  int64
+	Limit int64
+}
+
+// Error names the path, its size and the limit.
+//
+// Example: `"/h/p/x.jsonl" is 10 bytes, within the 104857600-byte limit`.
+func (e NotOversizedError) Error() string {
+	return strconv.Quote(e.Path) + " is " + strconv.FormatInt(e.Size, 10) + " bytes, within the " +
+		strconv.FormatInt(e.Limit, 10) + "-byte limit"
+}

@@ -43,6 +43,11 @@ const (
 	//
 	// Example: "ancestor of a live session: live: lease held [01a2...] unknown []".
 	reasonAncestor Reason = "ancestor of a live session: "
+
+	// reasonNotTranscript is the Reason for a placement whose file has no session header.
+	//
+	// Example: a hosted path replaced by a log file.
+	reasonNotTranscript Reason = "not a session transcript"
 )
 
 // Reason says why an item is skipped this run or why a candidate is rejected; the empty Reason means proceed.

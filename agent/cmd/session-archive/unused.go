@@ -27,7 +27,7 @@ func (a Archiver) Unused(ctx context.Context) error {
 	if err := a.Validate(); err != nil {
 		return err
 	}
-	logger.Infof(ctx, "unused: scanning %q for groups idle %v", a.Store.Sessions, a.MinAge)
+	logger.Infof(ctx, "unused: scanning %q and %q for groups idle %v", a.Store.Sessions, a.Store.Hosted, a.MinAge)
 	groups, err := a.Store.ListGroups()
 	errs := []error{err}
 	cutoff := a.Now.Add(-a.MinAge)

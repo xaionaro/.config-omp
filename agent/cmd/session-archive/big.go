@@ -79,7 +79,7 @@ type bigTarget struct {
 	Class fileClass
 }
 
-// Big archives every session file above a.BigLimit below a project dir of the sessions root: a transcript that is
+// Big archives every session file above a.BigLimit below a project dir of each session root: a transcript that is
 // not live is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to the backup root, or
 // only moved when its candidate is rejected; every other file is moved. An invalid config (Validate) is an error. A
 // liveness failure returns at once; an unreadable subtree is skipped, and a file that changed while it was
@@ -90,9 +90,13 @@ func (a Archiver) Big(ctx context.Context) error {
 	if err := a.Validate(); err != nil {
 		return err
 	}
-	logger.Infof(ctx, "big: scanning %q", a.Store.Sessions)
-	finder := bigTargetFinder{root: a.Store.Sessions, limit: a.BigLimit}
-	errs := []error{filepath.WalkDir(a.Store.Sessions, finder.visit)}
+	finder := bigTargetFinder{limit: a.BigLimit}
+	var errs []error
+	for _, r := range a.Store.roots() {
+		logger.Infof(ctx, "big: scanning %q", r.Dir)
+		finder.root = r.Dir
+		errs = append(errs, filepath.WalkDir(r.Dir, finder.visit))
+	}
 	errs = append(errs, finder.entries.errs...)
 	for _, p := range finder.changed {
 		logSkip(ctx, p, reasonChanged)
@@ -250,7 +254,7 @@ func (a Archiver) tryReplace(
 	t bigTarget,
 	backup string,
 ) (replaceOutcome, error) {
-	candidate, rejection, err := buildCandidate(t.Entry)
+	candidate, rejection, err := buildCandidate(t.Entry, compactLimit)
 	if why, err := asChanged(err); err != nil || why != "" {
 		logSkip(ctx, t.Entry.Path, why)
 		return replaceSkipped, err
@@ -410,11 +414,15 @@ func (a Archiver) targetBlocker(
 // the original's permission bits, fsynced; it keeps its creation mtime until publish so the stale sweep's age test
 // protects it. The transcript is opened only if it is still its observed version at the open (openEntry), else a
 // VersionChangedError; the content is not locked, and publish compares the version again before placement. A
-// structure that cannot be cut is a rejection value, never an error; every I/O failure, a failed close or temp
-// removal included, is an error. On any rejection or error the temp file is removed and "" returned.
+// structure that cannot be cut, or a candidate that would reach limit bytes, is a rejection value, never an error;
+// every I/O failure, a failed close or temp removal included, is an error. On any rejection or error the temp file
+// is removed and "" returned.
 //
-// Example: candidate, rejection, err := buildCandidate(t.Entry).
-func buildCandidate(e groupEntry) (string, Reason, error) {
+// Example: candidate, rejection, err := buildCandidate(t.Entry, compactLimit).
+func buildCandidate(
+	e groupEntry,
+	limit int64,
+) (string, Reason, error) {
 	src, err := openEntry(e)
 	if err != nil {
 		return "", "", err
@@ -425,7 +433,7 @@ func buildCandidate(e groupEntry) (string, Reason, error) {
 		return "", "", err
 	}
 	var rejection Reason
-	err = writeCandidate(src, tmp)
+	err = writeCandidate(src, tmp, limit)
 	if errors.As(err, &NotCompactableError{}) {
 		rejection, err = Reason(err.Error()), nil
 	}

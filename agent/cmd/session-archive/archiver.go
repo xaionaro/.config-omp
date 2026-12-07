@@ -235,18 +235,21 @@ func (r *entryErrors) skip(
 	return nil
 }
 
-// SweepStale removes own temps older than staleTempAge left by a killed run: candidate files beside transcripts and
-// entries of the scratch dir.
+// SweepStale removes own temps older than staleTempAge left by a killed run: candidate files beside transcripts in
+// every session root and entries of the scratch dir.
 //
 // Example: err := a.SweepStale(ctx).
 func (a Archiver) SweepStale(ctx context.Context) error {
 	sweeper := staleSweeper{now: a.Now}
-	walkErr := filepath.WalkDir(a.Store.Sessions, sweeper.visitCandidate)
-	scratchErr := sweeper.sweepScratch(a.Store.Scratch())
+	var errs []error
+	for _, r := range a.Store.roots() {
+		errs = append(errs, filepath.WalkDir(r.Dir, sweeper.visitCandidate))
+	}
+	errs = append(errs, sweeper.sweepScratch(a.Store.Scratch()))
 	for _, path := range sweeper.removed {
 		logger.Infof(ctx, "stale temp removed: %s", path)
 	}
-	return errors.Join(append(sweeper.entries.errs, walkErr, scratchErr)...)
+	return errors.Join(append(sweeper.entries.errs, errs...)...)
 }
 
 // staleSweeper removes stale own temps and collects per-entry errors.

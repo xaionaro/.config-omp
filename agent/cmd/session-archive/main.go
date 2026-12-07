@@ -1,17 +1,22 @@
-// Command session-archive bounds the omp session store: it moves unused session groups and oversized session files
-// from ~/.omp/agent/sessions to ~/tmp/backup/omp-agent, leaving a verified compacted replacement (<10 MiB) for an
-// oversized transcript when omp resumes it identically, and preserving the blobs moved sessions reference. It never
-// moves anything a live omp leases or any process holds open, and never deletes or overwrites session data.
+// Command session-archive bounds the omp session stores: it moves unused session groups and oversized session files
+// from ~/.omp/agent/sessions and ~/.omp/agent/hosted-sessions to ~/tmp/backup/omp-agent, leaving a verified
+// compacted replacement (<10 MiB) for an oversized transcript when omp resumes it identically, and preserving the
+// blobs moved sessions reference. It never moves anything a live omp leases or any process holds open, and never
+// deletes or overwrites session data.
 //
 // Subcommands:
 //
-//	unused  move session groups idle for -min-age (default 168h)
-//	big     archive every session file over 100 MiB: a transcript is replaced by a verified compaction when omp
-//	        resumes it identically; every other file is moved
-//	all     unused, then big, under one run lock (what the timer runs)
+//	unused      move session groups idle for -min-age (default 168h)
+//	big         archive every session file over 100 MiB: a transcript is replaced by a verified compaction when omp
+//	            resumes it identically; every other file is moved
+//	all         unused, then big, under one run lock (what the timer runs)
+//	place       bound one stopped hosted journal (-path) in place for omp-hosted; prints a JSON PlaceResult and exits
+//	            0 placed, 3 not compactable (original kept), 4 conflict, 1 failure
+//	hosted-dir  print the private session dir omp-hosted gives omp for project dir -cwd
 //
-// Backup layout: a session path <agent-dir>/sessions/<rel> goes to <backup>/sessions/<rel>, a blob name N to
-// <backup>/blobs/N; the tool's own temps live in <backup>/.session-archive-tmp/.
+// Backup layout: a session path <agent-dir>/<root>/<rel> (root sessions or hosted-sessions) goes to
+// <backup>/<root>/<rel>, a blob name N to <backup>/blobs/N; the tool's own temps live in
+// <backup>/.session-archive-tmp/.
 //
 // # Runbook
 //
@@ -53,9 +58,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -81,6 +88,11 @@ const (
 	//
 	// Example: "~/tmp/backup/omp-agent".
 	backupRootInHome = "tmp/backup/omp-agent"
+
+	// defaultPlaceLockWait is how long `place` waits for a running archive run before failing.
+	//
+	// Example: -lock-wait 30s.
+	defaultPlaceLockWait = 30 * time.Second
 )
 
 // main runs the requested subcommand and exits non-zero on error.
@@ -91,7 +103,8 @@ const (
 // Example: session-archive all -dry-run.
 func main() {
 	ctx := logger.CtxWithLogger(context.Background(), logrusimpl.Default().WithLevel(logger.LevelInfo))
-	err := run(ctx, os.Args[1:])
+	err := run(ctx, os.Args[1:], os.Stdout)
+	var outcome PlaceOutcomeError
 	switch line, isUsage := usageLine(err); {
 	case err == nil:
 	case isUsage:
@@ -99,6 +112,8 @@ func main() {
 			fmt.Fprintln(os.Stderr, line)
 		}
 		os.Exit(2)
+	case errors.As(err, &outcome):
+		os.Exit(outcome.Outcome.ExitCode())
 	default:
 		logger.Errorf(ctx, "session-archive: %v", err)
 		os.Exit(1)
@@ -124,6 +139,14 @@ const (
 	//
 	// Example: session-archive all.
 	subcommandAll
+	// subcommandPlace bounds one stopped hosted journal in place.
+	//
+	// Example: session-archive place -path /a/hosted-sessions/--p--/x.jsonl -omp /usr/bin/omp.
+	subcommandPlace
+	// subcommandHostedDir prints a project's hosted session dir.
+	//
+	// Example: session-archive hosted-dir -cwd /home/u/proj.
+	subcommandHostedDir
 )
 
 // parseSubcommand maps a subcommand name to its value.
@@ -137,19 +160,24 @@ func parseSubcommand(name string) (subcommand, error) {
 		return subcommandBig, nil
 	case "all":
 		return subcommandAll, nil
+	case "place":
+		return subcommandPlace, nil
+	case "hosted-dir":
+		return subcommandHostedDir, nil
 	default:
 		return 0, UsageError{Problem: unknownSubcommandProblem, Name: name}
 	}
 }
 
-// run parses the subcommand and its flags, takes the run lock, sweeps stale temps and runs the subcommand; a held
-// lock ends the run successfully.
+// run parses the subcommand and its flags and runs it: unused, big and all take the run lock (a held lock ends the
+// run successfully), sweep stale temps and run their duty; place and hosted-dir write their result to out.
 //
-// Example: err := run(ctx, []string{"all", "-dry-run"}).
+// Example: err := run(ctx, []string{"all", "-dry-run"}, os.Stdout).
 func run(
 	ctx context.Context,
 	args []string,
-) (_err error) {
+	out io.Writer,
+) error {
 	if len(args) < 1 {
 		return UsageError{Problem: missingSubcommandProblem}
 	}
@@ -162,17 +190,108 @@ func run(
 		return err
 	}
 	fset := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	agentDir := fset.String("agent-dir", filepath.Join(home, agentDirInHome), "omp agent dir holding sessions/ and blobs/")
-	backup := fset.String("backup", filepath.Join(home, backupRootInHome), "backup root mirroring the agent dir")
-	dryRun := fset.Bool("dry-run", false, "log planned actions and change nothing")
-	minAge := fset.Duration("min-age", defaultMinAge, "unused, all: minimum time since a group's newest modification")
-	if err := fset.Parse(args[1:]); err != nil {
+	roots := storeFlags{
+		AgentDir: fset.String("agent-dir", filepath.Join(home, agentDirInHome), "omp agent dir holding sessions/ and blobs/"),
+		Backup:   fset.String("backup", filepath.Join(home, backupRootInHome), "backup root mirroring the agent dir"),
+	}
+	switch cmd {
+	case subcommandPlace:
+		f := placeFlags{
+			Path:     fset.String("path", "", "the stopped hosted journal to bound"),
+			Omp:      fset.String("omp", ompBinary, "the omp build the verifier resumes with (the launcher's stock binary)"),
+			LockWait: fset.Duration("lock-wait", defaultPlaceLockWait, "how long to wait for a running archive run"),
+		}
+		if err := parseFlags(fset, args[1:]); err != nil {
+			return err
+		}
+		return runPlace(ctx, roots, f, out)
+	case subcommandHostedDir:
+		cwd := fset.String("cwd", "", "the project dir omp runs in")
+		if err := parseFlags(fset, args[1:]); err != nil {
+			return err
+		}
+		store, err := NewStore(*roots.AgentDir, *roots.Backup)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, store.HostedProjectDir(*cwd))
+		return err
+	default:
+		dryRun := fset.Bool("dry-run", false, "log planned actions and change nothing")
+		minAge := fset.Duration("min-age", defaultMinAge, "unused, all: minimum time since a group's newest modification")
+		if err := parseFlags(fset, args[1:]); err != nil {
+			return err
+		}
+		return runArchiveDuty(ctx, cmd, roots, *dryRun, *minAge)
+	}
+}
+
+// storeFlags are the root flags every subcommand takes.
+//
+// Example: NewStore(*f.AgentDir, *f.Backup).
+type storeFlags struct {
+	AgentDir *string
+	Backup   *string
+}
+
+// placeFlags are the flags of `place`.
+//
+// Example: *f.Path is the journal to bound.
+type placeFlags struct {
+	Path     *string
+	Omp      *string
+	LockWait *time.Duration
+}
+
+// parseFlags parses args into fset and refuses positional arguments.
+//
+// Example: if err := parseFlags(fset, args[1:]); err != nil { return err }.
+func parseFlags(
+	fset *flag.FlagSet,
+	args []string,
+) error {
+	if err := fset.Parse(args); err != nil {
 		return UsageError{Problem: flagsProblem, Err: err}
 	}
 	if fset.NArg() > 0 {
 		return UsageError{Problem: extraArgumentsProblem, Args: fset.Args()}
 	}
+	return nil
+}
 
+// newArchiver builds the production Archiver over store, with omp the binary for lease queries and resumes.
+//
+// Example: a := newArchiver(store, "omp", false, defaultMinAge).
+func newArchiver(
+	store Store,
+	omp string,
+	dryRun bool,
+	minAge time.Duration,
+) Archiver {
+	now := time.Now()
+	return Archiver{
+		Store:    store,
+		Live:     LiveCheck{Leases: OmpLeaseQuery{Binary: omp}},
+		Mover:    Mover{FS: osFileSystem{}, RunTime: now, Scratch: store.Scratch()},
+		Verifier: OmpResumeVerifier{Binary: omp, Scratch: store.Scratch()},
+		MinAge:   minAge,
+		BigLimit: bigLimit,
+		Now:      now,
+		DryRun:   dryRun,
+	}
+}
+
+// runArchiveDuty takes the run lock and runs unused, big or all; a held lock ends the run successfully, since the
+// next timer run repeats the duty.
+//
+// Example: err := runArchiveDuty(ctx, subcommandAll, roots, false, defaultMinAge).
+func runArchiveDuty(
+	ctx context.Context,
+	cmd subcommand,
+	roots storeFlags,
+	dryRun bool,
+	minAge time.Duration,
+) (_err error) {
 	lock, err := AcquireRunLock(os.Getenv("XDG_RUNTIME_DIR"))
 	switch {
 	case err == nil:
@@ -184,22 +303,63 @@ func run(
 	}
 	defer closeJoin(&_err, lock)
 
-	store, err := NewStore(*agentDir, *backup)
+	store, err := NewStore(*roots.AgentDir, *roots.Backup)
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	a := Archiver{
-		Store:    store,
-		Live:     LiveCheck{Leases: OmpLeaseQuery{Binary: ompBinary}},
-		Mover:    Mover{FS: osFileSystem{}, RunTime: now, Scratch: store.Scratch()},
-		Verifier: OmpResumeVerifier{Binary: ompBinary, Scratch: store.Scratch()},
-		MinAge:   *minAge,
-		BigLimit: bigLimit,
-		Now:      now,
-		DryRun:   *dryRun,
+	return newArchiver(store, ompBinary, dryRun, minAge).Run(ctx, cmd)
+}
+
+// runPlace waits a bounded time for the run lock (contention is a failure: the launcher waits on this result),
+// places the journal and writes its PlaceResult as one JSON line to out; an outcome other than placed is a
+// PlaceOutcomeError after the line is written.
+//
+// Example: err := runPlace(ctx, roots, f, os.Stdout).
+func runPlace(
+	ctx context.Context,
+	roots storeFlags,
+	f placeFlags,
+	out io.Writer,
+) (_err error) {
+	lock, err := AcquireRunLockWait(ctx, os.Getenv("XDG_RUNTIME_DIR"), *f.LockWait)
+	if err != nil {
+		return err
 	}
-	return a.Run(ctx, cmd)
+	defer closeJoin(&_err, lock)
+
+	store, err := NewStore(*roots.AgentDir, *roots.Backup)
+	if err != nil {
+		return err
+	}
+	res, err := newArchiver(store, *f.Omp, false, defaultMinAge).Place(ctx, *f.Path)
+	if err != nil {
+		return err
+	}
+	line, err := json.Marshal(res)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(out, string(line)); err != nil {
+		return err
+	}
+	if res.Outcome != placePlaced {
+		return PlaceOutcomeError{Outcome: res.Outcome}
+	}
+	return nil
+}
+
+// PlaceOutcomeError is a placement that ended without placing; main exits with the outcome's ExitCode.
+//
+// Example: PlaceOutcomeError{Outcome: placeConflict}.
+type PlaceOutcomeError struct {
+	Outcome PlaceOutcome
+}
+
+// Error names the outcome.
+//
+// Example: "placement ended: conflict".
+func (e PlaceOutcomeError) Error() string {
+	return "placement ended: " + placeOutcomeNames[e.Outcome]
 }
 
 // Run sweeps stale own temps (non-dry runs only) and runs the subcommand's duty; sweep errors join the duty's and
@@ -249,7 +409,7 @@ const (
 	//
 	// Example: UsageError{Problem: missingSubcommandProblem}.
 	missingSubcommandProblem UsageProblem = iota
-	// unknownSubcommandProblem is subcommand Name, which is not unused, big or all.
+	// unknownSubcommandProblem is subcommand Name, which names no subcommand.
 	//
 	// Example: UsageError{Problem: unknownSubcommandProblem, Name: "gc"}.
 	unknownSubcommandProblem
@@ -276,13 +436,13 @@ type UsageError struct {
 
 // Error names the problem and the input.
 //
-// Example: `unknown subcommand "gc", want unused, big or all`.
+// Example: `unknown subcommand "gc", want unused, big, all, place or hosted-dir`.
 func (e UsageError) Error() string {
 	switch e.Problem {
 	case missingSubcommandProblem:
-		return "usage: session-archive {unused|big|all} [flags]"
+		return "usage: session-archive {unused|big|all|place|hosted-dir} [flags]"
 	case unknownSubcommandProblem:
-		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big or all"
+		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big, all, place or hosted-dir"
 	case extraArgumentsProblem:
 		return "unexpected arguments [" + strings.Join(e.Args, " ") + "]"
 	case flagsProblem:

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -38,7 +39,7 @@ func compactBytes(t *testing.T, lines []string) ([]byte, error) {
 		return nil, err
 	}
 	var out bytes.Buffer
-	err = plan.Write(bytes.NewReader(src), &out)
+	err = plan.Write(bytes.NewReader(src), &out, compactLimit)
 	return out.Bytes(), err
 }
 
@@ -87,4 +88,62 @@ func TestCompactionRefusals(t *testing.T) {
 	// The same journal without the defect compacts, so each refusal is caused by its defect.
 	_, err := compactBytes(t, journal)
 	require.NoError(t, err)
+}
+
+// activation is a session_activation record written at second sec.
+func activation(id string, parent string, sec int) string {
+	return fmt.Sprintf(`{"type":"custom","customType":"session_activation","id":%q,"parentId":%q,"timestamp":"2026-12-06T12:00:%02d.000Z"}`,
+		id, parent, sec)
+}
+
+// reactivation is a subagent_reactivation record naming agent.
+func reactivation(id string, parent string, agent string) string {
+	return fmt.Sprintf(`{"type":"custom","customType":"subagent_reactivation","id":%q,"parentId":%q,"data":%q}`, id, parent, agent)
+}
+
+func TestCompactionKeepsActivationWindow(t *testing.T) {
+	t.Parallel()
+	lines := []string{
+		journal[0],
+		journal[1],
+		activation("a1", "", 1),
+		reactivation("r0", "a1", "Old"),
+		activation("a2", "r0", 2),
+		reactivation("r1", "a2", "Alpha"),
+		reactivation("r2", "r1", "Beta"),
+		activation("a3", "r2", 3),
+		`{"type":"message","id":"g","parentId":"a3","message":{"role":"user","content":"kept"}}`,
+		`{"type":"compaction","id":"i","parentId":"g","summary":"s2","firstKeptEntryId":"g"}`,
+	}
+	lines[2] = strings.Replace(lines[2], `"parentId":""`, `"parentId":null`, 1)
+
+	got, err := compactBytes(t, lines)
+	require.NoError(t, err)
+
+	out := string(got)
+	for _, id := range []string{`"id":"a2"`, `"id":"a3"`, `"data":"Alpha"`, `"data":"Beta"`} {
+		assert.Contains(t, out, id, "the activation interval a restart reads survives")
+	}
+	assert.NotContains(t, out, `"id":"a1"`, "activations older than the interval are dropped")
+	assert.NotContains(t, out, `"data":"Old"`, "reactivations before the interval are dropped")
+}
+
+// TestCompactionKeepsEvalWitness reproduces the wingout rejection: omp's resume adds an eval-state reminder when any
+// message on the branch shows eval, so a candidate that dropped the only eval exchange resumed with one message fewer.
+func TestCompactionKeepsEvalWitness(t *testing.T) {
+	t.Parallel()
+	evalCall := `{"type":"message","id":"e1","parentId":"d","message":{"role":"assistant","content":[{"type":"toolCall","name":"eval"}]}}`
+	otherCall := `{"type":"message","id":"e2","parentId":"e1","message":{"role":"assistant","content":[{"type":"toolCall","name":"read"}]}}`
+	tailEval := `{"type":"message","id":"z","parentId":"k","message":{"role":"toolResult","toolName":"eval","content":[]}}`
+	withEvalBefore := append(append(append([]string(nil), journal[:6]...), evalCall, otherCall), journal[6:]...)
+	withEvalBefore[8] = strings.Replace(withEvalBefore[8], `"parentId":"d"`, `"parentId":"e2"`, 1)
+
+	got, err := compactBytes(t, withEvalBefore)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"id":"e1"`, "the only eval exchange survives as the branch's witness")
+	assert.NotContains(t, string(got), `"id":"e2"`, "other pre-start messages are still dropped")
+
+	got, err = compactBytes(t, append(append([]string(nil), withEvalBefore...), tailEval))
+	require.NoError(t, err)
+	assert.NotContains(t, string(got), `"id":"e1"`, "a tail that shows eval needs no witness")
 }

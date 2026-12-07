@@ -44,6 +44,12 @@ const (
 	// Example: "~/.omp/agent/sessions".
 	sessionsDirName = "sessions"
 
+	// hostedSessionsDirName is the session store of omp generations that omp-hosted runs (each project's private
+	// --session-dir lies below it), mirrored in the backup root under the same name.
+	//
+	// Example: "~/.omp/agent/hosted-sessions/--home-u-proj--/<stem>.jsonl".
+	hostedSessionsDirName = "hosted-sessions"
+
 	// blobsDirName is omp's content-addressed blob store inside the agent dir, mirrored in the backup root.
 	//
 	// Example: "~/.omp/agent/blobs/<sha256>.png".
@@ -86,6 +92,8 @@ type Store struct {
 	AgentDir string
 	// Sessions is the resolved sessions root, so its paths match /proc fd links.
 	Sessions string
+	// Hosted is the resolved hosted sessions root (hostedSessionsDirName); it may not exist yet.
+	Hosted string
 	// Blobs is the resolved blob store; it is resolved from AgentDir, never from Sessions, which may be a symlink
 	// onto another filesystem.
 	Blobs string
@@ -93,8 +101,39 @@ type Store struct {
 	Backup string
 }
 
-// NewStore resolves agentDir's sessions root and blob store (following symlinks) and the backup root, and refuses a
-// backup root that contains, or lies in, the agent dir, the sessions root or the blob store.
+// sessionRoot is one session store the archiver keeps bounded: its resolved directory, laid out as omp's sessions
+// root (<dir>/<project>/<stem>.jsonl), and the name of its mirror below the backup root.
+//
+// Example: sessionRoot{Dir: s.Hosted, Namespace: hostedSessionsDirName}.
+type sessionRoot struct {
+	Dir       string
+	Namespace string
+}
+
+// roots returns every session store of s: omp's sessions root, then the hosted sessions root.
+//
+// Example: for _, r := range s.roots() { filepath.WalkDir(r.Dir, visit) }.
+func (s Store) roots() []sessionRoot {
+	return []sessionRoot{
+		{Dir: s.Sessions, Namespace: sessionsDirName},
+		{Dir: s.Hosted, Namespace: hostedSessionsDirName},
+	}
+}
+
+// rootOf returns the session root path lies strictly below, or false when it lies below none.
+//
+// Example: r, ok := s.rootOf(s.Hosted + "/p/x.jsonl"); r.Namespace is hostedSessionsDirName.
+func (s Store) rootOf(path string) (sessionRoot, bool) {
+	for _, r := range s.roots() {
+		if path != r.Dir && pathWithin(path, r.Dir) {
+			return r, true
+		}
+	}
+	return sessionRoot{}, false
+}
+
+// NewStore resolves agentDir's sessions root, hosted sessions root and blob store (following symlinks) and the
+// backup root, and refuses a backup root that contains, or lies in, any of them or the agent dir.
 //
 // Example: s, err := NewStore(filepath.Join(home, ".omp/agent"), filepath.Join(home, "tmp/backup/omp-agent")).
 func NewStore(
@@ -109,46 +148,63 @@ func NewStore(
 	if s.Sessions, err = resolveExisting(filepath.Join(agentDir, sessionsDirName)); err != nil {
 		return Store{}, RootError{Root: rootSessions, Err: err}
 	}
+	if s.Hosted, err = resolveMaybeMissing(filepath.Join(agentDir, hostedSessionsDirName)); err != nil {
+		return Store{}, RootError{Root: rootHosted, Err: err}
+	}
 	if s.Blobs, err = resolveMaybeMissing(filepath.Join(agentDir, blobsDirName)); err != nil {
 		return Store{}, RootError{Root: rootBlobs, Err: err}
 	}
 	if s.Backup, err = resolveMaybeMissing(backup); err != nil {
 		return Store{}, RootError{Root: rootBackup, Path: backup, Err: err}
 	}
-	for _, dir := range []string{s.AgentDir, s.Sessions, s.Blobs} {
+	for _, dir := range []string{s.AgentDir, s.Sessions, s.Hosted, s.Blobs} {
 		if pathWithin(s.Backup, dir) || pathWithin(dir, s.Backup) {
 			return Store{}, RootOverlapError{Backup: s.Backup, Dir: dir}
 		}
 	}
-	same, err := sameFilesystem(s.Sessions, s.Backup)
-	if err != nil {
-		return Store{}, err
-	}
-	if !same {
-		return Store{}, RootFilesystemError{Backup: s.Backup, Sessions: s.Sessions}
+	for _, dir := range []string{s.Sessions, s.Hosted} {
+		same, err := sameFilesystem(dir, s.Backup)
+		if err != nil {
+			return Store{}, err
+		}
+		if !same {
+			return Store{}, RootFilesystemError{Backup: s.Backup, Sessions: dir}
+		}
 	}
 	return s, nil
 }
 
-// sameFilesystem reports whether path and maybeMissing (judged by its longest existing prefix) share a device.
+// sameFilesystem reports whether a and b, each judged by its longest existing prefix (a root that does not exist
+// yet is created inside it), share a device.
 //
 // Example: same, err := sameFilesystem(s.Sessions, s.Backup).
 func sameFilesystem(
-	path string,
-	maybeMissing string,
+	a string,
+	b string,
 ) (bool, error) {
-	a, err := deviceOf(path)
+	devA, err := prefixDevice(a)
 	if err != nil {
 		return false, err
 	}
-	for cur := maybeMissing; ; cur = filepath.Dir(cur) {
-		b, err := deviceOf(cur)
+	devB, err := prefixDevice(b)
+	if err != nil {
+		return false, err
+	}
+	return devA == devB, nil
+}
+
+// prefixDevice returns the st_dev of path's longest existing prefix.
+//
+// Example: dev, err := prefixDevice("/mnt/nvme0n1/home/u/tmp/backup/omp-agent") before the backup root exists.
+func prefixDevice(path string) (uint64, error) {
+	for cur := path; ; cur = filepath.Dir(cur) {
+		dev, err := deviceOf(cur)
 		switch {
 		case err == nil:
-			return a == b, nil
+			return dev, nil
 		case errors.Is(err, fs.ErrNotExist) && cur != filepath.Dir(cur):
 		default:
-			return false, err
+			return 0, err
 		}
 	}
 }
@@ -208,14 +264,16 @@ func pathWithin(
 	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
-// SessionBackupPath returns the mirror path under <backup>/sessions for path, which must lie below s.Sessions.
+// SessionBackupPath returns the mirror path of path under <backup>/<namespace of its session root>; path must lie
+// below a session root.
 //
 // Example: s.SessionBackupPath(s.Sessions + "/p/x.jsonl") is s.Backup + "/sessions/p/x.jsonl".
 func (s Store) SessionBackupPath(path string) (string, error) {
-	if path == s.Sessions || !pathWithin(path, s.Sessions) {
+	r, ok := s.rootOf(path)
+	if !ok {
 		return "", NotBelowSessionsError{Path: path, Sessions: s.Sessions}
 	}
-	return filepath.Join(s.Backup, sessionsDirName, strings.TrimPrefix(path, s.Sessions+string(filepath.Separator))), nil
+	return filepath.Join(s.Backup, r.Namespace, strings.TrimPrefix(path, r.Dir+string(filepath.Separator))), nil
 }
 
 // BlobBackupPath returns the backup path of blob-store name name.
@@ -315,49 +373,46 @@ type Group struct {
 	Members []string
 }
 
-// ListGroups returns every group under s.Sessions, sorted by project then name. Top-level non-directories in the
-// sessions root are ignored.
+// ListGroups returns every group under each session root, sorted by root, then project, then name. Top-level
+// non-directories in a root are ignored; a hosted root that does not exist yet holds no groups.
 //
 // Example: groups, err := s.ListGroups().
 func (s Store) ListGroups() ([]Group, error) {
-	projects, err := os.ReadDir(s.Sessions)
-	if err != nil {
-		return nil, err
-	}
 	var groups []Group
 	var errs []error
-	for _, project := range projects {
-		if !project.IsDir() {
+	for _, r := range s.roots() {
+		projects, err := os.ReadDir(r.Dir)
+		switch {
+		case err == nil:
+		case r.Dir == s.Hosted && errors.Is(err, fs.ErrNotExist):
 			continue
-		}
-		projectGroups, err := listProjectGroups(filepath.Join(s.Sessions, project.Name()), nil)
-		if err != nil {
+		default:
 			errs = append(errs, err)
 			continue
 		}
-		groups = append(groups, projectGroups...)
+		for _, project := range projects {
+			if !project.IsDir() {
+				continue
+			}
+			projectGroups, err := listProjectGroups(filepath.Join(r.Dir, project.Name()), nil)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			groups = append(groups, projectGroups...)
+		}
 	}
 	return groups, errors.Join(errs...)
 }
 
-// GroupOf returns the group holding path, a file anywhere below a project dir of s.Sessions.
+// GroupOf returns the group holding path, a file anywhere below a project dir of a session root.
 //
 // Example: g, err := s.GroupOf(s.Sessions + "/p/x/Worker.jsonl") returns session x of project p.
 func (s Store) GroupOf(path string) (Group, error) {
-	rel, err := filepath.Rel(s.Sessions, path)
-	if err != nil {
-		return Group{}, err
-	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	if len(parts) < 2 || parts[0] == ".." {
+	key, ok := s.groupKeyOf(path)
+	if !ok {
 		return Group{}, NotInProjectError{Path: path, Sessions: s.Sessions}
 	}
-	project := filepath.Join(s.Sessions, parts[0])
-	info, err := os.Lstat(filepath.Join(project, parts[1]))
-	if err != nil {
-		return Group{}, err
-	}
-	key, _ := groupMember(project, parts[1], info.IsDir())
 	return s.RelistGroup(key)
 }
 
@@ -718,6 +773,10 @@ const (
 	//
 	// Example: RootError{Root: rootBackup, Path: "/b", Err: err}.
 	rootBackup
+	// rootHosted is the hosted sessions root inside the agent dir.
+	//
+	// Example: RootError{Root: rootHosted, Err: err}.
+	rootHosted
 )
 
 // String names the root as messages show it.
@@ -729,6 +788,8 @@ func (k RootKind) String() string {
 		return "agent dir"
 	case rootSessions:
 		return "sessions root"
+	case rootHosted:
+		return "hosted sessions root"
 	case rootBlobs:
 		return "blob store"
 	case rootBackup:
