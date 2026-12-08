@@ -29,6 +29,12 @@ Supervisor-only ECI lifecycle. Load the shared coordinator runtime before this m
 - Route tracked repository contributions and session-local records under [ECI Supervisor repository-edit routing](../../../eci-binding-contract.md#eci-supervisor-repository-edit-routing).
 - Apply [ECI fast path](fast-path.md) at task launch and throughout shared-tree coordination, evidence rerouting, review, and closure.
 
+### Design notice
+
+For each settled Step 2 selection, send a labeled, one-page design summary via `matrix_send` for information only. Name the project, Job and winning option; cite the full selection record. State the settled choices with binding corrections applied: component, interface and contract boundaries; ownership and lane or role responsibilities; what's in and out of scope; and all other cross-boundary decisions. Skip repair-only iterations.
+
+Send only to the recipient established by their own statement in this session. If unknown, record the notice as unsent, include the same summary in the next ordinary reply, and send the pending notice if they identify themselves in this session. Report failed, partial or uncertain sends in the next ordinary reply; Matrix acceptance does not prove receipt. Do not seek approval or wait for delivery.
+
 ## Native goal lifecycle
 
 The Supervisor owns native goal calls; Workers and shell hooks do not create or complete goals. Native goals provide continuation. Do not create an ECI boolean marker, rename one as active state, or add a shell goal adapter. Keep ordinary session coordination records for ownership, scope, review, and teardown.
