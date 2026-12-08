@@ -311,7 +311,7 @@ func (a Archiver) archiveGroup(
 }
 
 // stageVerified copies e's file to dst and verifies the copy: the source is still e's checked file afterwards
-// (stillChecked, the identity adopt's backup copy also requires), and dst read back hashes like the bytes copied.
+// (stillChecked), and dst read back hashes like the bytes copied.
 //
 // Example: err := stageVerified(e, "/b/.session-archive-tmp/restart-1/unit/x.jsonl").
 func stageVerified(

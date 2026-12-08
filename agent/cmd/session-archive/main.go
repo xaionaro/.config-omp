@@ -14,10 +14,8 @@
 //	            0 placed, 3 not compactable (original kept), 4 conflict, 1 failure (its line says whether the
 //	            original was already replaced)
 //	hosted-dir  print the private session dir omp-hosted gives omp for project dir -cwd
-//	adopt       move one stopped stock session (-path, its main transcript in ~/.omp/agent/sessions; -cwd, its
-//	            project dir as pwd prints it) with its whole group into the hosted store, after hard-linking every file into the
-//	            backup; prints the hosted journal for `omp-hosted run --resume`
-//	restart     archive one stopped stock session (-path, -cwd as for adopt) as a verified complete group under
+//	restart     archive one stopped stock session (-path, its main transcript in ~/.omp/agent/sessions; -cwd, its
+//	            project dir as pwd prints it) as a verified complete group under
 //	            <backup>/restarts, then publish a fresh hosted session linked to that archive and seeded with the
 //	            reviewed handoff (-handoff, or its latest /handoff compaction); the original is left in place, and
 //	            prints the `omp-hosted run --resume` command for the successor
@@ -157,10 +155,6 @@ const (
 	//
 	// Example: session-archive hosted-dir -cwd /home/u/proj.
 	subcommandHostedDir
-	// subcommandAdopt moves one stopped stock session into the hosted store.
-	//
-	// Example: session-archive adopt -path ~/.omp/agent/sessions/--p--/x.jsonl -cwd /home/u/p.
-	subcommandAdopt
 	// subcommandRestart archives one stopped stock session and publishes a fresh hosted successor seeded with its
 	// handoff, leaving the original in place.
 	//
@@ -183,8 +177,6 @@ func parseSubcommand(name string) (subcommand, error) {
 		return subcommandPlace, nil
 	case "hosted-dir":
 		return subcommandHostedDir, nil
-	case "adopt":
-		return subcommandAdopt, nil
 	case "restart":
 		return subcommandRestart, nil
 	default:
@@ -262,18 +254,6 @@ func run(
 		}
 		_, err = fmt.Fprintln(out, store.HostedProjectDir(*cwd))
 		return err
-	case subcommandAdopt:
-		path := fset.String("path", "", "the stopped stock session's main transcript")
-		cwd := fset.String("cwd", "", "the project dir as `pwd` prints it where omp-hosted will run (must resolve to the header cwd)")
-		dryRun := fset.Bool("dry-run", false, "check and print the hosted path; change nothing")
-		lockWait := fset.Duration("lock-wait", defaultPlaceLockWait, "how long to wait for a running archive run")
-		if err := parseFlags(fset, args[1:]); err != nil {
-			return err
-		}
-		if *path == "" || *cwd == "" {
-			return UsageError{Problem: missingFlagProblem, Name: "path and -cwd"}
-		}
-		return runAdopt(ctx, roots, *path, *cwd, *dryRun, *lockWait, out)
 	case subcommandRestart:
 		req := RestartRequest{}
 		fset.StringVar(&req.Path, "path", "", "the stopped stock session's main transcript")
@@ -556,13 +536,13 @@ type UsageError struct {
 
 // Error names the problem and the input.
 //
-// Example: `unknown subcommand "gc", want unused, big, all, place, hosted-dir, adopt or restart`.
+// Example: `unknown subcommand "gc", want unused, big, all, place, hosted-dir or restart`.
 func (e UsageError) Error() string {
 	switch e.Problem {
 	case missingSubcommandProblem:
-		return "usage: session-archive {unused|big|all|place|hosted-dir|adopt|restart} [flags]"
+		return "usage: session-archive {unused|big|all|place|hosted-dir|restart} [flags]"
 	case unknownSubcommandProblem:
-		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big, all, place, hosted-dir, adopt or restart"
+		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big, all, place, hosted-dir or restart"
 	case extraArgumentsProblem:
 		return "unexpected arguments [" + strings.Join(e.Args, " ") + "]"
 	case missingFlagProblem:

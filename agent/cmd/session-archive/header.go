@@ -56,7 +56,7 @@ type cwdHeader struct {
 // checkedCwd returns the session header cwd of e's file, opened only while it is e's checked version (openEntry):
 // within the first headerLines lines, each bounded by headerMaxPrefix, a first line is skipped only when it is
 // stock's title slot (isTitleSlotLine), and the next must be a session header with a cwd. Read errors propagate.
-// Adopt and Restart share it.
+// Restart reads the cwd through it.
 //
 // Example: cwd, err := checkedCwd(mainEntry).
 func checkedCwd(e groupEntry) (_ string, _err error) {

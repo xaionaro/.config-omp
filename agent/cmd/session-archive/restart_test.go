@@ -140,7 +140,7 @@ func treeContents(
 
 // request returns the restart of the fixture's main transcript with stock.
 func (f *restartFixture) request(stock string) RestartRequest {
-	return RestartRequest{Path: f.main, Cwd: adoptCwd, HandoffFile: f.handoff, Stock: stock}
+	return RestartRequest{Path: f.main, Cwd: restartCwd, HandoffFile: f.handoff, Stock: stock}
 }
 
 // assertOriginalIntact checks the stopped group is byte-for-byte what it was.
@@ -152,7 +152,7 @@ func (f *restartFixture) assertOriginalIntact(t *testing.T) {
 // hostedJournals lists the hosted project dir's entries.
 func (f *restartFixture) hostedJournals(t *testing.T, a Archiver) []string {
 	t.Helper()
-	return tree(t, a.Store.HostedProjectDir(adoptCwd))
+	return tree(t, a.Store.HostedProjectDir(restartCwd))
 }
 
 // restartsTree lists the restart archive namespace.
@@ -229,7 +229,7 @@ func TestRestartPublishesArchiveAndLinkedSuccessor(t *testing.T) {
 	assert.False(t, os.SameFile(ai, oi), "an independent copy")
 	assert.NoDirExists(t, filepath.Join(f.e.Backup, sessionsDirName), "nothing written to the sessions mirror")
 
-	project := a.Store.HostedProjectDir(adoptCwd)
+	project := a.Store.HostedProjectDir(restartCwd)
 	assert.Equal(t, filepath.Join(project, restartSuccessorName), res.Successor)
 	assert.Equal(t, []string{".", restartSuccessorName}, f.hostedJournals(t, a), "only the journal, no stage dotfile")
 	assert.True(t, journalIn(t, res.Successor, project), "omp-hosted accepts the successor for --resume")
@@ -461,7 +461,7 @@ func TestRestartNeverReplacesAnExistingHostedJournal(t *testing.T) {
 	t.Parallel()
 	f := newRestartFixture(t, "")
 	a := f.e.archiver(t, fakeLeases{}, nil, false)
-	occupied := filepath.Join(a.Store.HostedProjectDir(adoptCwd), restartSuccessorName)
+	occupied := filepath.Join(a.Store.HostedProjectDir(restartCwd), restartSuccessorName)
 	require.NoError(t, os.MkdirAll(filepath.Dir(occupied), 0o700))
 	require.NoError(t, os.WriteFile(occupied, []byte("hosted"), 0o600))
 
@@ -529,7 +529,7 @@ func TestRestartRefusesASymlinkedHostedBucket(t *testing.T) {
 	a := f.e.archiver(t, fakeLeases{}, nil, false)
 	external := filepath.Join(filepath.Dir(f.e.Backup), "external")
 	require.NoError(t, os.MkdirAll(external, 0o700))
-	bucket := a.Store.HostedProjectDir(adoptCwd)
+	bucket := a.Store.HostedProjectDir(restartCwd)
 	require.NoError(t, os.MkdirAll(filepath.Dir(bucket), 0o700))
 	require.NoError(t, os.Symlink(external, bucket))
 
@@ -641,7 +641,7 @@ func TestRestartReportsCommittedPlacementsWhoseSyncFails(t *testing.T) {
 			placed: func(res RestartResult) string { return filepath.Dir(res.Archive) },
 		},
 		"successor": {
-			under:  func(_ *restartFixture, a Archiver) string { return a.Store.HostedProjectDir(adoptCwd) },
+			under:  func(_ *restartFixture, a Archiver) string { return a.Store.HostedProjectDir(restartCwd) },
 			placed: func(res RestartResult) string { return res.Successor },
 		},
 	}
@@ -921,7 +921,7 @@ func TestRestartRetriesACorrectedBlobSourceAndNeedsTheBareName(t *testing.T) {
 // numericParentHeader is a valid session header whose optional parentSession is not a string.
 const numericParentHeader = titleSlot + "\n" + `{"type":"session","version":3,"id":"X","cwd":"/x","parentSession":123}` + "\n"
 
-func TestRestartAndAdoptAcceptANonStringParentSession(t *testing.T) {
+func TestRestartAcceptsANonStringParentSession(t *testing.T) {
 	t.Parallel()
 	t.Run("restart", func(t *testing.T) {
 		t.Parallel()
@@ -934,23 +934,13 @@ func TestRestartAndAdoptAcceptANonStringParentSession(t *testing.T) {
 
 		require.NoError(t, err)
 	})
-	t.Run("adopt", func(t *testing.T) {
-		t.Parallel()
-		e := newEnv(t)
-		e.group(t, "x", old, "")
-		e.write(t, "p/x.jsonl", numericParentHeader, old)
-
-		_, err := e.archiver(t, fakeLeases{}, nil, false).Adopt(e.ctx(), filepath.Join(e.Sessions, "p", "x.jsonl"), adoptCwd)
-
-		require.NoError(t, err)
-	})
 }
 
 func TestRestartSkipsProvenOrdinaryHostedRecords(t *testing.T) {
 	t.Parallel()
 	f := newRestartFixture(t, "")
 	a := f.e.archiver(t, fakeLeases{}, nil, false)
-	project := a.Store.HostedProjectDir(adoptCwd)
+	project := a.Store.HostedProjectDir(restartCwd)
 	require.NoError(t, os.MkdirAll(project, 0o700))
 	big := `{"type":"custom","data":"` + strings.Repeat("y", 1<<20+10) + `"}` + "\n"
 	require.NoError(t, os.WriteFile(filepath.Join(project, "notes.jsonl"), []byte(big), 0o600))
@@ -965,7 +955,7 @@ func TestRestartRefusesWhenAHostedJournalCannotBeRead(t *testing.T) {
 	t.Parallel()
 	f := newRestartFixture(t, "")
 	a := f.e.archiver(t, fakeLeases{}, nil, false)
-	project := a.Store.HostedProjectDir(adoptCwd)
+	project := a.Store.HostedProjectDir(restartCwd)
 	require.NoError(t, os.MkdirAll(project, 0o700))
 	locked := filepath.Join(project, "locked.jsonl")
 	require.NoError(t, os.WriteFile(locked, []byte(header("L")), 0o000))
@@ -980,7 +970,7 @@ func TestRestartRefusesWhenAHostedJournalCannotBeRead(t *testing.T) {
 // numericCwdHeader is a session header whose cwd is not a string: a decode failure, not a wrong entry type.
 const numericCwdHeader = titleSlot + "\n" + `{"type":"session","id":"01b00000-0000-7000-8000-000000000009","cwd":123}` + "\n"
 
-func TestRestartAndAdoptKeepTheHeaderDecodeCause(t *testing.T) {
+func TestRestartKeepsTheHeaderDecodeCause(t *testing.T) {
 	t.Parallel()
 	t.Run("restart", func(t *testing.T) {
 		t.Parallel()
@@ -994,16 +984,18 @@ func TestRestartAndAdoptKeepTheHeaderDecodeCause(t *testing.T) {
 		require.ErrorAs(t, err, &typeErr, "the decode cause is kept")
 		assert.Equal(t, "cwd", typeErr.Field)
 	})
-	t.Run("adopt", func(t *testing.T) {
-		t.Parallel()
-		e := newEnv(t)
-		e.group(t, "x", old, "")
-		e.write(t, "p/x.jsonl", numericCwdHeader, old)
-
-		_, err := e.archiver(t, fakeLeases{}, nil, false).Adopt(e.ctx(), filepath.Join(e.Sessions, "p", "x.jsonl"), adoptCwd)
-
-		var typeErr *json.UnmarshalTypeError
-		require.ErrorAs(t, err, &typeErr, "the decode cause is kept")
-		assert.Equal(t, "cwd", typeErr.Field)
-	})
 }
+
+// journalIn mirrors omp-hosted's acceptance of a --resume journal: canonical, regular, inside the hosted dir.
+func journalIn(t *testing.T, path string, dir string) bool {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	require.NoError(t, err)
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && resolved == path && info.Mode().IsRegular() && filepath.Dir(rel) == "."
+}
+
+// restartCwd is the fixture project dir, the header cwd of every fixture journal.
+const restartCwd = "/x"

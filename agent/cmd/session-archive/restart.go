@@ -368,3 +368,29 @@ func mainTranscript(
 func versionWitness(v fileVersion) string {
 	return fmt.Sprintf("%d:%d:%d:%d", v.Dev, v.Ino, v.Size, v.ModTime().UnixNano())
 }
+
+// hostedDirPerm is the mode of a hosted project dir restart creates, matching omp-hosted's private session dir.
+//
+// Example: canonicalDir(root, hostedDirPerm, true, "hosted-sessions", "--p--").
+const hostedDirPerm = 0o700
+
+// sameDir reports whether a and b name the same directory after resolving symlinks (falling back to cleaned text
+// for a path that does not resolve).
+//
+// Example: sameDir("/home/u/p", "/mnt/nvme0n1/home/u/p") is true when /home is a symlink there.
+func sameDir(
+	a string,
+	b string,
+) bool {
+	return resolvedOrClean(a) == resolvedOrClean(b)
+}
+
+// resolvedOrClean returns path with symlinks resolved, or cleaned when it does not resolve.
+//
+// Example: resolvedOrClean("/home/u/p").
+func resolvedOrClean(path string) string {
+	if r, err := filepath.EvalSymlinks(path); err == nil {
+		return r
+	}
+	return filepath.Clean(path)
+}

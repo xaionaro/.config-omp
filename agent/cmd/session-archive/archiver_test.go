@@ -679,7 +679,7 @@ func TestUsageNamesEverySubcommand(t *testing.T) {
 		assert.Equal(t, tc.problem, ue.Problem, name)
 		line, isUsage := usageLine(err)
 		assert.True(t, isUsage, name)
-		for _, sub := range []string{"unused", "big", "all", "place", "hosted-dir", "adopt", "restart"} {
+		for _, sub := range []string{"unused", "big", "all", "place", "hosted-dir", "restart"} {
 			assert.Contains(t, line, sub, name)
 		}
 	}
