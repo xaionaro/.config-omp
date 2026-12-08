@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -915,4 +916,63 @@ func TestRestartRetriesACorrectedBlobSourceAndNeedsTheBareName(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(f.e.Backup, blobsDirName, h))
 	require.NoError(t, err)
 	assert.Equal(t, "image A", string(got))
+}
+
+// numericParentHeader is a valid session header whose optional parentSession is not a string.
+const numericParentHeader = titleSlot + "\n" + `{"type":"session","version":3,"id":"X","cwd":"/x","parentSession":123}` + "\n"
+
+func TestRestartAndAdoptAcceptANonStringParentSession(t *testing.T) {
+	t.Parallel()
+	t.Run("restart", func(t *testing.T) {
+		t.Parallel()
+		f := newRestartFixture(t, "")
+		f.e.write(t, "p/x.jsonl", numericParentHeader, old)
+		f.before = f.snapshot(t)
+		a := f.e.archiver(t, fakeLeases{}, nil, false)
+
+		_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+		require.NoError(t, err)
+	})
+	t.Run("adopt", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		e.group(t, "x", old, "")
+		e.write(t, "p/x.jsonl", numericParentHeader, old)
+
+		_, err := e.archiver(t, fakeLeases{}, nil, false).Adopt(e.ctx(), filepath.Join(e.Sessions, "p", "x.jsonl"), adoptCwd)
+
+		require.NoError(t, err)
+	})
+}
+
+func TestRestartSkipsProvenOrdinaryHostedRecords(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	project := a.Store.HostedProjectDir(adoptCwd)
+	require.NoError(t, os.MkdirAll(project, 0o700))
+	big := `{"type":"custom","data":"` + strings.Repeat("y", 1<<20+10) + `"}` + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(project, "notes.jsonl"), []byte(big), 0o600))
+
+	res, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+	require.NoError(t, err, "an unrelated large record is not a successor and not uncertainty")
+	assert.FileExists(t, res.Successor)
+}
+
+func TestRestartRefusesWhenAHostedJournalCannotBeRead(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	project := a.Store.HostedProjectDir(adoptCwd)
+	require.NoError(t, os.MkdirAll(project, 0o700))
+	locked := filepath.Join(project, "locked.jsonl")
+	require.NoError(t, os.WriteFile(locked, []byte(header("L")), 0o000))
+
+	_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+	require.ErrorIs(t, err, fs.ErrPermission, "an unreadable journal could be the successor: never assumed absent")
+	assert.NoFileExists(t, filepath.Join(f.rec, "calls"), "no seed")
+	assert.Equal(t, []string{".", "locked.jsonl"}, f.hostedJournals(t, a), "no successor")
 }

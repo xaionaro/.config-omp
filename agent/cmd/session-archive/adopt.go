@@ -80,12 +80,12 @@ func (a Archiver) Adopt(
 	if !ok {
 		return "", AdoptError{Path: path, Reason: "no session header"}
 	}
-	header, err := entryHeader(mainEntry)
+	headerCwd, err := checkedCwd(mainEntry)
 	if err != nil {
 		return "", err
 	}
-	if !sameDir(header.Cwd, cwd) {
-		return "", AdoptError{Path: path, Reason: Reason("session cwd " + header.Cwd + " is not " + cwd)}
+	if !sameDir(headerCwd, cwd) {
+		return "", AdoptError{Path: path, Reason: Reason("session cwd " + headerCwd + " is not " + cwd)}
 	}
 	// The hosted dir is keyed by cwd as given, the same text omp-hosted passes to hosted-dir (Go's os.Getwd prefers
 	// $PWD, which may spell a symlinked path differently from the resolved cwd stock recorded in the header).

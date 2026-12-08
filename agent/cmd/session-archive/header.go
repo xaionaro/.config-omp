@@ -11,54 +11,70 @@ import (
 const (
 	// headerLines is how many leading journal lines hold the session header: an optional title slot, then the header.
 	//
-	// Example: readSessionHeader reads at most headerLines lines.
+	// Example: checkedCwd reads at most headerLines lines.
 	headerLines = 2
 )
 
-// sessionHeader is the part of a session header entry callers read.
+// HeaderCwdError is a journal whose checked version has no session header with a cwd where one must be: its first
+// line (after a title slot) is not a session header, or that header has no cwd.
 //
-// Example: {"type":"session","id":"01b0…","cwd":"/p","parentSession":"/b/x.jsonl","forkTrigger":"linked"}.
-type sessionHeader struct {
-	Type          EntryType `json:"type"`
-	ID            SessionID `json:"id"`
-	Cwd           string    `json:"cwd"`
-	ParentSession string    `json:"parentSession"`
-	ForkTrigger   string    `json:"forkTrigger"`
+// Example: HeaderCwdError{Path: "/s/p/x.jsonl", Problem: "first entry is not a session header"}.
+type HeaderCwdError struct {
+	Path    string
+	Problem string
 }
 
-// errNoSessionHeader is a journal whose logical first entry is not a session header.
+// Error names the journal and the problem.
 //
-// Example: errors.Is(err, errNoSessionHeader).
-var errNoSessionHeader = errors.New("no session header")
+// Example: "/s/p/x.jsonl: first entry is not a session header".
+func (e HeaderCwdError) Error() string {
+	return e.Path + ": " + e.Problem
+}
 
-// readSessionHeader reads the session header from r, the start of a journal the caller opened as its checked
-// version: a first line is skipped only when it is stock's title slot (isTitleSlotLine), and the next line must be the
-// session header. Each line is bounded by headerMaxPrefix; read errors propagate.
+// cwdHeader is the only part of a session header checkedCwd validates; other fields (parentSession, for one) are
+// lineage, read elsewhere and never a reason to reject the cwd.
 //
-// Example: h, err := readSessionHeader(f).
-func readSessionHeader(r io.Reader) (sessionHeader, error) {
-	br := bufio.NewReaderSize(r, headerMaxPrefix)
+// Example: {"type":"session","cwd":"/home/u/p"}.
+type cwdHeader struct {
+	Type EntryType `json:"type"`
+	Cwd  string    `json:"cwd"`
+}
+
+// checkedCwd returns the session header cwd of e's file, opened only while it is e's checked version (openEntry):
+// within the first headerLines lines, each bounded by headerMaxPrefix, a first line is skipped only when it is
+// stock's title slot (isTitleSlotLine), and the next must be a session header with a cwd. Read errors propagate.
+// Adopt and Restart share it.
+//
+// Example: cwd, err := checkedCwd(mainEntry).
+func checkedCwd(e groupEntry) (_ string, _err error) {
+	f, err := openEntry(e)
+	if err != nil {
+		return "", err
+	}
+	defer closeJoin(&_err, f)
+	r := bufio.NewReaderSize(f, headerMaxPrefix)
 	for n := range headerLines {
-		line, err := br.ReadSlice('\n')
-		if err != nil && !(errors.Is(err, io.EOF) && len(line) > 0) {
-			if errors.Is(err, io.EOF) {
-				return sessionHeader{}, errNoSessionHeader
-			}
-			return sessionHeader{}, err
+		line, err := r.ReadSlice('\n')
+		switch {
+		case err == nil, errors.Is(err, io.EOF) && len(line) > 0:
+		case errors.Is(err, io.EOF):
+			return "", HeaderCwdError{Path: e.Path, Problem: "no session header"}
+		default:
+			return "", err
 		}
 		if n == 0 && isTitleSlotLine(line) {
 			continue
 		}
-		var h sessionHeader
-		if err := json.Unmarshal(line, &h); err != nil {
-			return sessionHeader{}, errors.Join(errNoSessionHeader, err)
+		var h cwdHeader
+		if json.Unmarshal(line, &h) != nil || h.Type != entrySession {
+			return "", HeaderCwdError{Path: e.Path, Problem: "first entry is not a session header"}
 		}
-		if h.Type != entrySession {
-			return sessionHeader{}, errNoSessionHeader
+		if h.Cwd == "" {
+			return "", HeaderCwdError{Path: e.Path, Problem: "session header has no cwd"}
 		}
-		return h, nil
+		return h.Cwd, nil
 	}
-	return sessionHeader{}, errNoSessionHeader
+	return "", HeaderCwdError{Path: e.Path, Problem: "no session header"}
 }
 
 // isTitleSlotLine reports whether line is a title slot by isTitleSlot (stock's parseTitleSlotObject predicate); an
@@ -72,17 +88,4 @@ func isTitleSlotLine(line []byte) bool {
 	}
 	slot, err := isTitleSlot(v)
 	return slot && err == nil
-}
-
-// entryHeader reads the session header of e's file, opened only while it is e's checked version, so the header and
-// every decision on that version describe the same journal.
-//
-// Example: h, err := entryHeader(mainEntry).
-func entryHeader(e groupEntry) (_ sessionHeader, _err error) {
-	f, err := openEntry(e)
-	if err != nil {
-		return sessionHeader{}, err
-	}
-	defer closeJoin(&_err, f)
-	return readSessionHeader(f)
 }

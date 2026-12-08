@@ -315,7 +315,8 @@ func (e RestartedError) Error() string {
 }
 
 // refuseRestarted refuses when cwd's hosted dir already holds a journal whose session header names archive as its
-// parentSession.
+// parentSession. Each journal is classified as the Store classifies ancestry vertices (classifyVertex): a
+// proven non-transcript is skipped, a vanished one too, and any read error or uncertainty refuses.
 //
 // Example: err := a.refuseRestarted("/home/u/p", archive).
 func (a Archiver) refuseRestarted(
@@ -335,31 +336,23 @@ func (a Archiver) refuseRestarted(
 			continue
 		}
 		path := filepath.Join(project, n.Name())
-		parent, err := headerParent(path)
-		if err != nil {
+		class, err := classifyVertex(path)
+		switch {
+		case err == nil:
+		case isVanishedOpen(err):
+			continue
+		default:
 			return err
 		}
-		if parent == archive {
+		h, ok := class.Transcript()
+		if !ok {
+			continue
+		}
+		if parent, ok := h.Parent.Path(); ok && parent == archive {
 			return RestartedError{Archive: archive, Successor: path}
 		}
 	}
 	return nil
-}
-
-// headerParent returns the parentSession of path's session header ("" when it has none); read errors propagate.
-//
-// Example: parent, err := headerParent("/h/--p--/y.jsonl").
-func headerParent(path string) (_ string, _err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer closeJoin(&_err, f)
-	h, err := readSessionHeader(f)
-	if errors.Is(err, errNoSessionHeader) {
-		return "", nil
-	}
-	return h.ParentSession, err
 }
 
 // HostedDirError is a hosted project dir that is not a canonical real directory: a symlinked bucket could make the

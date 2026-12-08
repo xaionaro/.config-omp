@@ -183,19 +183,11 @@ func sameGroupBytes(
 		}
 		want[rel] = e
 	}
-	var got []string
-	// The walk lists every path below unit relative to it.
-	err := filepath.WalkDir(unit, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || path == unit {
-			return err
-		}
-		rel, err := filepath.Rel(unit, path)
-		got = append(got, rel)
-		return err
-	})
-	if err != nil {
+	walk := relPathCollector{root: unit}
+	if err := filepath.WalkDir(unit, walk.visit); err != nil {
 		return err
 	}
+	got := walk.rels
 	if len(got) != len(want) {
 		return ArchiveMismatchError{Unit: unit, Rel: "(member set)"}
 	}
@@ -367,26 +359,17 @@ func (e BlobVerifyError) Error() string {
 
 // preserveBlobsVerified makes the backup hold, under every blob-store name, the exact bytes of every blob the
 // regular files under dir reference, inside the checked backup custody (canonicalDir <backup>/blobs). A hash whose
-// bare name (the one stock reads) the blob store does not hold, a blob-store copy whose bytes do not hash to its name (checked before any backup name
-// is made), or a backup name that is not a regular file with those bytes is a BlobVerifyError. It never overwrites
-// an existing backup name.
+// bare name (the one stock reads) the blob store does not hold, a blob-store copy whose bytes do not hash to its
+// name (checked before any backup name is made), or a backup name that is not a regular file with those bytes is a
+// BlobVerifyError. It never overwrites an existing backup name.
 //
 // Example: err := a.preserveBlobsVerified(staged).
 func (a Archiver) preserveBlobsVerified(dir string) error {
-	var files []groupEntry
-	// collect lists every regular file under dir with its version for blobRefs.
-	collect := func(path string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return err
-		}
-		v, err := statVersion(path)
-		files = append(files, groupEntry{Path: path, Version: v})
+	var walk regularFileCollector
+	if err := filepath.WalkDir(dir, walk.visit); err != nil {
 		return err
 	}
-	if err := filepath.WalkDir(dir, collect); err != nil {
-		return err
-	}
-	refs, err := blobRefs(files)
+	refs, err := blobRefs(walk.files)
 	if err != nil || len(refs) == 0 {
 		return err
 	}
@@ -420,7 +403,9 @@ func (a Archiver) preserveBlobName(
 ) error {
 	src := filepath.Join(a.Store.Blobs, name)
 	dst := a.Store.BlobBackupPath(name)
-	if _, err := os.Lstat(dst); errors.Is(err, fs.ErrNotExist) {
+	_, err := os.Lstat(dst)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		got, err := noFollowSHA256(src)
 		if err != nil {
 			return errors.Join(err, BlobVerifyError{Hash: h, Problem: "blob store copy " + src + " unreadable"})
@@ -431,6 +416,8 @@ func (a Archiver) preserveBlobName(
 		if err := a.Mover.PreserveBlob(src, dst); err != nil {
 			return BlobError{Step: preservingBlobStep, Name: name, Err: err}
 		}
+	case err != nil:
+		return err
 	}
 	got, err := noFollowSHA256(dst)
 	if err != nil {
@@ -442,36 +429,61 @@ func (a Archiver) preserveBlobName(
 	return nil
 }
 
-// NotRegularError is a path that is not a regular file where one is required.
-//
-// Example: NotRegularError{Path: "/b/blobs/h", Mode: fs.ModeNamedPipe}.
-type NotRegularError struct {
-	Path string
-	Mode fs.FileMode
-}
-
-// Error names the path and its type.
-//
-// Example: "/b/blobs/h is not a regular file (p---------)".
-func (e NotRegularError) Error() string {
-	return e.Path + " is not a regular file (" + e.Mode.String() + ")"
-}
-
-// noFollowSHA256 hashes path, refusing a symlink (O_NOFOLLOW) or any non-regular file (checked on the open file).
+// noFollowSHA256 hashes path, opened by openRegular: a final symlink (O_NOFOLLOW) or any non-regular file is refused.
 //
 // Example: sum, err := noFollowSHA256("/b/blobs/h").
 func noFollowSHA256(path string) (_ BlobHash, _err error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, _, err := openRegular(path)
 	if err != nil {
 		return "", err
 	}
 	defer closeJoin(&_err, f)
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", NotRegularError{Path: path, Mode: info.Mode()}
-	}
 	return readerSHA256(f)
+}
+
+// relPathCollector gathers, as a filepath.WalkDir callback, every path below root relative to root.
+//
+// Example: w := relPathCollector{root: unit}; err := filepath.WalkDir(unit, w.visit); w.rels.
+type relPathCollector struct {
+	root string
+	rels []string
+}
+
+// visit records path relative to the root (not the root itself); a walk error stops the walk.
+//
+// Example: filepath.WalkDir(unit, w.visit).
+func (w *relPathCollector) visit(
+	path string,
+	_ fs.DirEntry,
+	err error,
+) error {
+	if err != nil || path == w.root {
+		return err
+	}
+	rel, err := filepath.Rel(w.root, path)
+	w.rels = append(w.rels, rel)
+	return err
+}
+
+// regularFileCollector gathers, as a filepath.WalkDir callback, every regular file with its version for blobRefs.
+//
+// Example: var w regularFileCollector; err := filepath.WalkDir(dir, w.visit); refs, err := blobRefs(w.files).
+type regularFileCollector struct {
+	files []groupEntry
+}
+
+// visit records a regular file and its version; a walk or stat error stops the walk.
+//
+// Example: filepath.WalkDir(staged, w.visit).
+func (w *regularFileCollector) visit(
+	path string,
+	d fs.DirEntry,
+	err error,
+) error {
+	if err != nil || !d.Type().IsRegular() {
+		return err
+	}
+	v, err := statVersion(path)
+	w.files = append(w.files, groupEntry{Path: path, Version: v})
+	return err
 }

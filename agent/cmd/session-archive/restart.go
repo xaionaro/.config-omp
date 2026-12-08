@@ -246,11 +246,10 @@ func (a Archiver) Restart(
 	if !ok {
 		return RestartResult{}, RestartError{Path: path, Step: restartStepGuard, Reason: "no session header"}
 	}
-	header, err := entryHeader(mainEntry)
+	headerCwd, err := checkedCwd(mainEntry)
 	if err != nil {
 		return RestartResult{}, RestartError{Path: path, Step: restartStepGuard, Reason: "no session header", Err: err}
 	}
-	headerCwd := header.Cwd
 	if !sameDir(headerCwd, req.Cwd) {
 		return RestartResult{}, RestartError{Path: path, Step: restartStepGuard,
 			Reason: Reason("session cwd " + headerCwd + " is not " + req.Cwd)}
