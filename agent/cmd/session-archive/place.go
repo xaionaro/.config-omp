@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
+	"omp.local/archivepolicy"
 
 	"omp.local/unmetrecord"
 )
@@ -134,7 +135,7 @@ type PlaceResult struct {
 	Refusal Refusal `json:"refusal,omitempty"`
 	// Blocker, on a conflict that found the journal in use only, says what holds it: the journal's own session, a
 	// session continuing it, or a lease omp could not attribute. Reason stays the display text.
-	Blocker Blocker `json:"blocker,omitempty"`
+	Blocker archivepolicy.Blocker `json:"blocker,omitempty"`
 }
 
 // Refusal is why a not-compactable placement kept the original: a closed set, written as its wire name; the zero
@@ -219,7 +220,7 @@ func (a Archiver) Place(
 	if err != nil {
 		// An operational failure is never a placed, refused or conflicting receipt; Published, Backup and Result
 		// still say what was observed.
-		res.Outcome, res.Unchanged, res.Refusal, res.Blocker = placeFailed, false, refusalNone, BlockerNone
+		res.Outcome, res.Unchanged, res.Refusal, res.Blocker = placeFailed, false, refusalNone, archivepolicy.BlockerNone
 	}
 	return res, err
 }

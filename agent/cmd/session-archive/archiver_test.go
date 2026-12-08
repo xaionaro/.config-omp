@@ -27,6 +27,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"omp.local/archivepolicy"
 	"omp.local/unmetrecord"
 )
 
@@ -754,6 +755,31 @@ func TestGateVerdict(t *testing.T) {
 	rejection, err = OmpResumeVerifier{Binary: filepath.Join(dir, "missing"), Scratch: scratch}.Verify(context.Background(), orig, orig)
 	require.Error(t, err, "omp that cannot start is the tool's own error")
 	assert.Empty(t, rejection)
+	t.Run("EPIPE P8 another write error takes the immediate path", func(t *testing.T) {
+		read := false
+		_, err := sendAndRead(failingWriter{err: io.ErrShortWrite}, readRecorder{read: &read})
+		require.ErrorIs(t, err, io.ErrShortWrite, "the same operational write cause")
+		assert.False(t, read, "no fallback read")
+	})
+}
+
+// failingWriter fails every write with err.
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+// readRecorder records whether anything read from it.
+type readRecorder struct {
+	read *bool
+}
+
+func (r readRecorder) Read([]byte) (int, error) {
+	*r.read = true
+	return 0, io.EOF
 }
 
 func TestAnExistingRootOnAnotherFilesystemIsReportedAndNotMoved(t *testing.T) {
@@ -1834,51 +1860,100 @@ func TestAllKeepsAncestorOfEscapedOverCapHeader(t *testing.T) {
 	assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "o/notes.txt"), "work without ancestry still moves")
 }
 
+// recordingLeases answers like fakeLeases and records every queried id list.
+type recordingLeases struct {
+	fakeLeases
+	queries *[][]SessionID
+}
+
+func (r recordingLeases) Query(ctx context.Context, ids []SessionID) (LeaseReport, error) {
+	*r.queries = append(*r.queries, slices.Clone(ids))
+	return r.fakeLeases.Query(ctx, ids)
+}
+
 func TestScopeLiveAttribution(t *testing.T) {
 	t.Parallel()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	open := filepath.Join(dir, "r.jsonl")
-	require.NoError(t, os.WriteFile(open, []byte(header("R")), 0o600))
-	f, err := os.Open(open)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = f.Close() })
-	idle := filepath.Join(dir, "idle.jsonl")
-	descendant := liveScope{IDs: []SessionID{"D"}, Paths: []string{filepath.Join(dir, "d.jsonl")}}
+	// Real descriptors at resolved paths: this process holds openT and openD open.
+	openT, openD := filepath.Join(dir, "t.jsonl"), filepath.Join(dir, "d.jsonl")
+	for _, p := range []string{openT, openD} {
+		require.NoError(t, os.WriteFile(p, []byte(header("X")), 0o600))
+		f, err := os.Open(p)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = f.Close() })
+	}
+	idleT, idleD := filepath.Join(dir, "idle-t.jsonl"), filepath.Join(dir, "idle-d.jsonl")
+	held := func(ids ...SessionID) map[SessionID]bool {
+		m := map[SessionID]bool{}
+		for _, id := range ids {
+			m[id] = true
+		}
+		return m
+	}
 	for name, tc := range map[string]struct {
 		leases fakeLeases
 		target liveScope
-		want   Liveness
+		desc   liveScope
+		want   archivepolicy.Blocker
+		// cites is the path or session the display reason must be about; empty for no blocker.
+		cites string
 	}{
-		"target open, descendant held": {
-			fakeLeases{Held: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{open}},
-			Liveness{BlockerTarget, Reason(fmt.Sprintf("live: %q is open", open))},
-		},
-		"target open, descendant unknown": {
-			fakeLeases{Unknown: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{open}},
-			Liveness{BlockerTarget, Reason(fmt.Sprintf("live: %q is open", open))},
-		},
-		"descendant held only": {
-			fakeLeases{Held: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{idle}},
-			Liveness{BlockerDescendant, reasonAncestor + "live: lease held [D] unknown []"},
-		},
-		"descendant unknown only": {
-			fakeLeases{Unknown: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{idle}},
-			Liveness{BlockerUnknown, reasonAncestor + "live: lease held [] unknown [D]"},
-		},
-		"target unknown only": {
-			fakeLeases{Unknown: map[SessionID]bool{"R": true}}, liveScope{IDs: []SessionID{"R"}, Paths: []string{idle}},
-			Liveness{BlockerUnknown, "live: lease held [] unknown [R]"},
-		},
-		"same id on both sides is the target's": {
-			fakeLeases{Held: map[SessionID]bool{"D": true}}, liveScope{IDs: []SessionID{"D"}, Paths: []string{idle}},
-			Liveness{BlockerTarget, "live: lease held [D] unknown []"},
-		},
+		"L0 held T": {fakeLeases{Held: held("T")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, "T"},
+		"L1 held D, unknown T, no open FD": {fakeLeases{Held: held("D"), Unknown: held("T")},
+			liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}}, liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}},
+			archivepolicy.BlockerDescendant, "D"},
+		"L2 unknown T, open T": {fakeLeases{Unknown: held("T")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{openT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, openT},
+		"L3 unknown D, open D": {fakeLeases{Unknown: held("D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{openD}}, archivepolicy.BlockerDescendant, openD},
+		"L4 held D, unknown T, open T": {fakeLeases{Held: held("D"), Unknown: held("T")},
+			liveScope{IDs: []SessionID{"T"}, Paths: []string{openT}}, liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}},
+			archivepolicy.BlockerTarget, openT},
+		"L5 held D only": {fakeLeases{Held: held("D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerDescendant, "D"},
+		"L6a unknown T only": {fakeLeases{Unknown: held("T")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerUnknown, "T"},
+		"L6b unknown D only": {fakeLeases{Unknown: held("D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerUnknown, "D"},
+		"L7 open T only": {fakeLeases{}, liveScope{IDs: []SessionID{"T"}, Paths: []string{openT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, openT},
+		"L8 unknown D, open T": {fakeLeases{Unknown: held("D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{openT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, openT},
+		"L9 no lease or open FD": {fakeLeases{}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerNone, ""},
+		"LV1 no candidate paths, held D, unknown T": {fakeLeases{Held: held("D"), Unknown: held("T")},
+			liveScope{IDs: []SessionID{"T"}}, liveScope{IDs: []SessionID{"D"}}, archivepolicy.BlockerDescendant, "D"},
+		"LV2 both held": {fakeLeases{Held: held("T", "D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, "T"},
+		"LV3 held T, unknown D": {fakeLeases{Held: held("T"), Unknown: held("D")},
+			liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}}, liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}},
+			archivepolicy.BlockerTarget, "T"},
+		"LV4 same id on both sides, held": {fakeLeases{Held: held("T")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
+			liveScope{IDs: []SessionID{"T"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, "T"},
 	} {
-		live, err := LiveCheck{Leases: tc.leases}.ScopeLive(context.Background(), tc.target, descendant)
-		require.NoError(t, err, name)
-		assert.Equal(t, tc.want, live, name)
+		t.Run(name, func(t *testing.T) {
+			var queries [][]SessionID
+			live, err := LiveCheck{Leases: recordingLeases{tc.leases, &queries}}.ScopeLive(context.Background(), tc.target, tc.desc)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, live.Blocker, "the classification")
+			if tc.cites == "" {
+				assert.Empty(t, live.Reason)
+			} else {
+				assert.Contains(t, string(live.Reason), tc.cites, "the reason is about the selected side's fact")
+			}
+			require.Len(t, queries, 1, "one lease query for the union")
+			assert.Len(t, queries[0], len(slices.Compact(slices.Sorted(slices.Values(append(tc.target.IDs, tc.desc.IDs...))))),
+				"each id queried once")
+		})
 	}
+	t.Run("LV5 a lease query failure is a liveness error", func(t *testing.T) {
+		live, err := LiveCheck{Leases: fakeLeases{Fail: true}}.ScopeLive(context.Background(),
+			liveScope{IDs: []SessionID{"T"}, Paths: []string{openT}}, liveScope{})
+		require.ErrorAs(t, err, &LivenessError{})
+		assert.Equal(t, archivepolicy.BlockerNone, live.Blocker, "no clear or classified result")
+	})
 }
 
 // triggeredLeases answers only for the requested ids, and marks Target held when Trigger is among them: a target

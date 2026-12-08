@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
+	"omp.local/archivepolicy"
 
 	"omp.local/stockbuild"
 )
@@ -179,84 +180,46 @@ type liveScope struct {
 	Paths []string
 }
 
-// Blocker is what a liveness check found in use: a closed set, written as its wire name in a placement receipt;
-// the zero Blocker is none.
+// Liveness is a liveness check's answer: what is in use (the shared archivepolicy class a placement receipt
+// carries), and the display reason saying why.
 //
-// Example: BlockerDescendant.
-type Blocker uint8
-
-const (
-	// BlockerNone is nothing found in use.
-	//
-	// Example: a clear check.
-	BlockerNone Blocker = iota
-	// BlockerTarget is the checked group itself held: its session's lease, or one of its paths open.
-	//
-	// Example: `live: "/s/p/x.jsonl" is open`.
-	BlockerTarget
-	// BlockerDescendant is a session that continues the group through parentSession held, its lease or a path of it
-	// open; the group's own files may be open nowhere.
-	//
-	// Example: `ancestor of a live session: live: "/s/p/child.jsonl" is open`.
-	BlockerDescendant
-	// BlockerUnknown is a lease omp could not attribute: no holder is known, but none is ruled out.
-	//
-	// Example: "live: lease held [] unknown [S]".
-	BlockerUnknown
-)
-
-// blockerNames are the blockers' wire names.
-//
-// Example: blockerNames[BlockerUnknown] is "unknown".
-var blockerNames = map[Blocker]string{BlockerNone: "", BlockerTarget: "target", BlockerDescendant: "descendant",
-	BlockerUnknown: "unknown"}
-
-// MarshalText writes b's wire name; a blocker outside the set is an UnknownValueError.
-//
-// Example: json.Marshal(BlockerTarget) is `"target"`.
-func (b Blocker) MarshalText() ([]byte, error) {
-	name, ok := blockerNames[b]
-	if !ok {
-		return nil, UnknownValueError{Kind: blockerEnum, Value: int(b)}
-	}
-	return []byte(name), nil
-}
-
-// Liveness is a liveness check's answer: what is in use, and the display reason saying why.
-//
-// Example: Liveness{Blocker: BlockerTarget, Reason: `live: "/s/p/x.jsonl" is open`}.
+// Example: Liveness{Blocker: archivepolicy.BlockerTarget, Reason: `live: "/s/p/x.jsonl" is open`}.
 type Liveness struct {
-	Blocker Blocker
+	Blocker archivepolicy.Blocker
 	Reason  Reason
 }
 
-// leaseBlocker classifies a busy lease report: a held id of the side checked is a hold of that side, ids omp could
-// not attribute are unknown.
+// leaseLiveness classifies a lease report alone, by precedence: a confirmed target hold, else a confirmed
+// descendant hold, else an id omp could not attribute (either side), else none. Each reason names the side it
+// stands for; only a descendant's reads "ancestor of a live session: ...".
 //
-// Example: leaseBlocker(report, isTarget, true) is BlockerTarget when the target's lease is held.
-func leaseBlocker(
+// Example: live := leaseLiveness(report, isTarget).
+func leaseLiveness(
 	report LeaseReport,
 	isTarget map[SessionID]bool,
-	target bool,
-) Blocker {
-	for _, id := range report.Held {
-		if isTarget[id] == target {
-			if target {
-				return BlockerTarget
-			}
-			return BlockerDescendant
-		}
+) Liveness {
+	switch {
+	case anyTarget(report.Held, isTarget):
+		return Liveness{Blocker: archivepolicy.BlockerTarget, Reason: leaseReason(report)}
+	case len(report.Held) > 0:
+		return Liveness{Blocker: archivepolicy.BlockerDescendant, Reason: reasonAncestor + leaseReason(report)}
+	case anyTarget(report.Unknown, isTarget):
+		return Liveness{Blocker: archivepolicy.BlockerUnknown, Reason: leaseReason(report)}
+	case len(report.Unknown) > 0:
+		return Liveness{Blocker: archivepolicy.BlockerUnknown, Reason: reasonAncestor + leaseReason(report)}
+	default:
+		return Liveness{}
 	}
-	return BlockerUnknown
 }
 
 // ScopeLive returns what of target, or a descendant session that reaches it through parentSession, is in use, and
-// why, or no blocker when neither is: any of their session IDs is lease-held or unknown to omp, or any of their
-// paths is open in any process. Every ID is attributed to one side (target wins for an ID on both) and the union is
-// queried once, sorted; at most one procfs scan follows, only when the lease alone does not decide. The order is:
-// lease error, target lease, target open path, descendant-only lease, descendant open path, clear; only a
-// descendant-only blocker reads "ancestor of a live session: ...". A failure to determine liveness is a
-// LivenessError.
+// why, or no blocker when neither is. Every ID is attributed to one side (target wins for an ID on both) and the
+// union is queried once, sorted; a failed query is a LivenessError, never a clear result. A confirmed target lease
+// decides outright. Otherwise at most one procfs scan follows, and only when it could improve the attribution (a
+// target path, or a descendant path while no descendant hold is confirmed). The class is chosen by precedence,
+// Target > Descendant > Unknown > None, with the selected side's fact as the reason: an open target path beats
+// any lease; a confirmed descendant lease beats an open descendant path, which beats an unattributed lease. A scan
+// failure beside a lease veto is logged and the veto kept; without one it is the error.
 //
 // Example: live, err := c.ScopeLive(ctx, target, descendants).
 func (c LiveCheck) ScopeLive(
@@ -278,31 +241,31 @@ func (c LiveCheck) ScopeLive(
 			return Liveness{}, err
 		}
 	}
-	leaseBusy := report.Busy()
-	if leaseBusy && (anyTarget(report.Held, isTarget) || anyTarget(report.Unknown, isTarget)) {
-		return Liveness{Blocker: leaseBlocker(report, isTarget, true), Reason: leaseReason(report)}, nil
-	}
-	descendantLease := Liveness{Blocker: leaseBlocker(report, isTarget, false), Reason: reasonAncestor + leaseReason(report)}
-	if len(target.Paths)+len(descendants.Paths) == 0 {
-		if leaseBusy {
-			return descendantLease, nil
-		}
-		return Liveness{}, nil
+	lease := leaseLiveness(report, isTarget)
+	scanTarget := len(target.Paths) > 0
+	scanDescendants := len(descendants.Paths) > 0 && lease.Blocker != archivepolicy.BlockerDescendant
+	if lease.Blocker == archivepolicy.BlockerTarget || (!scanTarget && !scanDescendants) {
+		return lease, nil
 	}
 	open, err := openPaths()
-	if err != nil {
+	switch {
+	case err == nil:
+	case lease.Blocker != archivepolicy.BlockerNone:
+		logger.Warnf(ctx, "liveness scan failed; keeping the lease veto %q: %v", lease.Reason, err)
+		return lease, nil
+	default:
 		return Liveness{}, err
 	}
 	if p, busy := firstOpen(target.Paths, open); busy {
-		return Liveness{Blocker: BlockerTarget, Reason: openReason(p)}, nil
+		return Liveness{Blocker: archivepolicy.BlockerTarget, Reason: openReason(p)}, nil
 	}
-	if leaseBusy {
-		return descendantLease, nil
+	if lease.Blocker == archivepolicy.BlockerDescendant {
+		return lease, nil
 	}
 	if p, busy := firstOpen(descendants.Paths, open); busy {
-		return Liveness{Blocker: BlockerDescendant, Reason: reasonAncestor + openReason(p)}, nil
+		return Liveness{Blocker: archivepolicy.BlockerDescendant, Reason: reasonAncestor + openReason(p)}, nil
 	}
-	return Liveness{}, nil
+	return lease, nil
 }
 
 // leaseReason is the Reason for a busy lease report.
@@ -358,7 +321,7 @@ func (c LiveCheck) FileLive(path string) (Liveness, error) {
 		return Liveness{}, err
 	}
 	if _, busy := open[path]; busy {
-		return Liveness{Blocker: BlockerTarget, Reason: openReason(path)}, nil
+		return Liveness{Blocker: archivepolicy.BlockerTarget, Reason: openReason(path)}, nil
 	}
 	return Liveness{}, nil
 }

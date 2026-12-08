@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"omp.local/archivepolicy"
 	"omp.local/stockbuild"
 )
 
@@ -402,7 +403,7 @@ func TestPlaceFinalGuardHoldIsTyped(t *testing.T) {
 	require.NoError(t, placeErr)
 	require.Equal(t, 2, queries, "the hold appeared at the final guard")
 	assert.Equal(t, placeConflict, res.Outcome)
-	assert.Equal(t, BlockerTarget, res.Blocker, "a hold found by the final guard is typed too")
+	assert.Equal(t, archivepolicy.BlockerTarget, res.Blocker, "a hold found by the final guard is typed too")
 	assert.Equal(t, openReason(path), res.Reason, "the reason text is unchanged")
 	assert.False(t, res.Unchanged)
 	assert.Equal(t, sum, fileSum(t, path))

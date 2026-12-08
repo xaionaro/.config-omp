@@ -191,7 +191,8 @@ func newF1RigWith(
 		"*goal.continuationModes*) echo '{\"key\":\"goal.continuationModes\",\"value\":[\"interactive\",\"rpc\"]}'; exit 0;;\n"+
 		"*extensionHandlers.modeControl*) echo '{\"key\":\"extensionHandlers.modeControl\",\"value\":true}'; exit 0;;\n"+
 		"esac\necho \"$*\" >> "+d+"/launches\ntrap 'echo $$ >> "+d+"/successor-terms; exit 0' TERM\n"+
-		"while :; do sleep 0.05; done\n")
+		"while :; do if [ -f "+d+"/hold-succ ] && [ -z \"$h\" ]; then exec 3>>\"$(cat "+d+"/hold-succ)\"; h=1; "+
+		"echo $$ >> "+d+"/held-succ; fi; sleep 0.05; done\n")
 	r.m.Host.Stock = stock
 	f.marker = filepath.Join(d, "placed")
 	require.NoError(t, os.WriteFile(filepath.Join(d, "modes"), []byte(strings.Join(modes, "\n")+"\n"), 0o600))

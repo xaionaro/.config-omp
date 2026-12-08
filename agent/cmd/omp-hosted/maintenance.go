@@ -15,6 +15,7 @@ import (
 
 	"github.com/facebookincubator/go-belt/tool/logger"
 	"github.com/fsnotify/fsnotify"
+	"omp.local/archivepolicy"
 	"omp.local/stockbuild"
 	"omp.local/unmetrecord"
 )
@@ -177,69 +178,10 @@ type PlaceReport struct {
 	// Refusal says why a completed refusal kept the original; set only on not_compactable.
 	Refusal Refusal `json:"refusal"`
 	// Blocker says what the archiver's liveness check found holding the journal; set only on a conflict for that.
-	Blocker PlaceBlocker `json:"blocker"`
+	Blocker archivepolicy.Blocker `json:"blocker"`
 	// Known says the body claims the outcome the exit status reports: without that it is no receipt, though what it
 	// observed (a backup, a publication) is still shown.
 	Known bool `json:"-"`
-}
-
-// PlaceBlocker is what a placement's liveness check found in use, as session-archive names it: a closed set; the
-// zero PlaceBlocker is none.
-//
-// Example: BlockerDescendant.
-type PlaceBlocker uint8
-
-const (
-	// BlockerNone is no liveness blocker: a clear check, or a conflict for another reason.
-	//
-	// Example: {"outcome":"conflict","reason":"not the stopped session"}.
-	BlockerNone PlaceBlocker = iota
-	// BlockerTarget is the journal's own session held: its lease, or its files open.
-	//
-	// Example: {"blocker":"target"}.
-	BlockerTarget
-	// BlockerDescendant is a session continuing the journal (parentSession) held; the journal itself may be open
-	// nowhere.
-	//
-	// Example: {"blocker":"descendant"}.
-	BlockerDescendant
-	// BlockerUnknown is a lease omp could not attribute: no holder is known, none is ruled out.
-	//
-	// Example: {"blocker":"unknown"}.
-	BlockerUnknown
-)
-
-// blockerNames are the blockers' wire names, as session-archive names them.
-//
-// Example: blockerNames[BlockerDescendant] is "descendant".
-var blockerNames = map[PlaceBlocker]string{BlockerNone: "", BlockerTarget: "target", BlockerDescendant: "descendant",
-	BlockerUnknown: "unknown"}
-
-// UnmarshalText reads a blocker's wire name; any other is a BlockerTextError.
-//
-// Example: json.Unmarshal([]byte(`"target"`), &b) sets BlockerTarget.
-func (b *PlaceBlocker) UnmarshalText(text []byte) error {
-	for blocker, name := range blockerNames {
-		if name == string(text) {
-			*b = blocker
-			return nil
-		}
-	}
-	return BlockerTextError{Text: string(text)}
-}
-
-// BlockerTextError is a receipt blocker outside the closed set.
-//
-// Example: BlockerTextError{Text: "bogus"}.
-type BlockerTextError struct {
-	Text string
-}
-
-// Error quotes the text.
-//
-// Example: `unknown placement blocker "bogus"`.
-func (e BlockerTextError) Error() string {
-	return "unknown placement blocker " + strconv.Quote(e.Text)
 }
 
 // ParsePlaceResult reads a placement's outcome from its exit status and stdout: the status decides the outcome,
@@ -346,6 +288,9 @@ type session struct {
 	decidedSize int64
 	// askedSize is the journal size when the pending status request was sent; its answer's leaf was read later.
 	askedSize int64
+	// unbound marks an oversized file at the journal path that is not the bound writer's: it only asks for a fresh
+	// sample, which can bind it.
+	unbound bool
 	// seqDeadline is when the pending status request s.seq is given up.
 	seqDeadline time.Time
 	// stock is the pinned executable the current generation was started from; the mode-control query of an
@@ -487,12 +432,15 @@ func (m Maintainer) onMessage(
 		m.evaluate(ctx, s)
 		return nil
 	case OpChanged:
-		if s.cuttable() {
+		// A readiness change re-reads the path too: a changed file there may need the sample that can bind it.
+		pending := s.seq != 0
+		m.evaluate(ctx, s)
+		if pending && s.wantsSample() {
 			m.requestStatus(ctx, s)
 		}
 		return nil
 	case OpStatus:
-		if msg.Seq != s.seq || !s.cuttable() {
+		if msg.Seq != s.seq || !s.wantsSample() {
 			return nil
 		}
 		s.seq = 0
@@ -503,7 +451,7 @@ func (m Maintainer) onMessage(
 		}
 		// A change seen while this sample was pending, or during the decision's own waits, may postdate it: sample
 		// again, once, rather than lose that wake.
-		if (dirty || s.dirty) && s.cuttable() && s.seq == 0 {
+		if (dirty || s.dirty) && s.wantsSample() && s.seq == 0 {
 			s.dirty = false
 			m.requestStatus(ctx, s)
 		}
@@ -528,6 +476,11 @@ func (m Maintainer) attach(
 		// what was asked on the old one.
 		if hello.Conn != s.conn {
 			s.conn, s.seq, s.dirty = hello.Conn, 0, false
+		}
+		// A reconnect can fill an identity the attachment lacks, never replace an established one: only a proved
+		// writer rebinds.
+		if s.version.Ino == 0 {
+			s.version = liveIdentity(hello)
 		}
 		return
 	}
@@ -568,9 +521,9 @@ func (m Maintainer) attach(
 	}
 }
 
-// evaluate reads the journal's size and starts or ends an oversize episode; it asks for a sample whenever the
-// journal is oversized, eligible for a cut and no answer is awaited. A refused file that drops to the bound, or a
-// writer bound to another file, ends the refusal's episode.
+// evaluate reads the journal path. The bound writer's file is observed with its full stat (observeWriter); any other
+// file there proves nothing and, when oversized, only asks for the fresh sample that can bind it. A sample is asked
+// for whenever one is wanted and none is awaited.
 //
 // Example: m.evaluate(ctx, s) after a write event.
 func (m Maintainer) evaluate(
@@ -585,36 +538,97 @@ func (m Maintainer) evaluate(
 		return
 	}
 	v := unmetrecord.VersionOf(info)
-	// Another file at the path (or a first materialization) is not the writer's yet: decide binds it only with a
-	// fresh sample and positive writer evidence, so the old identity stands until then and no cut can hold.
-	bound := sameFile(v, s.version)
-	if bound {
-		s.version = v
+	s.unbound = !sameFile(v, s.version) && TriggerFor(v.Size) != TriggerNone
+	if sameFile(v, s.version) {
+		m.observeWriter(ctx, s, v)
 	}
-	s.size = v.Size
-	s.trigger = TriggerFor(s.size)
-	if rv := s.recordVersion(); s.record != nil && s.version.Ino != 0 && rv != s.version {
-		if rv.Ino != 0 && !sameFile(rv, s.version) {
-			// The writer is bound to another file now: the record's episode was about the old one. End that watch
-			// with its facts intact; the new file's own wait starts afresh.
-			if err := s.record.Retire(m.UnmetDir, "the journal was replaced by another file"); err != nil {
-				logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+	if s.wantsSample() && s.seq == 0 {
+		m.requestStatus(ctx, s)
+	}
+}
+
+// observeWriter is the one transition for a proved full stat v of the writer's file (the bound file, or one a fresh
+// sample just proved): it settles the episode before any growth, busy or cut outcome uses it. Another inode, or the
+// same file back at the bound, ends the old episode: its exact unsettled row retires with its old version, archive
+// and backup, its checkpoint and handle are dropped. Otherwise a parked refused row is refreshed under the record
+// lock and reactivated only while still outstanding and not cold-settled, and the active row follows v.
+//
+// Example: m.observeWriter(ctx, s, unmetrecord.VersionOf(info)).
+func (m Maintainer) observeWriter(
+	ctx context.Context,
+	s *session,
+	v unmetrecord.Version,
+) {
+	s.version, s.unbound = v, false
+	s.size, s.trigger = v.Size, TriggerFor(v.Size)
+	s.oversize = s.trigger != TriggerNone
+	if rv := s.recordVersion(); s.record != nil && ((rv.Ino != 0 && !sameFile(rv, v)) || !s.oversize) {
+		m.retire(ctx, s.record, "the journal's oversize episode ended")
+		s.record = nil
+	}
+	key := refusalKey{Journal: s.journal, Session: s.id}
+	if episode := s.refusals[key]; episode != nil {
+		switch {
+		case !sameFile(v, episode.Stopped) || !s.oversize:
+			delete(s.refusals, key)
+			if episode.Record != nil {
+				m.retire(ctx, episode.Record, "the refused journal's oversize episode ended")
 			}
-			s.record = nil
-		} else if err := s.record.Grow(m.UnmetDir, s.version); err != nil {
-			logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+		case episode.Record != nil:
+			m.reactivate(ctx, s, key, episode)
 		}
 	}
-	// Only the bound file back at the bound, or a writer proved on another file, ends a refused episode; whatever
-	// else a path event shows proves neither.
-	key := refusalKey{Journal: s.journal, Session: s.id}
-	if episode := s.refusals[key]; episode != nil && ((bound && s.trigger == TriggerNone) ||
-		(s.version.Ino != 0 && !sameFile(s.version, episode.Stopped))) {
-		delete(s.refusals, key)
+	if s.record == nil || s.record.Identity.Version == v {
+		return
 	}
-	s.oversize = s.trigger != TriggerNone
-	if s.cuttable() && s.seq == 0 {
-		m.requestStatus(ctx, s)
+	err := s.record.Grow(m.UnmetDir, v)
+	switch {
+	case errors.As(err, &StaleEpisodeError{}):
+		// Another episode replaced this one: the handle is no longer this journal's.
+		s.record = nil
+	case err != nil:
+		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+	case settled(&s.record.Record):
+		// A settled row (resolved or cold) is never the next attempt's.
+		s.record = nil
+	}
+}
+
+// retire ends an unsettled episode's watch, keeping its facts; a stale or settled row is left as it is.
+//
+// Example: m.retire(ctx, s.record, "the journal's oversize episode ended").
+func (m Maintainer) retire(
+	ctx context.Context,
+	record *UnmetBound,
+	reason string,
+) {
+	if err := record.Retire(m.UnmetDir, reason); err != nil && !errors.As(err, &StaleEpisodeError{}) {
+		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+	}
+}
+
+// reactivate refreshes a returning attachment's parked refused row under the record lock: a still-outstanding row
+// that no cold archival settled becomes the active handle again; a superseded or settled row ends the refusal, its
+// checkpoint and handle dropped. A storage failure leaves the row parked, which keeps every cut of this attachment
+// blocked until a later observation refreshes it.
+//
+// Example: m.reactivate(ctx, s, key, episode).
+func (m Maintainer) reactivate(
+	ctx context.Context,
+	s *session,
+	key refusalKey,
+	episode *refusalEpisode,
+) {
+	err := episode.Record.Refresh(m.UnmetDir)
+	switch {
+	case errors.As(err, &StaleEpisodeError{}):
+		delete(s.refusals, key)
+	case err != nil:
+		logger.Warnf(ctx, "omp-hosted: refreshing the parked unmet-bound record: %v", err)
+	case episode.Record.State != UnmetOutstanding || settled(&episode.Record.Record):
+		delete(s.refusals, key)
+	default:
+		s.record, episode.Record = episode.Record, nil
 	}
 }
 
@@ -642,10 +656,10 @@ func (m Maintainer) onWatchEvent(
 	}
 }
 
-// resumeRefusal settles a returning attachment's refused episode before anything uses it: the same refused file,
-// as the Hello observed it live, resumes with its checkpoint and its outstanding record; another file verified by
-// that observation ends the episode, and the old record's watch is retired with its facts (a cold result kept). A
-// Hello without an observed file leaves the episode parked: an unknown writer resumes nothing.
+// resumeRefusal settles a returning attachment's refused episode against the identity its Hello observed live:
+// another file ends the episode at once, and the old row's watch is retired with its facts (a cold result kept).
+// The same file, or no observed file, leaves the row parked: only a matching full stat (observeWriter) reactivates
+// it.
 //
 // Example: s.version = liveIdentity(hello); m.resumeRefusal(ctx, s).
 func (m Maintainer) resumeRefusal(
@@ -654,19 +668,12 @@ func (m Maintainer) resumeRefusal(
 ) {
 	key := refusalKey{Journal: s.journal, Session: s.id}
 	episode := s.refusals[key]
-	switch {
-	case episode == nil, s.version.Ino == 0:
-		return
-	case sameFile(s.version, episode.Stopped):
-		s.record, episode.Record = episode.Record, nil
+	if episode == nil || s.version.Ino == 0 || sameFile(s.version, episode.Stopped) {
 		return
 	}
 	delete(s.refusals, key)
-	if episode.Record == nil {
-		return
-	}
-	if err := episode.Record.Retire(m.UnmetDir, "the journal was replaced while its session was away"); err != nil {
-		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+	if episode.Record != nil {
+		m.retire(ctx, episode.Record, "the journal was replaced while its session was away")
 	}
 }
 
@@ -694,8 +701,9 @@ type refusalEpisode struct {
 // Example: s.refusals.blocks(s.journal, s.id, s.version, s.size).
 type refusalEpisodes map[refusalKey]*refusalEpisode
 
-// blocks reports whether a refusal forbids an automatic cut of file v, at size, for journal and session id: the
-// refused file itself, grown by less than maintenanceSize past its refused stopped version.
+// blocks reports whether a refusal forbids an automatic cut of file v, at size, for journal and session id: while
+// its row is parked unrefreshed, or for the refused file itself grown by less than maintenanceSize past its refused
+// stopped version.
 //
 // Example: if s.refusals.blocks(s.journal, s.id, s.version, size) { no cut }.
 func (e refusalEpisodes) blocks(
@@ -705,7 +713,8 @@ func (e refusalEpisodes) blocks(
 	size int64,
 ) bool {
 	episode := e[refusalKey{Journal: journal, Session: id}]
-	return episode != nil && sameFile(v, episode.Stopped) && size < episode.Stopped.Size+maintenanceSize
+	return episode != nil && (episode.Record != nil ||
+		(sameFile(v, episode.Stopped) && size < episode.Stopped.Size+maintenanceSize))
 }
 
 // refuse records a guarded refusal of the current attachment at stopped; a further refusal resets the checkpoint
@@ -730,6 +739,14 @@ func (s *session) refuse(stopped unmetrecord.Version) {
 // Example: if s.cuttable() { m.requestStatus(ctx, s) }.
 func (s *session) cuttable() bool {
 	return s.oversize && !s.refusals.blocks(s.journal, s.id, s.version, s.size)
+}
+
+// wantsSample reports whether a fresh sample is wanted: the bound journal is eligible for a cut, or an oversized
+// unbound file at its path needs the sample that can bind it.
+//
+// Example: if s.wantsSample() { m.requestStatus(ctx, s) }.
+func (s *session) wantsSample() bool {
+	return s.cuttable() || s.unbound
 }
 
 // requestStatus asks the generation for a fresh sample.
@@ -767,7 +784,7 @@ func (m Maintainer) statusExpired(
 	dirty := s.dirty
 	s.seq, s.dirty = 0, false
 	m.bridgeUnavailable(ctx, s, "the bridge did not answer a status request")
-	if dirty && s.cuttable() {
+	if dirty && s.wantsSample() {
 		m.requestStatus(ctx, s)
 	}
 }
@@ -782,6 +799,10 @@ func (m Maintainer) bridgeUnavailable(
 	reason string,
 ) {
 	logger.Warnf(ctx, "omp-hosted: %s", reason)
+	// A parked refused row whose refresh failed is not overwritten by this report.
+	if episode := s.refusals[refusalKey{Journal: s.journal, Session: s.id}]; episode != nil && episode.Record != nil {
+		return
+	}
 	if s.oversize && s.journal != "" {
 		m.deferBusy(ctx, s, ControlMessage{}, unmetReasonBridge+": "+reason)
 	}
@@ -798,7 +819,16 @@ func (m Maintainer) decide(
 	watcher *fsnotify.Watcher,
 	status ControlMessage,
 ) error {
-	if !s.cuttable() || !namesAttachment(status, s) || !m.bindWriter(ctx, s, status.LeafID) {
+	if !namesAttachment(status, s) {
+		return nil
+	}
+	v, ok := m.bindWriter(ctx, s, status.LeafID)
+	if !ok {
+		return nil
+	}
+	// The proved full stat settles the episode first; eligibility is checked only after that reconciliation.
+	m.observeWriter(ctx, s, v)
+	if !s.cuttable() {
 		return nil
 	}
 	s.decidedSize = s.size
@@ -1764,11 +1794,11 @@ func recoveryOf(
 		return recoveryUnproven
 	}
 	switch report.Blocker {
-	case BlockerTarget:
+	case archivepolicy.BlockerTarget:
 		return recoveryHeld
-	case BlockerDescendant:
+	case archivepolicy.BlockerDescendant:
 		return recoveryDescendantHeld
-	case BlockerUnknown:
+	case archivepolicy.BlockerUnknown:
 		return recoveryUnknownLease
 	default:
 		return recoveryConflict

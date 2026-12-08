@@ -55,31 +55,31 @@ func parseFileID(text string) (fileIdentity, bool) {
 }
 
 // bindWriter decides, on a fresh sample naming branch leaf leaf, whether the regular file now at the journal path is
-// the writer's journal: the identity already bound, or, checked once per mismatch or first materialization, a file
-// the generation's own stock process holds open for writing that carries this session's header and the sampled
-// leaf. A proved file becomes the bound identity; otherwise a replaced writer is reported once, the old identity
-// stands and nothing is decided.
+// the writer's journal, and returns its full stat for observeWriter: the identity already bound, or, checked once per
+// mismatch or first materialization, a file the generation's own stock process holds open for writing that carries
+// this session's header and the sampled leaf. Otherwise a replaced writer is reported once, the old identity stands
+// and nothing is decided.
 //
-// Example: if !m.bindWriter(ctx, s, status.LeafID) { no decision }.
+// Example: if v, ok := m.bindWriter(ctx, s, status.LeafID); ok { m.observeWriter(ctx, s, v) }.
 func (m Maintainer) bindWriter(
 	ctx context.Context,
 	s *session,
 	leaf EntryID,
-) bool {
+) (unmetrecord.Version, bool) {
 	info, err := os.Lstat(s.journal)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		// Not materialized yet: nothing to bind.
-		return false
+		return unmetrecord.Version{}, false
 	case err != nil:
 		logger.Warnf(ctx, "omp-hosted: reading the journal for its writer: %v", err)
-		return false
+		return unmetrecord.Version{}, false
 	case !info.Mode().IsRegular():
-		return false
+		return unmetrecord.Version{}, false
 	}
 	v := unmetrecord.VersionOf(info)
 	if sameFile(v, s.version) {
-		return true
+		return v, true
 	}
 	proved, err := m.provesWriter(s, v, leaf)
 	if err != nil {
@@ -88,14 +88,14 @@ func (m Maintainer) bindWriter(
 		proved = false
 	}
 	if proved {
-		s.version, s.conflicted = v, false
-		return true
+		s.conflicted = false
+		return v, true
 	}
 	if s.version.Ino != 0 && !s.conflicted {
 		s.conflicted = true
 		m.Term.Notice("omp-hosted: the journal file was replaced and its writer is not proven; no cut until it is")
 	}
-	return false
+	return unmetrecord.Version{}, false
 }
 
 // provesWriter reports positive evidence that v, the file at the journal path, is the generation's journal: its own

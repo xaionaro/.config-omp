@@ -333,12 +333,24 @@ func (u *UnmetBound) Retire(
 		//
 		// Example: run by edit on the freshly loaded record.
 		func(r *unmetrecord.Record) bool {
-			if settled(r) {
+			if settled(r) || r.State == UnmetRetired {
 				return false
 			}
 			r.State, r.Reason = UnmetRetired, reason
 			return true
 		})
+}
+
+// Refresh reloads this exact episode's durable row into the handle under the shared lock, writing nothing; a
+// replaced or vanished episode is a StaleEpisodeError.
+//
+// Example: if err := u.Refresh(dir); err == nil && u.State == UnmetOutstanding { resume it }.
+func (u *UnmetBound) Refresh(dir string) error {
+	return u.edit(dir,
+		// The change only reads.
+		//
+		// Example: run by edit on the freshly loaded record.
+		func(*unmetrecord.Record) bool { return false })
 }
 
 // settled reports whether r holds facts no host operation may rewrite: it is resolved, or a committed cold

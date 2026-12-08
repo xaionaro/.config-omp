@@ -20,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"omp.local/archivepolicy"
 	"omp.local/unmetrecord"
 )
 
@@ -196,7 +197,7 @@ func (e F2BuildError) Error() string {
 }
 
 // realArchive writes a wrapper running the real archiver on agent's scratch store, logging when each placement
-// starts and ends to events.
+// starts and ends to events and keeping each receipt line the archiver printed in events+".receipt".
 func realArchive(
 	t *testing.T,
 	agent string,
@@ -208,9 +209,26 @@ func realArchive(
 	runtime := t.TempDir()
 	wrapper := filepath.Join(t.TempDir(), "archive")
 	writeExecutable(t, wrapper, "#!/bin/sh\ncmd=$1; shift\necho start >> "+events+"\n"+
-		"XDG_RUNTIME_DIR="+runtime+" "+bin+" \"$cmd\" -agent-dir "+agent+" -backup "+filepath.Dir(agent)+"/b \"$@\"\n"+
-		"code=$?\necho end >> "+events+"\nexit $code\n")
+		"XDG_RUNTIME_DIR="+runtime+" "+bin+" \"$cmd\" -agent-dir "+agent+" -backup "+filepath.Dir(agent)+"/b \"$@\" > "+
+		events+".out\ncode=$?\ncat "+events+".out\ncat "+events+".out >> "+events+".receipt\necho end >> "+events+
+		"\nexit $code\n")
 	return wrapper
+}
+
+// receiptKind parses the first receipt the real archiver printed for a conflict (exit 4) and returns the host's
+// own classification of it for journal at stopped, with the parsed report.
+func receiptKind(
+	t *testing.T,
+	events string,
+	journal string,
+	stopped unmetrecord.Version,
+) (recoveryKind, PlaceReport) {
+	t.Helper()
+	line, _, _ := strings.Cut(string(mustRead(t, events+".receipt")), "\n")
+	outcome, report, err := ParsePlaceResult([]byte(line), placeExitConflict)
+	require.NoError(t, err, line)
+	require.Equal(t, PlaceConflict, outcome, line)
+	return recoveryOf(outcome, report, journal, "S", stopped), report
 }
 
 // holder is an independent process holding journal open read-only; it records any signal it gets.
@@ -293,6 +311,11 @@ func TestF2RealHeldDescriptor(t *testing.T) {
 		require.ErrorAs(t, res.err, &conflict)
 		assert.Contains(t, conflict.Reason, "open", "the veto is the open descriptor")
 	})
+	t.Run("LH2 the exact conflict is typed target", func(t *testing.T) {
+		kind, report := receiptKind(t, events, journal, before)
+		assert.Equal(t, archivepolicy.BlockerTarget, report.Blocker)
+		assert.Equal(t, recoveryHeld, kind)
+	})
 	t.Run("FB-7 FA-20 the original is intact", func(t *testing.T) {
 		assert.Equal(t, before, after, "the same file version: no replacement was published")
 		assert.Equal(t, sum, afterSum, "the same bytes as generated before the holder existed")
@@ -347,11 +370,13 @@ func TestF2RealHeldDescriptor(t *testing.T) {
 
 func TestF2DescendantAndUnknownLeases(t *testing.T) {
 	t.Parallel()
-	t.Run("RG-3 a descendant holder gets the release advice", func(t *testing.T) {
+	t.Run("RG-3 LH3 a descendant holder gets the release advice", func(t *testing.T) {
 		t.Parallel()
 		journal, agent, _ := f2Journal(t)
+		stopped := stoppedOf(t, journal)
 		child := f2Fork(t, journal)
-		archive := realArchive(t, agent, filepath.Join(t.TempDir(), "events"))
+		events := filepath.Join(t.TempDir(), "events")
+		archive := realArchive(t, agent, events)
 		holdOpen(t, child)
 
 		run := startF2Run(t, journal, archive, "", "")
@@ -360,23 +385,61 @@ func TestF2DescendantAndUnknownLeases(t *testing.T) {
 		var conflict PlaceConflictError
 		require.ErrorAs(t, res.err, &conflict, "the veto stands")
 		assert.Contains(t, conflict.Reason, "child.jsonl", "the descendant's descriptor is the veto")
+		kind, report := receiptKind(t, events, journal, stopped)
+		assert.Equal(t, archivepolicy.BlockerDescendant, report.Blocker)
+		assert.Equal(t, recoveryDescendantHeld, kind)
 		text := termText(t, run.rig)
 		assert.Contains(t, text, releaseAdvice, "a held descendant is a holder to release before reopening")
 		assert.NotContains(t, text, claimsHolder, "the journal itself is not claimed open")
 	})
-	t.Run("RG-3 an unknown-only lease claims no holder", func(t *testing.T) {
+	t.Run("RG-3 LH4 an unknown-only lease claims no holder", func(t *testing.T) {
 		t.Parallel()
 		journal, agent, _ := f2Journal(t)
-		archive := realArchive(t, agent, filepath.Join(t.TempDir(), "events"))
+		stopped := stoppedOf(t, journal)
+		events := filepath.Join(t.TempDir(), "events")
+		archive := realArchive(t, agent, events)
 
 		run := startF2Run(t, journal, archive, "", `{"held":[],"unknown":["S"]}`)
 		res := run.wait(t)
 
 		require.ErrorAs(t, res.err, &PlaceConflictError{}, "the veto stands")
 		assert.Equal(t, "conflict", run.unmetOf(t, journal).Archive)
+		kind, report := receiptKind(t, events, journal, stopped)
+		assert.Equal(t, archivepolicy.BlockerUnknown, report.Blocker)
+		assert.Equal(t, recoveryUnknownLease, kind)
 		text := termText(t, run.rig)
 		assert.NotContains(t, text, claimsHolder, "an unknown lease proves no holder")
 		assert.NotContains(t, text, releaseAdvice)
+	})
+	t.Run("RG-3 LH1 a held fork with an unknown target lease is a descendant", func(t *testing.T) {
+		t.Parallel()
+		journal, agent, sum := f2Journal(t)
+		stopped := stoppedOf(t, journal)
+		f2Fork(t, journal)
+		events := filepath.Join(t.TempDir(), "events")
+		archive := realArchive(t, agent, events)
+
+		run := startF2Run(t, journal, archive, "", `{"held":["C"],"unknown":["S"]}`)
+		res := run.wait(t)
+
+		require.ErrorAs(t, res.err, &PlaceConflictError{}, "the veto stands")
+		kind, report := receiptKind(t, events, journal, stopped)
+		assert.Equal(t, archivepolicy.BlockerDescendant, report.Blocker, "the confirmed holder is the fork C")
+		assert.Equal(t, recoveryDescendantHeld, kind)
+		rec := run.unmetOf(t, journal)
+		assert.Equal(t, "conflict", rec.Archive)
+		assert.Empty(t, rec.Location, "no backup")
+		assert.NoFileExists(t, filepath.Join(run.rig.dir, "successor"), "no successor")
+		after, afterSum := digest(t, journal)
+		assert.Equal(t, stopped, after, "no publication")
+		assert.Equal(t, sum, afterSum, "no mutation")
+	})
+	t.Run("LW2 an unrecognized blocker is no credible conflict", func(t *testing.T) {
+		t.Parallel()
+		outcome, _, err := ParsePlaceResult([]byte(`{"outcome":"conflict","path":"/h/p/x.jsonl","session":"S",`+
+			`"checked":"1:2:3:4","reason":"r","blocker":"held"}`), placeExitConflict)
+		require.Error(t, err, "a parse failure")
+		assert.NotEqual(t, PlaceConflict, outcome, "never a conflict or a clear result")
 	})
 }
 
@@ -503,6 +566,8 @@ func TestF2ThePredecessorIsDetachedOnce(t *testing.T) {
 		res := run.wait(t)
 
 		assert.Equal(t, "2\n", string(mustRead(t, number)), "FA-10: restore started the predecessor's number plus one")
+		assert.FileExists(t, filepath.Join(run.rig.dir, "successor"), "FA-10: it launched, and no Hello from it ever came")
+		assert.Equal(t, GenerationNumber(1), run.unmetOf(t, journal).Identity.Generation, "FA-10: the record names the predecessor g")
 		require.Error(t, res.err)
 		assert.ErrorIs(t, res.err, syscall.EBUSY, "FA-12: the successor's cleanup failure is kept")
 		assert.ErrorAs(t, res.err, &LeafError{})

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/facebookincubator/go-belt/tool/logger"
 	"golang.org/x/sys/unix"
 	"omp.local/stockbuild"
 )
@@ -202,20 +203,24 @@ type rpcRequest struct {
 	Type string `json:"type"`
 }
 
-// rpcFrame is the routing part of one omp RPC stdout line.
+// rpcFrame is the routing part of one omp RPC stdout line. Success is a pointer so that an explicit false (a
+// refusal) is told from a missing or null field (no answer).
 //
 // Example: {"id":"2","type":"response","command":"get_state","success":true,"data":{...}}.
 type rpcFrame struct {
 	ID      string `json:"id"`
 	Type    string `json:"type"`
-	Success bool   `json:"success"`
+	Success *bool  `json:"success"`
 }
 
 // resume runs omp in RPC mode on transcript, sends resumeRequests and returns each response by request id as
 // decoded. It reads stdout frames until every response arrived, then closes stdin and waits for omp to exit, all
-// bounded by resumeTimeout; WaitDelay keeps a descendant holding a pipe from extending the wait. omp's own outcome
-// (a failed write to it, EOF or a protocol error, a non-zero exit, a timeout) is returned as a rejection reason; pipe
-// setup, start and stdin close failures are the tool's own errors.
+// bounded by resumeTimeout: the read is cancelled by closing the owned stdout read end when the context ends, also
+// when a descendant inherited stdout, and Wait runs only after the read returned; WaitDelay keeps a descendant
+// holding a pipe from extending the wait. A refusal (an explicit success:false for a wanted request) is the gate's
+// verdict, returned as its own text, only when omp then exited cleanly, the pipes closed cleanly and the context
+// did not end; every other outcome, a refusal beside any of those failures included, is a ResumeError keeping all
+// its causes, and is no verdict. Pipe setup, start and stdin close failures are the tool's own errors.
 //
 // TODO: the gate's resumes take this session id's real lease, so a user's concurrent resume of the session
 // continues in a new file, and each run leaves two dangling custom-session-files markers. XDG_STATE_HOME=<scratch>/state
@@ -258,7 +263,27 @@ func (v OmpResumeVerifier) resume(
 		return nil, "", OmpStartError{Binary: v.Binary, err: err}
 	}
 
+	// The read ends with the context: closing the owned read end is the cancellation, and the closer is waited for
+	// before Wait, since stopping an AfterFunc does not wait for a running one.
+	closed := make(chan struct{})
+	// cancelRead closes the stdout read end when ctx ends, unblocking a read a descendant's open stdout would hold.
+	//
+	// Example: run by context.AfterFunc once ctx is done.
+	cancelRead := func() {
+		defer close(closed)
+		// The read reports the cancellation; a close racing Wait's own is os.ErrClosed, the normal end.
+		if err := stdout.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			logger.Warnf(ctx, "closing omp's stdout to end the resume read: %v", err)
+		}
+	}
+	stop := context.AfterFunc(ctx, cancelRead)
 	responses, protocolErr := sendAndRead(stdin, stdout)
+	if !stop() {
+		<-closed
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		protocolErr = errors.Join(ctxErr, protocolErr)
+	}
 	closeErr := stdin.Close()
 	// os/exec closes the parent's pipe ends itself once WaitDelay elapses after a timeout kill, so ErrClosed is the
 	// normal outcome of that path, not a failure.
@@ -267,21 +292,26 @@ func (v OmpResumeVerifier) resume(
 	}
 	waitErr := cmd.Wait()
 	outcome := errors.Join(protocolErr, waitErr)
+	var refusal RequestFailedError
 	switch {
 	case outcome == nil:
-	case errors.As(protocolErr, &RequestFailedError{}) && waitErr == nil && closeErr == nil:
-		// Stock answered, refused the transcript and ended cleanly: a verdict about the journal. A refusal beside a
-		// failed exit or cleanup is no completed verdict.
-		return nil, Reason(fmt.Sprintf("omp resume of %q: %v (stderr: %s)", transcript, outcome, bytes.TrimSpace(stderr.Bytes()))), nil
+	case errors.As(protocolErr, &refusal) && waitErr == nil && closeErr == nil && ctx.Err() == nil:
+		// Stock answered, refused the transcript and ended cleanly: a verdict about the journal, in the refusal's own
+		// words, whatever happened to the rest of the send. A refusal beside a failed exit, cleanup or context is no
+		// completed verdict.
+		return nil, Reason(fmt.Sprintf("omp resume of %q: %v (stderr: %s)", transcript, refusal, bytes.TrimSpace(stderr.Bytes()))), nil
 	default:
-		// EOF, a timeout, a protocol break or an exit says nothing about the journal: an operational failure.
+		// EOF, a timeout, a protocol break, a broken pipe or an exit says nothing about the journal: an operational
+		// failure, keeping every cause, a refusal among them.
 		return nil, "", errors.Join(ResumeError{Transcript: transcript, Err: outcome, Stderr: string(bytes.TrimSpace(stderr.Bytes()))}, closeErr)
 	}
 	return responses, "", closeErr
 }
 
 // sendAndRead writes resumeRequests to omp's stdin and reads their responses from its stdout; any failure is part
-// of omp's outcome.
+// of omp's outcome. A broken pipe (omp closed its stdin) stops the send, but the replies omp already wrote are still
+// read: a refusal among them stays the typed RequestFailedError beside the EPIPE, and an incomplete send is never a
+// successful exchange, whatever came back. Any other write error ends the exchange at once, with nothing read.
 //
 // Example: responses, err := sendAndRead(stdin, stdout).
 func sendAndRead(
@@ -289,12 +319,23 @@ func sendAndRead(
 	stdout io.Reader,
 ) (map[string]any, error) {
 	enc := json.NewEncoder(stdin)
+	var sendErr error
 	for _, req := range resumeRequests {
-		if err := enc.Encode(req); err != nil {
+		err := enc.Encode(req)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, unix.EPIPE) {
 			return nil, err
 		}
+		sendErr = err
+		break
 	}
-	return readResponses(stdout)
+	responses, readErr := readResponses(stdout)
+	if sendErr != nil {
+		return nil, errors.Join(sendErr, readErr)
+	}
+	return responses, readErr
 }
 
 // readResponses reads omp RPC stdout lines until a successful response for every resumeRequests id arrived, and
@@ -340,7 +381,11 @@ func collectResponse(
 	if _, ok := want[frame.ID]; !ok {
 		return nil
 	}
-	if !frame.Success {
+	switch {
+	case frame.Success == nil:
+		// A wanted response without a boolean success is no answer: neither a refusal nor a success.
+		return ResponseFieldError{ID: frame.ID, Line: string(bytes.TrimSpace(line))}
+	case !*frame.Success:
 		return RequestFailedError{ID: frame.ID, Line: string(bytes.TrimSpace(line))}
 	}
 	var decoded map[string]any
@@ -463,6 +508,22 @@ type ResponseCountError struct {
 // Example: "omp closed stdout after 1 of 2 responses".
 func (e ResponseCountError) Error() string {
 	return "omp closed stdout after " + strconv.Itoa(e.Got) + " of " + strconv.Itoa(e.Want) + " responses"
+}
+
+// ResponseFieldError is a response to a wanted request without a boolean success field (missing or null): no
+// answer, neither a refusal nor a success. ID is the request, Line the trimmed response.
+//
+// Example: ResponseFieldError{ID: "1", Line: `{"type":"response","id":"1"}`}.
+type ResponseFieldError struct {
+	ID   string
+	Line string
+}
+
+// Error names the request and the response.
+//
+// Example: `omp response to request 1 has no success field: {"type":"response","id":"1"}`.
+func (e ResponseFieldError) Error() string {
+	return "omp response to request " + e.ID + " has no success field: " + e.Line
 }
 
 // RequestFailedError is an omp RPC response with success false: ID is the request, Line the trimmed response.
