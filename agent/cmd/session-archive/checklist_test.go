@@ -185,7 +185,7 @@ func TestColdVerificationRefusalBesideAFailedExitIsNoTransportFailure(t *testing
 			t.Parallel()
 			for name, tc := range map[string]struct {
 				script string
-				moved  bool
+				kept   bool
 			}{
 				"refusal then exit 42":       {"read a; read b\n" + `echo '{"type":"response","id":"1","success":false}'` + "\nexit 42\n", false},
 				"transport lost, clean exit": {"read a; read b\nexit 0\n", true},
@@ -198,13 +198,11 @@ func TestColdVerificationRefusalBesideAFailedExitIsNoTransportFailure(t *testing
 				err := a.Big(e.ctx())
 
 				backup := filepath.Join(e.Backup, sessionsDirName, "p/big.jsonl")
-				if tc.moved {
+				if tc.kept {
 					require.NoError(t, err, name)
-					assert.NoFileExists(t, path, name)
-					assert.FileExists(t, backup, "%s: one guarded move", name)
-					continue
+				} else {
+					assert.Error(t, err, name)
 				}
-				assert.Error(t, err, name)
 				assert.FileExists(t, path, "%s: the original stays", name)
 				assert.NoFileExists(t, backup, "%s: no cold move", name)
 			}

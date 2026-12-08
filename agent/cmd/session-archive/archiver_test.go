@@ -451,7 +451,7 @@ func TestMirrorMerge(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.write(t, "p/x.jsonl", header("X"), old)
-	e.sparse(t, "p/x/Worker.jsonl", header("X-SUB"), testBigLimit+1, old)
+	e.sparse(t, "p/x/tool.log", "x", testBigLimit+1, old)
 	e.write(t, "p/x/Worker.md", "notes", old)
 	e.write(t, "p/x/Other.md", "other", old)
 	require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, "p/x"), old, old))
@@ -459,7 +459,7 @@ func TestMirrorMerge(t *testing.T) {
 
 	require.NoError(t, a.Big(e.ctx()))
 	mirror := filepath.Join(e.Backup, sessionsDirName, "p/x")
-	assert.FileExists(t, filepath.Join(mirror, "Worker.jsonl"))
+	assert.FileExists(t, filepath.Join(mirror, "tool.log"), "big moved an oversized non-transcript into the mirror")
 	require.NoError(t, os.WriteFile(filepath.Join(mirror, "Other.md"), []byte("earlier"), 0o600))
 	require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, "p/x"), old, old))
 
@@ -506,9 +506,6 @@ func TestLiveDuringPreservation(t *testing.T) {
 		"unused": func(t *testing.T, e *testEnv, ref string) string {
 			e.group(t, "x", old, ref)
 			return filepath.Join(e.Sessions, "p/x.jsonl")
-		},
-		"big move-only": func(t *testing.T, e *testEnv, ref string) string {
-			return e.sparse(t, "q/big.jsonl", header("BIG")+ref, testBigLimit+1, old)
 		},
 		"big replacement": func(t *testing.T, e *testEnv, ref string) string {
 			return writeBigJournal(t, e, "q/big.jsonl", "blob:sha256:"+strings.TrimSuffix(strings.TrimPrefix(ref, `{"content":"blob:sha256:`), "\"}\n")+" ")
@@ -568,7 +565,7 @@ func TestOwnErrorsFailTheItem(t *testing.T) {
 	t.Parallel()
 	cases := map[string]struct {
 		verifier fakeVerifier
-		moved    bool
+		kept     bool
 	}{
 		"own error":                {fakeVerifier{Err: testError{Msg: "scratch dir unwritable"}}, false},
 		"rejection plus own error": {fakeVerifier{Rejection: "differs", Err: testError{Msg: "scratch removal failed"}}, false},
@@ -587,13 +584,11 @@ func TestOwnErrorsFailTheItem(t *testing.T) {
 
 			err = a.Big(e.ctx())
 
-			if tc.moved {
-				require.NoError(t, err)
-				assert.NoFileExists(t, path)
-				assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/big.jsonl"))
-				return
+			if tc.kept {
+				require.NoError(t, err, "a refusal keeps the transcript in place")
+			} else {
+				require.Error(t, err)
 			}
-			require.Error(t, err)
 			after, err := os.Stat(path)
 			require.NoError(t, err)
 			assert.Equal(t, before.Size(), after.Size(), "neither moved nor replaced")
@@ -854,10 +849,10 @@ func TestBigSelectsTargets(t *testing.T) {
 	leases := fakeLeases{Held: map[SessionID]bool{"HELD": true, "SHR": true}}
 	require.NoError(t, e.archiver(t, leases, nil, false).Big(e.ctx()))
 
-	assert.Equal(t, []string{".", "p", "p/a", "p/a.jsonl.shrink-1.bak", "p/a/changes.jsonl", "p/plain.jsonl"},
+	assert.Equal(t, []string{".", "p", "p/a", "p/a.jsonl.shrink-1.bak", "p/a/changes.jsonl"},
 		tree(t, filepath.Join(e.Backup, sessionsDirName)), "a header-looking shrink backup stays FD-only")
-	assert.Equal(t, []string{".", "p", "p/.c.jsonl.session-archive-1.tmp", "p/a", "p/held.jsonl", "p/recent.jsonl",
-		"p/small.jsonl"}, tree(t, e.Sessions), "a header-looking candidate temp is no target")
+	assert.Equal(t, []string{".", "p", "p/.c.jsonl.session-archive-1.tmp", "p/a", "p/held.jsonl", "p/plain.jsonl",
+		"p/recent.jsonl", "p/small.jsonl"}, tree(t, e.Sessions), "a header-looking candidate temp is no target")
 	assert.Zero(t, e.Verifys, "shrink backups, other files and uncompactable transcripts never reach the gate")
 }
 
@@ -926,12 +921,14 @@ func TestBigReplacesOnlyVerifiedCandidate(t *testing.T) {
 
 			require.NoError(t, e.archiver(t, fakeLeases{}, tc.verifyErr, false).Big(e.ctx()))
 
-			assert.Equal(t, sum, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "p/big.jsonl")), "original bytes at the backup path")
 			assert.Equal(t, 1, e.Verifys)
 			if !tc.replacement {
-				assert.Equal(t, []string{".", "p"}, tree(t, e.Sessions), "moved, no candidate left behind")
+				assert.Equal(t, sum, fileSum(t, path), "kept in place, byte-identical")
+				assert.Equal(t, []string{".", "p", "p/big.jsonl"}, tree(t, e.Sessions), "kept, no candidate left behind")
+				assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/big.jsonl"))
 				return
 			}
+			assert.Equal(t, sum, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "p/big.jsonl")), "original bytes at the backup path")
 			info, err := os.Stat(path)
 			require.NoError(t, err)
 			assert.Less(t, info.Size(), int64(compactLimit))
@@ -1639,7 +1636,8 @@ func TestBigKeepsLiveAncestor(t *testing.T) {
 
 			require.NoError(t, e.archiver(t, fakeLeases{Held: map[SessionID]bool{"C": true}}, tc.verifyErr, false).Big(e.ctx()))
 
-			assert.FileExists(t, filepath.Join(e.Backup, sessionsDirName, "u/x.jsonl"), "an unrelated oversized transcript moves")
+			assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "u/x.jsonl"), "an unreplaceable transcript is never moved")
+			assert.FileExists(t, filepath.Join(e.Sessions, "u/x.jsonl"))
 			info, err := os.Stat(root)
 			require.NoError(t, err, "the ancestor's path stays")
 			if tc.replaced {
@@ -2361,11 +2359,11 @@ func TestUnusedReconcilesOnlyCommittedExactEpisodes(t *testing.T) {
 	})
 }
 
-func TestColdBigMovesOnlyWhenVerificationAloneIsUnavailable(t *testing.T) {
+func TestColdBigKeepsInPlaceWhenVerificationAloneIsUnavailable(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		verifyErr error
-		moved     bool
+		kept      bool
 	}{
 		"verifier transport failed":   {ResumeError{Transcript: "x", Err: io.ErrUnexpectedEOF}, true},
 		"any other operational error": {errors.New("lease query failed"), false},
@@ -2377,13 +2375,13 @@ func TestColdBigMovesOnlyWhenVerificationAloneIsUnavailable(t *testing.T) {
 
 			err := e.archiver(t, fakeLeases{}, tc.verifyErr, false).Big(e.ctx())
 
-			if tc.moved {
-				require.NoError(t, err)
-				assert.NoFileExists(t, path, "the original takes the guarded move")
-				return
+			if tc.kept {
+				require.NoError(t, err, "an unavailable verifier keeps the transcript for the next run")
+			} else {
+				assert.Error(t, err)
 			}
-			assert.Error(t, err)
-			assert.FileExists(t, path, "no fallback on other failures")
+			assert.FileExists(t, path, "never moved")
+			assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/big.jsonl"))
 		})
 	}
 }

@@ -54,7 +54,7 @@ func isCandidateName(name string) bool {
 
 // replaceOutcome is the result of trying to replace a transcript with a verified candidate.
 //
-// Example: replaceMoveOnly when the gate rejects the candidate.
+// Example: replaceKept when the gate rejects the candidate.
 type replaceOutcome int
 
 const (
@@ -66,10 +66,11 @@ const (
 	//
 	// Example: a resume started during the gate.
 	replaceSkipped
-	// replaceMoveOnly means the candidate was rejected (structure or gate verdict); the transcript is moved instead.
+	// replaceKept means the candidate was rejected (structure, gate verdict) or could not be verified; the
+	// transcript stays in place, resumable, still over the limit, and is reported.
 	//
 	// Example: omp resumes the candidate differently.
-	replaceMoveOnly
+	replaceKept
 )
 
 // bigTarget is one oversized file found by `big`: the observed entry and its classification (classifyEntry) as
@@ -82,10 +83,10 @@ type bigTarget struct {
 }
 
 // Big archives every session file above a.BigLimit below a project dir of each session root: a transcript that is
-// not live is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to the backup root, or
-// only moved when its candidate is rejected; every other file is moved. An invalid config (Validate) is an error. A
-// liveness failure returns at once; an unreadable subtree is skipped, and a file that changed while it was
-// classified is logged and left for the next run.
+// not live is replaced by a verified tail-keep compaction (<10 MiB) with the original moved to the backup root, and
+// is otherwise never moved: it stays in place, resumable, and is reported as still over the limit. Every other file
+// is moved. An invalid config (Validate) is an error. A liveness failure returns at once; an unreadable subtree is
+// skipped, and a file that changed while it was classified is logged and left for the next run.
 //
 // Example: err := a.Big(ctx).
 func (a Archiver) Big(ctx context.Context) error {
@@ -172,10 +173,11 @@ func (f *bigTargetFinder) visit(
 // archiveBig handles one oversized file: skips it while in use or recently modified, otherwise replaces or moves it.
 // The file must still be the version the finder classified; a replacement or rewrite since (for example a
 // transcript where an ordinary file was) is left for the next run, which classifies it afresh. A transcript is
-// compacted and replaced, or moved; a shrink backup or ordinary file (the change journal <stem>/changes.jsonl,
-// <stem>/local/** artifacts, logs, lone project-dir files) is moved and never compacted: no omp interface can verify
-// that omp reads a compaction as the original, and the commit tool rebuilds the change journal's agent attribution
-// from every record against the git working tree.
+// compacted and replaced, or kept in place (never moved); a version whose refusal was deterministic is remembered
+// and not gated again until it changes. A shrink backup or ordinary file (the change journal
+// <stem>/changes.jsonl, <stem>/local/** artifacts, logs, lone project-dir files) is moved and never compacted: no
+// omp interface can verify that omp reads a compaction as the original, and the commit tool rebuilds the change
+// journal's agent attribution from every record against the git working tree.
 //
 // Example: err := a.archiveBig(ctx, bigTarget{Entry: e, Class: c}), with c from classifyEntry(e).
 func (a Archiver) archiveBig(
@@ -216,15 +218,19 @@ func (a Archiver) archiveBig(
 	if _, transcript := t.Class.Transcript(); !transcript {
 		return a.moveBig(ctx, t, backup)
 	}
+	if why, err := a.rememberedRefusal(t); err != nil || why != "" {
+		if why != "" {
+			a.logKept(ctx, t, "unchanged since refused: "+why)
+		}
+		return err
+	}
 	outcome, err := a.tryReplace(ctx, t, backup)
 	if err != nil {
 		return err
 	}
 	switch outcome {
-	case replaceDone, replaceSkipped:
+	case replaceDone, replaceSkipped, replaceKept:
 		return nil
-	case replaceMoveOnly:
-		return a.moveBig(ctx, t, backup)
 	default:
 		return UnknownValueError{Kind: replaceOutcomeEnum, Value: int(outcome)}
 	}
@@ -246,7 +252,8 @@ func (a Archiver) preserveTargetBlobs(
 }
 
 // tryReplace builds the transcript's candidate, runs the omp gate on it and publishes it. A rejected candidate
-// (structure that cannot be cut, or the gate's verdict) yields replaceMoveOnly; a transcript that changed since the
+// (structure that cannot be cut, or the gate's verdict) yields replaceKept and is remembered for its version; a
+// verifier whose transport alone failed yields replaceKept, retried next run; a transcript that changed since the
 // finder classified it yields replaceSkipped; any of the tool's own failures, also alongside a rejection, is an error
 // and the item waits for the next run.
 //
@@ -266,17 +273,18 @@ func (a Archiver) tryReplace(
 	}
 	if err != nil || rejection != "" {
 		removeJoin(&err, candidate)
-		// Cold only: a verifier whose RPC transport alone failed, cleanly, proves nothing about a candidate, and
-		// the original can still take the guarded move. Any other error (liveness, identity, custody, cleanup) stops.
+		// A verifier whose RPC transport alone failed, cleanly, proves nothing about a candidate: kept, retried.
+		// Any other error (liveness, identity, custody, cleanup) stops.
 		if onlyTransport(err) {
-			logger.Warnf(ctx, "verification of %s unavailable, moving it only: %v", t.Entry.Path, err)
-			return replaceMoveOnly, nil
+			a.logKept(ctx, t, Reason("verification unavailable: "+err.Error()))
+			return replaceKept, nil
 		}
 		if err != nil {
 			return 0, err
 		}
-		logger.Warnf(ctx, "no replacement for %s, moving it only: %s", t.Entry.Path, rejection)
-		return replaceMoveOnly, nil
+		a.logKept(ctx, t, rejection)
+		a.rememberRefusal(ctx, t, rejection)
+		return replaceKept, nil
 	}
 	outcome, err := a.publishCandidate(ctx, t, candidate, backup)
 	if err != nil || outcome != replaceDone {
@@ -287,9 +295,8 @@ func (a Archiver) tryReplace(
 	return outcome, err
 }
 
-// moveBig preserves t's blobs, makes the final check and moves t to backup at once. Moving a transcript removes its
-// path, so its final check also keeps a transcript that a live session reaches through parentSession; a verified
-// replacement keeps the path and id, so tryReplace's publish needs no such check.
+// moveBig preserves t's blobs, makes the final check and moves t, an oversized file that is not a transcript (big
+// never moves a transcript), to backup at once.
 //
 // Example: err := a.moveBig(ctx, t, backup).
 func (a Archiver) moveBig(
@@ -302,13 +309,7 @@ func (a Archiver) moveBig(
 		logSkip(ctx, t.Entry.Path, why)
 		return err
 	}
-	header, transcript := t.Class.Transcript()
-	// Only a transcript has an episode; any other eligible file moves without a record lookup.
-	episode := ""
-	if transcript {
-		episode = a.captureEpisode(ctx, t.Entry.Path)
-	}
-	live, err := a.targetBlocker(ctx, t, transcript)
+	live, err := a.targetBlocker(ctx, t, false)
 	if err != nil || live.Reason != "" {
 		logSkip(ctx, t.Entry.Path, live.Reason)
 		return err
@@ -318,10 +319,6 @@ func (a Archiver) moveBig(
 		return err
 	}
 	logger.Infof(ctx, "moved %s -> %s, preserved %d blob names", t.Entry.Path, dst, n)
-	if transcript {
-		a.reconcileUnmet(ctx, unmetrecord.ColdOutcome{Journal: t.Entry.Path, SessionID: string(header.ID),
-			Version: recordVersion(t.Entry.Version), Archive: coldMoved, Location: dst, Episode: episode})
-	}
 	return nil
 }
 
