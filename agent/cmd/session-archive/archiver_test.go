@@ -1397,9 +1397,12 @@ func ancestryStore(t *testing.T, e *testEnv) {
 
 func TestUnusedKeepsLiveAncestry(t *testing.T) {
 	t.Parallel()
-	for name, leases := range map[string]fakeLeases{
-		"leaf held":    {Held: map[SessionID]bool{"L-SUB": true}},
-		"leaf unknown": {Unknown: map[SessionID]bool{"L-SUB": true}},
+	for name, tc := range map[string]struct {
+		leases fakeLeases
+		reason string
+	}{
+		"leaf held":    {fakeLeases{Held: map[SessionID]bool{"L-SUB": true}}, "ancestor of a live session"},
+		"leaf unknown": {fakeLeases{Unknown: map[SessionID]bool{"L-SUB": true}}, "lease liveness inconclusive"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1407,14 +1410,14 @@ func TestUnusedKeepsLiveAncestry(t *testing.T) {
 			ancestryStore(t, e)
 			xSum := fileSum(t, filepath.Join(e.Sessions, "u/x.jsonl"))
 
-			require.NoError(t, e.archiver(t, leases, nil, false).Unused(e.ctx()))
+			require.NoError(t, e.archiver(t, tc.leases, nil, false).Unused(e.ctx()))
 
 			for _, rel := range []string{"p/r.jsonl", "p/r2.jsonl", "q/m.jsonl", "s/l.jsonl", "t/k.jsonl"} {
 				assert.FileExists(t, filepath.Join(e.Sessions, rel), "%s stays: a live session reaches it", rel)
 			}
 			assert.Equal(t, xSum, fileSum(t, filepath.Join(e.Backup, sessionsDirName, "u/x.jsonl")), "unrelated group moves")
 			assert.NoFileExists(t, filepath.Join(e.Backup, sessionsDirName, "p/r.jsonl"))
-			assert.Regexp(t, `skip [^"]*p/r.jsonl[^"]*ancestor of a live session`, e.Log.String())
+			assert.Regexp(t, `skip [^"]*p/r.jsonl[^"]*`+tc.reason, e.Log.String())
 
 			require.NoError(t, e.archiver(t, fakeLeases{}, nil, false).Unused(e.ctx()))
 
