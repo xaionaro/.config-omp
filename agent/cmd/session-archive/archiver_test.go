@@ -1943,6 +1943,14 @@ func TestScopeLiveAttribution(t *testing.T) {
 			} else {
 				assert.Contains(t, string(live.Reason), tc.cites, "the reason is about the selected side's fact")
 			}
+			switch {
+			case strings.HasPrefix(name, "L1 "):
+				assert.NotContains(t, string(live.Reason), "[T]", "unknown target did not determine the reason")
+			case strings.HasPrefix(name, "L6b "):
+				assert.NotContains(t, string(live.Reason), reasonAncestor, "an unknown descendant is not confirmed live")
+			case strings.HasPrefix(name, "LV2 "), strings.HasPrefix(name, "LV3 "):
+				assert.NotContains(t, string(live.Reason), "D", "the losing descendant is not cited")
+			}
 			require.Len(t, queries, 1, "one lease query for the union")
 			assert.Len(t, queries[0], len(slices.Compact(slices.Sorted(slices.Values(append(tc.target.IDs, tc.desc.IDs...))))),
 				"each id queried once")

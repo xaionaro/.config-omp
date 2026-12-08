@@ -440,7 +440,7 @@ func (m Maintainer) onMessage(
 		}
 		return nil
 	case OpStatus:
-		if msg.Seq != s.seq || !s.wantsSample() {
+		if s.seq == 0 || msg.Seq != s.seq {
 			return nil
 		}
 		s.seq = 0
@@ -570,9 +570,8 @@ func (m Maintainer) observeWriter(
 	if episode := s.refusals[key]; episode != nil {
 		switch {
 		case !sameFile(v, episode.Stopped) || !s.oversize:
-			delete(s.refusals, key)
-			if episode.Record != nil {
-				m.retire(ctx, episode.Record, "the refused journal's oversize episode ended")
+			if episode.Record == nil || m.retire(ctx, episode.Record, "the refused journal's oversize episode ended") {
+				delete(s.refusals, key)
 			}
 		case episode.Record != nil:
 			m.reactivate(ctx, s, key, episode)
@@ -601,10 +600,12 @@ func (m Maintainer) retire(
 	ctx context.Context,
 	record *UnmetBound,
 	reason string,
-) {
+) bool {
 	if err := record.Retire(m.UnmetDir, reason); err != nil && !errors.As(err, &StaleEpisodeError{}) {
 		logger.Warnf(ctx, "omp-hosted: unmet-bound record: %v", err)
+		return false
 	}
+	return true
 }
 
 // reactivate refreshes a returning attachment's parked refused row under the record lock: a still-outstanding row
@@ -619,7 +620,7 @@ func (m Maintainer) reactivate(
 	key refusalKey,
 	episode *refusalEpisode,
 ) {
-	err := episode.Record.Refresh(m.UnmetDir)
+	err := episode.Record.Grow(m.UnmetDir, s.version)
 	switch {
 	case errors.As(err, &StaleEpisodeError{}):
 		delete(s.refusals, key)
@@ -671,9 +672,8 @@ func (m Maintainer) resumeRefusal(
 	if episode == nil || s.version.Ino == 0 || sameFile(s.version, episode.Stopped) {
 		return
 	}
-	delete(s.refusals, key)
-	if episode.Record != nil {
-		m.retire(ctx, episode.Record, "the journal was replaced while its session was away")
+	if episode.Record == nil || m.retire(ctx, episode.Record, "the journal was replaced while its session was away") {
+		delete(s.refusals, key)
 	}
 }
 
@@ -733,10 +733,9 @@ func (s *session) refuse(stopped unmetrecord.Version) {
 	s.refusals[key] = episode
 }
 
-// cuttable is the one eligibility rule for scheduling a sample and deciding a cut: an oversize journal that no
-// guarded refusal of the same file still blocks.
+// cuttable reports whether the proved writer is oversized and no guarded refusal blocks its cut.
 //
-// Example: if s.cuttable() { m.requestStatus(ctx, s) }.
+// Example: if s.cuttable() { consider a cut }.
 func (s *session) cuttable() bool {
 	return s.oversize && !s.refusals.blocks(s.journal, s.id, s.version, s.size)
 }
@@ -822,7 +821,7 @@ func (m Maintainer) decide(
 	if !namesAttachment(status, s) {
 		return nil
 	}
-	v, ok := m.bindWriter(ctx, s, status.LeafID)
+	v, ok := m.provedWriterVersion(ctx, s, status.LeafID)
 	if !ok {
 		return nil
 	}

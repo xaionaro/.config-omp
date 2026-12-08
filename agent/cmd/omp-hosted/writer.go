@@ -54,14 +54,14 @@ func parseFileID(text string) (fileIdentity, bool) {
 	return fileIdentity{Dev: d, Ino: i}, true
 }
 
-// bindWriter decides, on a fresh sample naming branch leaf leaf, whether the regular file now at the journal path is
+// provedWriterVersion decides, on a fresh sample naming branch leaf leaf, whether the regular file now at the journal path is
 // the writer's journal, and returns its full stat for observeWriter: the identity already bound, or, checked once per
 // mismatch or first materialization, a file the generation's own stock process holds open for writing that carries
 // this session's header and the sampled leaf. Otherwise a replaced writer is reported once, the old identity stands
 // and nothing is decided.
 //
-// Example: if v, ok := m.bindWriter(ctx, s, status.LeafID); ok { m.observeWriter(ctx, s, v) }.
-func (m Maintainer) bindWriter(
+// Example: if v, ok := m.provedWriterVersion(ctx, s, status.LeafID); ok { m.observeWriter(ctx, s, v) }.
+func (m Maintainer) provedWriterVersion(
 	ctx context.Context,
 	s *session,
 	leaf EntryID,

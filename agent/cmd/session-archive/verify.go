@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/facebookincubator/go-belt/tool/logger"
 	"golang.org/x/sys/unix"
 	"omp.local/stockbuild"
 )
@@ -265,24 +264,13 @@ func (v OmpResumeVerifier) resume(
 
 	// The read ends with the context: closing the owned read end is the cancellation, and the closer is waited for
 	// before Wait, since stopping an AfterFunc does not wait for a running one.
-	closed := make(chan struct{})
-	// cancelRead closes the stdout read end when ctx ends, unblocking a read a descendant's open stdout would hold.
-	//
-	// Example: run by context.AfterFunc once ctx is done.
-	cancelRead := func() {
-		defer close(closed)
-		// The read reports the cancellation; a close racing Wait's own is os.ErrClosed, the normal end.
-		if err := stdout.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
-			logger.Warnf(ctx, "closing omp's stdout to end the resume read: %v", err)
-		}
-	}
-	stop := context.AfterFunc(ctx, cancelRead)
+	closer := resumeReadCloser{Pipe: stdout, Done: make(chan struct{})}
+	stop := context.AfterFunc(ctx, closer.Close)
 	responses, protocolErr := sendAndRead(stdin, stdout)
+	var readCloseErr error
 	if !stop() {
-		<-closed
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		protocolErr = errors.Join(ctxErr, protocolErr)
+		<-closer.Done
+		readCloseErr = closer.Err
 	}
 	closeErr := stdin.Close()
 	// os/exec closes the parent's pipe ends itself once WaitDelay elapses after a timeout kill, so ErrClosed is the
@@ -291,11 +279,14 @@ func (v OmpResumeVerifier) resume(
 		closeErr = nil
 	}
 	waitErr := cmd.Wait()
-	outcome := errors.Join(protocolErr, waitErr)
+	ctxErr := ctx.Err()
+	outcome := errors.Join(protocolErr, waitErr, ctxErr)
+	cleanupErr := errors.Join(closeErr, readCloseErr)
 	var refusal RequestFailedError
 	switch {
-	case outcome == nil:
-	case errors.As(protocolErr, &refusal) && waitErr == nil && closeErr == nil && ctx.Err() == nil:
+	case outcome == nil && cleanupErr == nil:
+		return responses, "", nil
+	case errors.As(protocolErr, &refusal) && waitErr == nil && cleanupErr == nil && ctxErr == nil:
 		// Stock answered, refused the transcript and ended cleanly: a verdict about the journal, in the refusal's own
 		// words, whatever happened to the rest of the send. A refusal beside a failed exit, cleanup or context is no
 		// completed verdict.
@@ -303,9 +294,30 @@ func (v OmpResumeVerifier) resume(
 	default:
 		// EOF, a timeout, a protocol break, a broken pipe or an exit says nothing about the journal: an operational
 		// failure, keeping every cause, a refusal among them.
-		return nil, "", errors.Join(ResumeError{Transcript: transcript, Err: outcome, Stderr: string(bytes.TrimSpace(stderr.Bytes()))}, closeErr)
+		if outcome == nil {
+			return nil, "", cleanupErr
+		}
+		return nil, "", errors.Join(ResumeError{Transcript: transcript, Err: outcome, Stderr: string(bytes.TrimSpace(stderr.Bytes()))}, cleanupErr)
 	}
-	return responses, "", closeErr
+}
+
+// resumeReadCloser owns cancellation of a verifier's stdout read and signals after publishing its close error.
+//
+// Example: context.AfterFunc(ctx, closer.Close).
+type resumeReadCloser struct {
+	Pipe io.Closer
+	Done chan struct{}
+	Err  error
+}
+
+// Close unblocks the verifier's read and publishes any unexpected cleanup error.
+//
+// Example: run when the resume context expires.
+func (c *resumeReadCloser) Close() {
+	defer close(c.Done)
+	if err := c.Pipe.Close(); !errors.Is(err, os.ErrClosed) {
+		c.Err = err
+	}
 }
 
 // sendAndRead writes resumeRequests to omp's stdin and reads their responses from its stdout; any failure is part
@@ -541,8 +553,8 @@ func (e RequestFailedError) Error() string {
 	return "omp RPC request " + e.ID + " failed: " + e.Line
 }
 
-// ResumeError is a verifying resume that failed without stock refusing the transcript: it ended, timed out or broke
-// the protocol. It proves nothing about the journal.
+// ResumeError is an incomplete verifier exchange, possibly including a refusal alongside a transport, exit or
+// context failure. It proves nothing about the journal.
 //
 // Example: ResumeError{Transcript: "/s/0.jsonl", Err: io.ErrUnexpectedEOF}.
 type ResumeError struct {

@@ -570,7 +570,7 @@ func TestF1RefusalEpisodesAreKeptPerAttachment(t *testing.T) {
 		w, err := fsnotify.NewWatcher()
 		require.NoError(t, err)
 		defer w.Close()
-		stopped := f.refuseA(t)
+		f.refuseA(t)
 		refused := f.recordOf(t, f.journal)
 		b := filepath.Join(f.dir, "b.jsonl")
 		writeJournal(t, b, "B", int64(len(headerLine("B"))))
@@ -579,13 +579,9 @@ func TestF1RefusalEpisodesAreKeptPerAttachment(t *testing.T) {
 		writeJournal(t, f.journal+".new", "S", int64(len(headerLine("S"))))
 		require.NoError(t, os.Rename(f.journal+".new", f.journal))
 		f.switchTo(t, w, f.journal, "S")
-		f.m.evaluate(ctx, f.s)
 
 		got := f.recordOf(t, f.journal)
-		if got.Episode == refused.Episode {
-			assert.Equal(t, stopped.Ino, got.Identity.Version.Ino, "the old episode keeps the refused file's identity")
-			assert.NotEqual(t, UnmetOutstanding, got.State, "and is no longer the new writer's wait")
-		}
+		assertRetiredAt(t, refused, got)
 		// The replacement grows past the bound while busy: a wait of its own.
 		f.target.Store(&f1Target{gen: f.s.gen.Number, file: f.journal, id: "S"})
 		require.NoError(t, os.Truncate(f.journal, maintenanceSize+28))
@@ -620,7 +616,9 @@ func TestF1RefusalEpisodesAreKeptPerAttachment(t *testing.T) {
 			Size: info.Size(), Episode: refused.Episode}, maintenanceSize)
 		require.NoError(t, err)
 		require.True(t, changed)
+		cold := f.recordOf(t, f.journal)
 		f.switchTo(t, w, f.journal, "S")
+		assert.Equal(t, cold.Record, f.recordOf(t, f.journal).Record, "the cold tuple remains unchanged at return")
 		f.target.Store(&f1Target{gen: f.s.gen.Number, file: f.journal, id: "S"})
 		require.NoError(t, os.Truncate(f.journal, maintenanceSize+28))
 		f.m.evaluate(ctx, f.s)
@@ -629,6 +627,10 @@ func TestF1RefusalEpisodesAreKeptPerAttachment(t *testing.T) {
 		got := f.recordOf(t, f.journal)
 		assert.NotEqual(t, refused.Episode, got.Episode, "the regrowth is reported as a new episode")
 		assert.Equal(t, UnmetOutstanding, got.State)
+		info, err = os.Lstat(f.journal)
+		require.NoError(t, err)
+		assert.Equal(t, unmetrecord.VersionOf(info), got.Identity.Version)
+		assert.Empty(t, got.Location)
 	})
 	for name, mode := range map[string]string{"RG-2/no backup": "conflict", "RG-2/own backup": "conflict-backup"} {
 		t.Run(name, func(t *testing.T) {

@@ -198,15 +198,17 @@ func leaseLiveness(
 	report LeaseReport,
 	isTarget map[SessionID]bool,
 ) Liveness {
+	targetHeld := firstTarget(report.Held, isTarget)
+	targetUnknown := firstTarget(report.Unknown, isTarget)
 	switch {
-	case anyTarget(report.Held, isTarget):
-		return Liveness{Blocker: archivepolicy.BlockerTarget, Reason: leaseReason(report)}
+	case targetHeld != "":
+		return Liveness{Blocker: archivepolicy.BlockerTarget, Reason: heldLeaseReason(targetHeld)}
 	case len(report.Held) > 0:
-		return Liveness{Blocker: archivepolicy.BlockerDescendant, Reason: reasonAncestor + leaseReason(report)}
-	case anyTarget(report.Unknown, isTarget):
-		return Liveness{Blocker: archivepolicy.BlockerUnknown, Reason: leaseReason(report)}
+		return Liveness{Blocker: archivepolicy.BlockerDescendant, Reason: reasonAncestor + heldLeaseReason(report.Held[0])}
+	case targetUnknown != "":
+		return Liveness{Blocker: archivepolicy.BlockerUnknown, Reason: unknownLeaseReason(targetUnknown)}
 	case len(report.Unknown) > 0:
-		return Liveness{Blocker: archivepolicy.BlockerUnknown, Reason: reasonAncestor + leaseReason(report)}
+		return Liveness{Blocker: archivepolicy.BlockerUnknown, Reason: unknownLeaseReason(report.Unknown[0])}
 	default:
 		return Liveness{}
 	}
@@ -268,11 +270,18 @@ func (c LiveCheck) ScopeLive(
 	return lease, nil
 }
 
-// leaseReason is the Reason for a busy lease report.
+// heldLeaseReason identifies the selected confirmed lease.
 //
-// Example: leaseReason(report) is "live: lease held [C] unknown []".
-func leaseReason(r LeaseReport) Reason {
-	return Reason(fmt.Sprintf("live: lease held %v unknown %v", r.Held, r.Unknown))
+// Example: heldLeaseReason("C") is "live: lease held [C]".
+func heldLeaseReason(id SessionID) Reason {
+	return Reason(fmt.Sprintf("live: lease held [%s]", id))
+}
+
+// unknownLeaseReason identifies the selected unresolved lease without asserting a hold.
+//
+// Example: unknownLeaseReason("C") is "lease liveness inconclusive for [C]".
+func unknownLeaseReason(id SessionID) Reason {
+	return Reason(fmt.Sprintf("lease liveness inconclusive for [%s]", id))
 }
 
 // openReason is the Reason for a path some process has open.
@@ -282,19 +291,19 @@ func openReason(path string) Reason {
 	return Reason(fmt.Sprintf("live: %q is open", path))
 }
 
-// anyTarget reports whether any of ids is attributed to the target side.
+// firstTarget returns the first ID attributed to the target, or empty.
 //
-// Example: anyTarget(report.Held, isTarget).
-func anyTarget(
+// Example: firstTarget(report.Held, isTarget).
+func firstTarget(
 	ids []SessionID,
 	isTarget map[SessionID]bool,
-) bool {
+) SessionID {
 	for _, id := range ids {
 		if isTarget[id] {
-			return true
+			return id
 		}
 	}
-	return false
+	return ""
 }
 
 // firstOpen returns the first of paths that is open, if any.

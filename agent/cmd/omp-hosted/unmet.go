@@ -241,17 +241,8 @@ func (u *UnmetBound) Grow(
 	dir string,
 	v unmetrecord.Version,
 ) error {
-	return u.edit(dir,
-		// The change grows an unsettled record to v.
-		//
-		// Example: run by edit on the freshly loaded record.
-		func(r *unmetrecord.Record) bool {
-			if settled(r) {
-				return false
-			}
-			r.CurrentSize, r.Identity.Version = v.Size, v
-			return true
-		})
+	edit := growRecord{Version: v}
+	return u.edit(dir, edit.apply)
 }
 
 // Resolve records an attempt's own facts: a newly observed continuation always, and on an unsettled record its
@@ -341,16 +332,22 @@ func (u *UnmetBound) Retire(
 		})
 }
 
-// Refresh reloads this exact episode's durable row into the handle under the shared lock, writing nothing; a
-// replaced or vanished episode is a StaleEpisodeError.
+// growRecord updates the observed version of an outstanding, unsettled row.
 //
-// Example: if err := u.Refresh(dir); err == nil && u.State == UnmetOutstanding { resume it }.
-func (u *UnmetBound) Refresh(dir string) error {
-	return u.edit(dir,
-		// The change only reads.
-		//
-		// Example: run by edit on the freshly loaded record.
-		func(*unmetrecord.Record) bool { return false })
+// Example: edit := growRecord{Version: version}.
+type growRecord struct {
+	Version unmetrecord.Version
+}
+
+// apply updates a changed version without rewriting settled or unchanged rows.
+//
+// Example: u.edit(dir, growRecord{Version: v}.apply).
+func (g growRecord) apply(r *unmetrecord.Record) bool {
+	if r.State != UnmetOutstanding || settled(r) || r.Identity.Version == g.Version {
+		return false
+	}
+	r.CurrentSize, r.Identity.Version = g.Version.Size, g.Version
+	return true
 }
 
 // settled reports whether r holds facts no host operation may rewrite: it is resolved, or a committed cold
@@ -372,6 +369,7 @@ func (u *UnmetBound) edit(
 	change func(*unmetrecord.Record) bool,
 ) error {
 	stale := false
+	var observed unmetrecord.Record
 	err := unmetrecord.Update(dir, u.Identity.Journal, func(cur *unmetrecord.Record) *unmetrecord.Record {
 		if cur == nil || cur.Episode != u.Episode || cur.Identity.Generation != u.Identity.Generation ||
 			cur.Identity.SessionID != u.Identity.SessionID || cur.Identity.GoalID != u.Identity.GoalID {
@@ -381,16 +379,20 @@ func (u *UnmetBound) edit(
 		}
 		next := *cur
 		if !change(&next) {
-			u.Record = *cur
+			observed = *cur
 			return nil
 		}
-		u.Record = next
+		observed = next
 		return &next
 	})
-	if err == nil && stale {
+	if err != nil {
+		return err
+	}
+	if stale {
 		return StaleEpisodeError{Journal: u.Identity.Journal, Episode: u.Episode}
 	}
-	return err
+	u.Record = observed
+	return nil
 }
 
 // StaleEpisodeError is an update for an unmet-bound episode that no longer is the journal's record.
