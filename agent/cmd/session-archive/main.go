@@ -397,8 +397,8 @@ func runArchiveDuty(
 		defer closeJoin(&_err, oracle)
 		defer func() {
 			s := oracle.Stats()
-			logger.Infof(ctx, "stock header oracle: %d uncertain versions, %d launches, %d snapshot bytes, %v", s.Versions,
-				s.Launches, s.Bytes, s.Elapsed)
+			logger.Infof(ctx, "stock header oracle: %d uncertain versions, %d launches, %d snapshot bytes, %v, disabled: %v",
+				s.Versions, s.Launches, s.Bytes, s.Elapsed, s.Disabled)
 		}()
 	}
 	a := newArchiver(store, ompBinary, dryRun, minAge)

@@ -114,6 +114,8 @@ type OracleStats struct {
 	Versions int
 	Bytes    int64
 	Elapsed  time.Duration
+	// Disabled is why the oracle certifies nothing this run (a failed control), or nil.
+	Disabled error
 }
 
 // NewHeaderOracle returns an oracle for the pinned stock build, sandboxed by the bwrap executable; its private
@@ -147,7 +149,9 @@ func (o *HeaderOracle) Close() error {
 func (o *HeaderOracle) Stats() OracleStats {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.stats
+	s := o.stats
+	s.Disabled = o.disabled
+	return s
 }
 
 // ordinary reports whether stock certifies the uncertain file of u as ordinary: its exact observed version is
