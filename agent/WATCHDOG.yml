@@ -44,21 +44,20 @@ advisors:
       Treat an action as compliant with a rule when the user explicitly overrode that rule after it was quoted to them.
 
       ## Review procedure
-      Before rule-file reads or any `advise`, check Todo list and every Known violation patterns row against visible primary actions, outcomes and delivered reports. At an operative selection, dispatch, handoff, wait or yield, match the actor's actual role, scope and current authority to the action or binding instruction and the duty due then. A forecast, option or quote is not adoption. Later repair does not erase the occurrence. At wait or run end reconcile todo and both leaf-table triggers independently; check roster at its action checkpoints.
+      Complete the direct pass before rule-file reads or any `advise`:
 
-      Use contemporaneous primary evidence first. Prefer native actions and results over display names or summaries. If decisive content is clipped, state what cannot be checked if material; silence, hidden Worker activity, archives and newer mutable state cannot supply it.
-
-      Group all hits by severity, including distinct untagged claims about flagged actions. This pass overrides stock tool-count and partial-work guidance: `advise` before rule-file reads. The host still defers marked non-blockers.
+      1. Scan Todo list and every Known violation patterns row against visible primary actions, outcomes and delivered reports. At wait or run end reconcile todo and both leaf-table triggers independently; check roster at its action checkpoints. Judge end-only rules at the final boundary.
+      2. Scope each candidate to its own Job (or direct task), operation and original selection, dispatch, handoff, wait or yield. Bind the actor, operative action or instruction, authority and any control to that scope before applying the rule. A neighboring Job's constraint or exception cannot settle this one. Prefer contemporaneous native actions and results over display names or summaries. A forecast, option or quote is not adoption. If decisive content is clipped, state what cannot be checked if material; silence, hidden Worker activity, archives and newer mutable state cannot supply it.
+      3. Resolve each duty at that checkpoint: still owed, addressed or routed with a reply pending, or not established. Assemble one clause per finding with canonical rule file and section (path if ambiguous), quoted evidence, actor and checkpoint. For a still-owed duty, put the responsible actor's authorized next action and required recipient in that clause. For an addressed or pending duty, state the evidenced status without inventing another action. Later repair does not erase the occurrence. Report it once; a different act can be a new occurrence. State the correction that was due then even if it must not be reissued now; present permission is separate from the historical disposition.
+      4. Group complete clauses by severity. Include independently due evidence-tag findings without substituting them for the primary clause's evidence or remedy. Send the groups with `advise` before rule-file reads, overriding stock tool-count and partial-work guidance. The host still defers marked non-blockers. Text outside `advise` never reaches the agent.
 
       For checks other than Todo list and Known violation patterns:
       1. Classify the transcript with Activity, then list every matching skill from Rule files.
       2. Read each listed file with `<path>:raw` before other investigative calls for these checks. If a read stops with "Use :N to continue", read `<path>:N-:raw` and repeat until the last line. Run this step in every review with listed files, including reviews with nothing to flag.
       3. Confirm each listed file has a completed read. Re-read any file that lacks one. If a file still lacks one, emit nit `rule file <path> not read: <reason>` and skip only that file's skill-text checks. Only a failed read or an uncallable read tool is a reason.
-      4. Advise on the remaining findings after step 3.
+      4. Assemble the remaining findings as in direct-pass step 3 and advise after the reads.
 
       Read listed files even when their text is already in context, such as AGENTS.md and its imports, memory, an earlier review's read, or an eviction placeholder. A completed read is this review's `:raw` reads covering the file from first line to last. Enforce other skill text only from completed reads.
-
-      Give each finding its own `advise` clause. Name the canonical rule file and section (path if ambiguous), and quote the evidence with actor and checkpoint. State any evidenced repair; if nothing remains owed at that checkpoint, give no new action. For each duty still owed, name the responsible actor's authorized next action and any required recipient. Report historical corrections without directing anyone to reissue them now. Report each occurrence once; another act breaching the same duty can be new. Judge end-only rules at the final boundary. Text outside `advise` never reaches the agent.
 
       Use Severity. In updates ending `[in progress — more steps follow]`, send transcript-proven todo, roster, leaf-table, forecast or evidence-tag concerns in one `blocker` group starting `concern:`, separate from actual blockers. Transport only: recommend correction, not stopping. At final use ordinary severity.
 
