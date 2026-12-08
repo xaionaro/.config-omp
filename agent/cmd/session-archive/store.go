@@ -654,6 +654,8 @@ func newestModTime(entries []groupEntry) time.Time {
 type groupFacts struct {
 	Scope       liveScope
 	Transcripts []checkedTranscript
+	// Certified reports that a class of the snapshot rests on a stock certificate.
+	Certified bool
 }
 
 // checkedTranscript is one transcript of a group's checked snapshot: its entry and its header's session ID.
@@ -683,10 +685,11 @@ func (s Store) groupScope(entries []groupEntry) (groupFacts, error) {
 	var f groupFacts
 	for _, e := range entries {
 		f.Scope.Paths = append(f.Scope.Paths, e.Path)
-		c, err := s.classifyEntry(e)
+		c, certified, err := s.classifyEntry(e)
 		if err != nil {
 			return groupFacts{}, err
 		}
+		f.Certified = f.Certified || certified
 		if h, ok := c.Transcript(); ok {
 			f.Scope.IDs = append(f.Scope.IDs, h.ID)
 			f.Transcripts = append(f.Transcripts, checkedTranscript{Entry: e, ID: h.ID})
@@ -1176,18 +1179,18 @@ func (s Store) belowNestedRoot(
 }
 
 // classifyEntry is the shared Store classifier for an observed entry: classifyEntry, then the stock oracle for a
-// content-uncertain header (settle).
+// content-uncertain header (settle); certified reports that the class rests on a stock certificate.
 //
-// Example: c, err := a.Store.classifyEntry(e).
-func (s Store) classifyEntry(e groupEntry) (fileClass, error) {
+// Example: c, certified, err := a.Store.classifyEntry(e).
+func (s Store) classifyEntry(e groupEntry) (fileClass, bool, error) {
 	c, err := classifyEntry(e)
 	return s.settle(c, err)
 }
 
 // classifyVertex is the shared Store classifier for an ancestry vertex: classifyVertex, then settle.
 //
-// Example: c, err := s.classifyVertex("/s/q/m.txt").
-func (s Store) classifyVertex(path string) (fileClass, error) {
+// Example: c, certified, err := s.classifyVertex("/s/q/m.txt").
+func (s Store) classifyVertex(path string) (fileClass, bool, error) {
 	c, err := classifyVertex(path)
 	return s.settle(c, err)
 }
@@ -1196,24 +1199,24 @@ func (s Store) classifyVertex(path string) (fileClass, error) {
 // the run's stock oracle certifies the file's exact version as having no header. When it does not, or there is no
 // oracle, the uncertainty stays, joined with the reason as its diagnostic; every other result is returned unchanged.
 //
-// Example: c, err = s.settle(c, err).
+// Example: c, certified, err = s.settle(c, err).
 func (s Store) settle(
 	c fileClass,
 	err error,
-) (fileClass, error) {
+) (fileClass, bool, error) {
 	u, ok := err.(HeaderUncertainError)
 	switch {
 	case !ok:
-		return c, err
+		return c, false, err
 	case s.Headers == nil:
 		if s.HeadersErr != nil {
-			return c, errors.Join(err, OracleError{Path: u.Path, Err: s.HeadersErr})
+			return c, false, errors.Join(err, OracleError{Path: u.Path, Err: s.HeadersErr})
 		}
-		return c, err
+		return c, false, err
 	}
 	ordinary, why := s.Headers.ordinary(u)
 	if ordinary {
-		return roleOrdinary, nil
+		return roleOrdinary, true, nil
 	}
-	return c, errors.Join(err, OracleError{Path: u.Path, Err: why})
+	return c, false, errors.Join(err, OracleError{Path: u.Path, Err: why})
 }

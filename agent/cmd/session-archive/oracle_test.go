@@ -59,7 +59,8 @@ func classifyWith(
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
-	return Store{Headers: o}.classifyVertex(path)
+	c, _, err := Store{Headers: o}.classifyVertex(path)
+	return c, err
 }
 
 // Shell fragments of a fake stock speaking the oracle's RPC: $p is the requested sessionPath.
@@ -133,7 +134,7 @@ func TestStockOracleNeverSettlesExtentOrVersionFailures(t *testing.T) {
 		"version": VersionChangedError{Path: path},
 		"joined":  errors.Join(HeaderUncertainError{Path: path, Version: v}, os.ErrClosed),
 	} {
-		_, err := s.settle(nil, failure)
+		_, _, err := s.settle(nil, failure)
 		assert.Equal(t, failure, err, name)
 	}
 	assert.Zero(t, o.Stats().Attempts, "no failure but content uncertainty reaches stock")
@@ -189,13 +190,13 @@ func TestStockOracleFollowsTheBinding(t *testing.T) {
 
 	stock := fakeStock(t, fakeRefuse)
 	first := testOracle(t, stock)
-	c, err := Store{Headers: first}.classifyVertex(path)
+	c, _, err := Store{Headers: first}.classifyVertex(path)
 	require.NoError(t, err)
 	require.Equal(t, roleOrdinary, c)
 
 	// The cache is warm; changing the pinned build in place must void the cached certificate.
 	require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\n# updated in place\nexit 1\n"), 0o700))
-	_, err = Store{Headers: first}.classifyVertex(path)
+	_, _, err = Store{Headers: first}.classifyVertex(path)
 	require.ErrorAs(t, err, &HeaderUncertainError{}, "a cached certificate needs the same build")
 	assert.Equal(t, 3, first.Stats().Attempts, "the cached hit launches nothing")
 
@@ -203,7 +204,7 @@ func TestStockOracleFollowsTheBinding(t *testing.T) {
 	replacement := fakeStock(t, "# a later release\n"+fakeRefuse)
 	require.NoError(t, os.Rename(replacement, stock))
 	next := testOracle(t, stock)
-	c, err = Store{Headers: next}.classifyVertex(path)
+	c, _, err = Store{Headers: next}.classifyVertex(path)
 	require.NoError(t, err, "the same unchanged input is certified again by the new build")
 	assert.Equal(t, roleOrdinary, c)
 	assert.Equal(t, 3, next.Stats().Attempts, "fresh controls, then one attempt")
@@ -324,12 +325,12 @@ func TestOracleSetupFailureKeepsTheFastPath(t *testing.T) {
 	setup := errors.New("bwrap missing")
 	s := Store{HeadersErr: setup}
 
-	c, err := s.classifyVertex(header)
+	c, _, err := s.classifyVertex(header)
 	require.NoError(t, err)
 	_, transcript := c.Transcript()
 	assert.True(t, transcript, "decided headers do not need the oracle")
 
-	_, err = s.classifyVertex(spill)
+	_, _, err = s.classifyVertex(spill)
 	require.ErrorAs(t, err, &HeaderUncertainError{})
 	require.ErrorIs(t, err, setup, "the uncertainty carries why there is no oracle")
 }
@@ -447,7 +448,7 @@ func (w *partialWriter) Close() error { return nil }
 func TestStockOracleCountsPartialWrites(t *testing.T) {
 	t.Parallel()
 	o := testOracle(t, fakeStock(t, fakeRefuse))
-	o.create = func(string, os.FileMode) (io.WriteCloser, error) { return &partialWriter{limit: 10}, nil }
+	o.files = partialFiles{limit: 10}
 
 	_, err := classifyWith(t, o, "x.log", "----\n\"session\"\n")
 
@@ -464,12 +465,54 @@ func TestStockOracleKeepsTheOriginalReasonAcrossTheCache(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("----\n\"session\"\n"), 0o600))
 	s := Store{Headers: o}
 
-	_, first := s.classifyVertex(path)
-	_, second := s.classifyVertex(path)
+	_, _, first := s.classifyVertex(path)
+	_, _, second := s.classifyVertex(path)
 
 	var a, b OracleVerdictError
 	require.ErrorAs(t, first, &a)
 	require.ErrorAs(t, second, &b)
 	assert.Equal(t, a, b, "the cached reason is the original one")
 	assert.Equal(t, 3, o.Stats().Attempts)
+}
+
+// partialFiles creates writers that accept limit bytes, then fail.
+type partialFiles struct {
+	limit int
+}
+
+func (p partialFiles) Create(string, os.FileMode) (io.WriteCloser, error) {
+	return &partialWriter{limit: p.limit}, nil
+}
+
+func TestDecisionsWithoutACertificateDoNotNeedTheBuild(t *testing.T) {
+	t.Parallel()
+	for name, setup := range map[string]func(e *testEnv) (string, func(a Archiver) error){
+		"shrink backup moved by big": func(e *testEnv) (string, func(a Archiver) error) {
+			e.write(t, "p/x/local/1559.log", "----\n\"session\"\n", old)
+			e.sparse(t, "p/x.jsonl.shrink-1.bak", header("SHR"), testBigLimit+1, old)
+			return filepath.Join(e.Backup, sessionsDirName, "p/x.jsonl.shrink-1.bak"), func(a Archiver) error { return a.Big(e.ctx()) }
+		},
+		"header-only group moved by unused": func(e *testEnv) (string, func(a Archiver) error) {
+			e.group(t, "x", old, "")
+			return filepath.Join(e.Backup, sessionsDirName, "p/x.jsonl"), func(a Archiver) error { return a.Unused(e.ctx()) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			moved, run := setup(e)
+			stock := fakeStock(t, fakeRefuse)
+			o := testOracle(t, stock)
+			// A certificate elsewhere in the run, then the same mutation the dependent cases see.
+			c, err := classifyWith(t, o, "elsewhere.log", "----\n\"session\"\n")
+			require.NoError(t, err)
+			require.Equal(t, roleOrdinary, c)
+			require.NoError(t, os.WriteFile(stock, []byte("#!/bin/sh\n# changed\nexit 1\n"), 0o700))
+			a := e.archiver(t, fakeLeases{}, nil, false)
+			a.Store.Headers = o
+
+			require.NoError(t, run(a), "a decision that rests on no certificate never needs the build")
+			assert.FileExists(t, moved)
+		})
+	}
 }

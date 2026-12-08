@@ -178,6 +178,8 @@ type LiveCheck struct {
 type liveScope struct {
 	IDs   []SessionID
 	Paths []string
+	// Certified reports that the scope rests on a stock certificate (an ancestry vertex certified ordinary).
+	Certified bool
 }
 
 // Liveness is a liveness check's answer: what is in use (the shared archivepolicy class a placement receipt
@@ -187,6 +189,8 @@ type liveScope struct {
 type Liveness struct {
 	Blocker archivepolicy.Blocker
 	Reason  Reason
+	// Certified reports that the answer rests on a stock certificate, so the final guard rechecks the binding.
+	Certified bool
 }
 
 // leaseLiveness classifies a lease report alone, by precedence: a confirmed target hold, else a confirmed

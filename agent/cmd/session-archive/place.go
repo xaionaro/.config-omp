@@ -287,7 +287,7 @@ func (a Archiver) placeTarget(
 	e groupEntry,
 	sessionID SessionID,
 ) (bigTarget, Liveness, error) {
-	class, err := a.Store.classifyEntry(e)
+	class, _, err := a.Store.classifyEntry(e)
 	if why, err := asChanged(err); err != nil || why != "" {
 		return bigTarget{}, Liveness{Reason: why}, err
 	}

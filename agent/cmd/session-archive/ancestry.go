@@ -55,14 +55,16 @@ type ancestryIndex struct {
 	ids            map[string]SessionID
 	childrenByPath map[string][]string
 	childrenByID   map[SessionID][]string
+	certified      bool
 }
 
 // ancestryCollector is observeAncestry's WalkDir visitor: it records every transcript's header.
 //
 // Example: filepath.WalkDir(s.Sessions, c.visit).
 type ancestryCollector struct {
-	store   Store
-	headers map[string]transcriptHeader
+	store     Store
+	headers   map[string]transcriptHeader
+	certified bool
 }
 
 // visit records path's header when path is a transcript. An entry proven gone before it was opened (the walk's own
@@ -85,7 +87,8 @@ func (c *ancestryCollector) visit(
 	if !d.Type().IsRegular() {
 		return nil
 	}
-	class, err := c.store.classifyVertex(path)
+	class, certified, err := c.store.classifyVertex(path)
+	c.certified = c.certified || certified
 	switch {
 	case err == nil:
 	case isVanishedOpen(err):
@@ -171,6 +174,7 @@ func (s Store) observeAncestry() (ancestryIndex, error) {
 		ids:            make(map[string]SessionID, len(c.headers)),
 		childrenByPath: map[string][]string{},
 		childrenByID:   map[SessionID][]string{},
+		certified:      c.certified,
 	}
 	dirs := map[string]string{}
 	for path, h := range c.headers {
@@ -265,7 +269,7 @@ func (a Archiver) descendantScope(removed []string) (liveScope, error) {
 	if err != nil {
 		return liveScope{}, err
 	}
-	var scope liveScope
+	scope := liveScope{Certified: x.certified}
 	keysByProject := map[string]map[GroupKey]struct{}{}
 	for _, d := range reached {
 		scope.IDs = append(scope.IDs, x.ids[d])

@@ -80,6 +80,8 @@ const (
 type bigTarget struct {
 	Entry groupEntry
 	Class fileClass
+	// Certified reports that Class rests on a stock certificate.
+	Certified bool
 }
 
 // Big archives every session file above a.BigLimit below a project dir of each session root: a transcript that is
@@ -156,7 +158,7 @@ func (f *bigTargetFinder) visit(
 		return f.entries.skip(path, d, err)
 	}
 	e := groupEntry{Path: path, Version: v}
-	class, err := f.store.classifyEntry(e)
+	class, certified, err := f.store.classifyEntry(e)
 	why, err := asChanged(err)
 	switch {
 	case err != nil:
@@ -166,7 +168,7 @@ func (f *bigTargetFinder) visit(
 		return nil
 	}
 	if class != roleCandidate {
-		f.targets = append(f.targets, bigTarget{Entry: e, Class: class})
+		f.targets = append(f.targets, bigTarget{Entry: e, Class: class, Certified: certified})
 	}
 	return nil
 }
@@ -403,7 +405,9 @@ func (a Archiver) groupLive(
 		why, err := asChanged(err)
 		return Liveness{Reason: why}, err
 	}
-	return a.Live.ScopeLive(ctx, facts.Scope, descendants)
+	live, err := a.Live.ScopeLive(ctx, facts.Scope, descendants)
+	live.Certified = facts.Certified || descendants.Certified
+	return live, err
 }
 
 // targetBlocker is big's final check right before the archiver's own link or rename: why t may not be placed now
@@ -429,8 +433,12 @@ func (a Archiver) targetBlocker(
 	if now != t.Entry.Version {
 		return Liveness{Reason: reasonChanged}, nil
 	}
-	if err := a.Store.bindingIntact(); err != nil {
-		return Liveness{}, err
+	// Only a decision that rests on a stock certificate (the target's own class, its group or its ancestry)
+	// rechecks the build, after the last lease query.
+	if live.Certified || t.Certified {
+		if err := a.Store.checkBinding(); err != nil {
+			return Liveness{}, err
+		}
 	}
 	return Liveness{}, nil
 }

@@ -120,15 +120,14 @@ type HeaderOracle struct {
 	bwrap   string
 	root    string
 	timeout time.Duration
-	// create, when set, replaces the snapshot and control file creation (tests inject write failures through it).
-	create func(path string, perm os.FileMode) (io.WriteCloser, error)
+	// files, when set, replaces snapshot and control file creation (tests inject write failures through it).
+	files oracleFiles
 
-	mu        sync.Mutex
-	verdicts  map[string]error
-	certified int
-	checked   bool
-	disabled  error
-	stats     OracleStats
+	mu       sync.Mutex
+	verdicts map[string]error
+	checked  bool
+	disabled error
+	stats    OracleStats
 }
 
 // OracleStats is the cost of one run's adjudications.
@@ -363,9 +362,6 @@ func (o *HeaderOracle) ordinary(u HeaderUncertainError) (bool, error) {
 	o.stats.Versions++
 	err := o.adjudicate(context.Background(), u)
 	o.verdicts[key] = err
-	if err == nil {
-		o.certified++
-	}
 	return err == nil, err
 }
 
@@ -746,21 +742,11 @@ func wellFormedFrame(
 	line []byte,
 	f oracleFrame,
 ) error {
-	var fields map[string]json.RawMessage
+	var fields frameFields
 	if err := json.Unmarshal(line, &fields); err != nil {
 		return errors.Join(OracleVerdictError{Reason: "a stdout line is no JSON object"}, err)
 	}
-	// present reports whether every key is in the frame with a non-null value.
-	//
-	// Example: present("protocolVersion") is false for {"type":"ready"}.
-	present := func(keys ...string) bool {
-		for _, k := range keys {
-			if v, ok := fields[k]; !ok || bytes.Equal(v, []byte("null")) {
-				return false
-			}
-		}
-		return true
-	}
+	present := fields.present
 	var ok bool
 	switch f.Type {
 	case "ready":
@@ -943,23 +929,6 @@ func insideAny(
 	return nil
 }
 
-// bindingIntact rechecks the pinned build when this run certified any file ordinary, so a move or replacement that
-// may rest on a certificate is never made after the build changed; with no oracle or no certificate it needs no
-// stock at all.
-//
-// Example: if err := a.Store.bindingIntact(); err != nil { return err }.
-func (s Store) bindingIntact() error {
-	if s.Headers == nil {
-		return nil
-	}
-	s.Headers.mu.Lock()
-	defer s.Headers.mu.Unlock()
-	if s.Headers.certified == 0 {
-		return nil
-	}
-	return s.Headers.build.Check()
-}
-
 // createFile creates a new private file for a snapshot or control, exclusively.
 //
 // Example: f, err := o.createFile(snap, 0o400).
@@ -967,8 +936,8 @@ func (o *HeaderOracle) createFile(
 	path string,
 	perm os.FileMode,
 ) (io.WriteCloser, error) {
-	if o.create != nil {
-		return o.create(path, perm)
+	if o.files != nil {
+		return o.files.Create(path, perm)
 	}
 	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 }
@@ -1005,4 +974,45 @@ func newOracleLayout(root string) oracleLayout {
 // Example: for _, d := range l.dirs() { args = append(args, "--bind", d, d) }.
 func (l oracleLayout) dirs() []string {
 	return []string{l.Home, l.Run, l.Agent, l.Tmp, l.Cwd, l.Sessions}
+}
+
+// checkBinding rechecks the pinned build for a decision that consumed a certificate; without an oracle there is
+// nothing to recheck.
+//
+// Example: if certified { if err := a.Store.checkBinding(); err != nil { return err } }.
+func (s Store) checkBinding() error {
+	if s.Headers == nil {
+		return nil
+	}
+	return s.Headers.build.Check()
+}
+
+// oracleFiles creates the oracle's snapshot and control files; the default creates them exclusively on disk.
+//
+// Example: o.files = partialFiles{limit: 10} in a test.
+type oracleFiles interface {
+	// Create makes a new file at path with perm.
+	//
+	// Example: w, err := files.Create("/o/attempt-1/snapshot/snapshot.log", 0o400).
+	Create(
+		path string,
+		perm os.FileMode,
+	) (io.WriteCloser, error)
+}
+
+// frameFields is one RPC frame's top-level fields.
+//
+// Example: frameFields{"type": []byte(`"ready"`), "protocolVersion": []byte("1")}.
+type frameFields map[string]json.RawMessage
+
+// present reports whether every key is in the frame with a non-null value.
+//
+// Example: frameFields{"type": []byte(`"ready"`)}.present("protocolVersion") is false.
+func (f frameFields) present(keys ...string) bool {
+	for _, k := range keys {
+		if v, ok := f[k]; !ok || bytes.Equal(v, []byte("null")) {
+			return false
+		}
+	}
+	return true
 }

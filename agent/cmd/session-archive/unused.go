@@ -91,11 +91,6 @@ func (a Archiver) archiveUnusedGroup(
 		logSkip(ctx, fmt.Sprint(g.Members), why)
 		return nil
 	}
-	// A certificate the classification rested on holds only with the build that gave it, checked after the last
-	// lease query and right before the moves.
-	if err := a.Store.bindingIntact(); err != nil {
-		return err
-	}
 	if a.DryRun {
 		logger.Infof(ctx, "would move %v to %q, preserving %d blob names", g.Members, a.Store.Backup, n)
 		return nil
@@ -191,6 +186,11 @@ func (a Archiver) groupBlocker(
 	}
 	if !slices.Equal(g.Members, now.Members) || !slices.Equal(entries, nowEntries) {
 		return reasonChanged, nil
+	}
+	// A decision that rests on a stock certificate holds only with the build that gave it, rechecked after the last
+	// lease query; a decision without one never needs stock.
+	if facts.Certified || descendants.Certified {
+		return "", a.Store.checkBinding()
 	}
 	return "", nil
 }
