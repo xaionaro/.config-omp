@@ -102,6 +102,9 @@ type Store struct {
 	// Unsupported are existing session roots no duty may move anything in (on another filesystem than Backup, or the
 	// hosted root nested with the sessions root); every duty reports them.
 	Unsupported []UnsupportedRootError
+	// Headers, when set, adjudicates content-uncertain headers with the pinned stock build for this run; nil keeps
+	// every such file protected.
+	Headers *HeaderOracle
 	// excluded are the roles (namespaces) of the session roots the duties skip: absent ones (nothing to keep bounded)
 	// and Unsupported ones. A role, not a path: a hosted root aliasing the sessions root excludes only hosting.
 	excluded []string
@@ -670,15 +673,15 @@ func (f groupFacts) paths() []string {
 	return out
 }
 
-// groupScope classifies a group's entries once (classifyEntry), each as the version its entry recorded; a changed
-// file is a VersionChangedError.
+// groupScope classifies a group's entries once (Store.classifyEntry), each as the version its entry recorded; a
+// changed file is a VersionChangedError.
 //
-// Example: facts, err := groupScope(entries).
-func groupScope(entries []groupEntry) (groupFacts, error) {
+// Example: facts, err := a.Store.groupScope(entries).
+func (s Store) groupScope(entries []groupEntry) (groupFacts, error) {
 	var f groupFacts
 	for _, e := range entries {
 		f.Scope.Paths = append(f.Scope.Paths, e.Path)
-		c, err := classifyEntry(e)
+		c, err := s.classifyEntry(e)
 		if err != nil {
 			return groupFacts{}, err
 		}
@@ -809,8 +812,11 @@ func readHeader(
 			return nil, err
 		}
 		c, err := decideLeadingValue(head, eof)
-		if c != nil || err != nil {
-			return c, err
+		switch {
+		case err != nil:
+			return nil, err
+		case c != nil:
+			return c, checkedDecision(src, opened, path, int64(len(head)), eof)
 		}
 	}
 	return recoverHeader(src, opened, path, head)
@@ -841,13 +847,30 @@ func readPrefix(
 	return head, false, nil
 }
 
-// HeaderUncertainError is a file whose leading value the bounded read could not establish and that the negative
-// proof could not rule out as a session header (a session spelling occurs, or the file grew or shrank while read):
-// whether it is a transcript, and what it names as its parent, is unknown.
+// HeaderUncertainError is a file at Version whose content leaves its header undecided: its leading value could not
+// be established and the negative proof could not rule out a session header (a session spelling occurs). Whether it
+// is a transcript, and what it names as its parent, is unknown; only content uncertainty is reported this way, never
+// an I/O, extent or version failure, so it is the one input the stock header oracle may adjudicate.
 //
-// Example: HeaderUncertainError{Path: "/s/p/x.jsonl"}.
+// Example: HeaderUncertainError{Path: "/s/p/x.jsonl", Version: v}.
 type HeaderUncertainError struct {
+	Path    string
+	Version fileVersion
+}
+
+// ExtentMismatchError is a file whose bytes read do not match its observed size: a byte past it, or an EOF before
+// it. It is never adjudicated and never classifies.
+//
+// Example: ExtentMismatchError{Path: "/s/p/x.jsonl"}.
+type ExtentMismatchError struct {
 	Path string
+}
+
+// Error names the path.
+//
+// Example: `"/s/p/x.jsonl": bytes read differ from the observed size`.
+func (e ExtentMismatchError) Error() string {
+	return strconv.Quote(e.Path) + ": bytes read differ from the observed size"
 }
 
 // Error names the path.
@@ -1132,4 +1155,37 @@ func (s Store) belowNestedRoot(
 		}
 	}
 	return false
+}
+
+// classifyEntry is the shared Store classifier for an observed entry: classifyEntry, then the stock oracle for a
+// content-uncertain header (settle).
+//
+// Example: c, err := a.Store.classifyEntry(e).
+func (s Store) classifyEntry(e groupEntry) (fileClass, error) {
+	c, err := classifyEntry(e)
+	return s.settle(c, err)
+}
+
+// classifyVertex is the shared Store classifier for an ancestry vertex: classifyVertex, then settle.
+//
+// Example: c, err := s.classifyVertex("/s/q/m.txt").
+func (s Store) classifyVertex(path string) (fileClass, error) {
+	c, err := classifyVertex(path)
+	return s.settle(c, err)
+}
+
+// settle turns exactly a content HeaderUncertainError (not one joined with any other failure) into roleOrdinary when
+// the run's stock oracle certifies the file's exact version as having no header; every other result is returned
+// unchanged.
+//
+// Example: c, err = s.settle(c, err).
+func (s Store) settle(
+	c fileClass,
+	err error,
+) (fileClass, error) {
+	u, ok := err.(HeaderUncertainError)
+	if !ok || s.Headers == nil || !s.Headers.ordinary(u) {
+		return c, err
+	}
+	return roleOrdinary, nil
 }

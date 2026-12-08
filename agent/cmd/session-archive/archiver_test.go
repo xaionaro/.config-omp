@@ -1791,7 +1791,7 @@ func TestHeaderBeyondTheCap(t *testing.T) {
 		_, err = w.WriteString(strings.Repeat("y", 100))
 		require.NoError(t, errors.Join(err, w.Close()))
 		_, err = readHeader(f, v, f.Name())
-		require.ErrorAs(t, err, &HeaderUncertainError{}, "a record still growing past the observed size proves nothing")
+		require.ErrorAs(t, err, &ExtentMismatchError{}, "a record still growing past the observed size proves nothing")
 	})
 	t.Run("read error mid proof", func(t *testing.T) {
 		f, v := observed(t, "failing", overCap+"\n"+`{"k":1}`+"\n")
@@ -1817,7 +1817,7 @@ func TestHeaderBeyondTheCap(t *testing.T) {
 			f, v := observed(t, strings.ReplaceAll(name, " ", "-"), overCap+"\n"+`{"k":1}`+"\n")
 			v.Size--
 			_, err := readHeader(source(f), v, f.Name())
-			require.ErrorAs(t, err, &HeaderUncertainError{}, "a byte past the observed extent certifies nothing")
+			require.ErrorAs(t, err, &ExtentMismatchError{}, "a byte past the observed extent certifies nothing")
 		})
 	}
 }

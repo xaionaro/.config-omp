@@ -93,7 +93,7 @@ func (a Archiver) Big(ctx context.Context) error {
 	if err := a.Validate(); err != nil {
 		return err
 	}
-	finder := bigTargetFinder{limit: a.BigLimit}
+	finder := bigTargetFinder{limit: a.BigLimit, store: a.Store}
 	var errs []error
 	for _, r := range a.Store.roots() {
 		logger.Infof(ctx, "big: scanning %q", r.Dir)
@@ -121,6 +121,7 @@ func (a Archiver) Big(ctx context.Context) error {
 //
 // Example: filepath.WalkDir(root, f.visit).
 type bigTargetFinder struct {
+	store   Store
 	root    string
 	limit   int64
 	targets []bigTarget
@@ -155,7 +156,7 @@ func (f *bigTargetFinder) visit(
 		return f.entries.skip(path, d, err)
 	}
 	e := groupEntry{Path: path, Version: v}
-	class, err := classifyEntry(e)
+	class, err := f.store.classifyEntry(e)
 	why, err := asChanged(err)
 	switch {
 	case err != nil:
@@ -397,7 +398,7 @@ func (a Archiver) groupLive(
 	if err != nil {
 		return Liveness{}, err
 	}
-	facts, err := groupScope(entries)
+	facts, err := a.Store.groupScope(entries)
 	if err != nil {
 		why, err := asChanged(err)
 		return Liveness{Reason: why}, err

@@ -388,6 +388,19 @@ func runArchiveDuty(
 	if err != nil {
 		return err
 	}
+	oracle, err := newRunOracle(ctx)
+	if err != nil {
+		return err
+	}
+	if oracle != nil {
+		store.Headers = oracle
+		defer closeJoin(&_err, oracle)
+		defer func() {
+			s := oracle.Stats()
+			logger.Infof(ctx, "stock header oracle: %d uncertain versions, %d launches, %d snapshot bytes, %v", s.Versions,
+				s.Launches, s.Bytes, s.Elapsed)
+		}()
+	}
 	a := newArchiver(store, ompBinary, dryRun, minAge)
 	a.UnmetDir = unmetDir
 	return a.Run(ctx, cmd)

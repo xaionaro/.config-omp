@@ -238,7 +238,7 @@ func (a Archiver) Restart(
 	if err != nil {
 		return RestartResult{}, err
 	}
-	facts, err := groupScope(entries)
+	facts, err := a.Store.groupScope(entries)
 	if why, err := asChanged(err); err != nil || why != "" {
 		return RestartResult{}, restartFailure(path, restartStepGuard, why, err)
 	}

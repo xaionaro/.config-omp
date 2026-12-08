@@ -49,6 +49,8 @@ func TestRecoveryFailsClosedOnParserLimits(t *testing.T) {
 		"depth 10,001":       "Prose\n" + deep + "\n",
 		"U+0085 prefix":      "\u0085" + `{"type":"session","id":"U"}` + "\n",
 		"possible multiline": "Prose\n{\n" + prose + "\n" + `"type":"session","id":"M"}` + "\n",
+		"failed multiline candidate over a header": "Prose\n{\"a\":1,\n" + `{"type":"session","id":"H"}` +
+			"\n\"x\":\"open\nrest\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
@@ -86,7 +88,7 @@ func TestRecoverySurfacesIOAndExtent(t *testing.T) {
 	t.Cleanup(func() { _ = g.Close() })
 	w.Size += 5
 	_, err = readHeader(g, w, only)
-	require.ErrorAs(t, err, &HeaderUncertainError{}, "an EOF before the observed extent proves nothing")
+	require.ErrorAs(t, err, &ExtentMismatchError{}, "an EOF before the observed extent proves nothing")
 }
 
 func TestRunOutcomeSinkIsCheckedAndFailuresSurface(t *testing.T) {
@@ -133,4 +135,34 @@ func TestRunOutcomeSinkIsCheckedAndFailuresSurface(t *testing.T) {
 
 		assert.NoFileExists(t, filepath.Join(e.Backup, runLogName), "a dry run writes nothing")
 	})
+}
+
+func TestFastPathDecisionChecksTheExtent(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "x.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(header("H")), 0o600))
+	v, err := statVersion(path)
+	require.NoError(t, err)
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+	v.Size--
+
+	_, err = readHeader(f, v, path)
+
+	require.ErrorAs(t, err, &ExtentMismatchError{}, "a decided header past the observed size is no class")
+}
+
+func TestUncertaintyCarriesItsVersion(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "x.log")
+	require.NoError(t, os.WriteFile(path, []byte("----\n\"session\"\n"), 0o600))
+	v, err := statVersion(path)
+	require.NoError(t, err)
+
+	_, err = classifyVertex(path)
+
+	var u HeaderUncertainError
+	require.ErrorAs(t, err, &u)
+	assert.Equal(t, v, u.Version, "the oracle adjudicates exactly the classified version")
 }

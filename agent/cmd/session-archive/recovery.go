@@ -90,7 +90,7 @@ func (r *recoveryReader) fill() error {
 		r.read += int64(n)
 	}
 	if r.read > r.size {
-		return HeaderUncertainError{Path: r.path}
+		return ExtentMismatchError{Path: r.path}
 	}
 	if r.spell.found(r.pending) {
 		r.spelled = true
@@ -141,17 +141,20 @@ func recoverHeader(
 	case err != nil:
 		return nil, err
 	case c != nil:
-		return c, nil
+		return c, checkedDecision(src, opened, path, r.read, r.eof)
 	case ambiguous:
 		if err := r.drain(); err != nil {
 			return nil, err
 		}
+		if r.read != opened.Size {
+			return nil, ExtentMismatchError{Path: path}
+		}
 		if r.spelled {
-			return nil, HeaderUncertainError{Path: path}
+			return nil, uncertainOrChanged(src, opened, path)
 		}
 	}
 	if r.read != opened.Size {
-		return nil, HeaderUncertainError{Path: path}
+		return nil, ExtentMismatchError{Path: path}
 	}
 	return roleOrdinary, confirmVersion(src, opened, path)
 }
@@ -208,19 +211,21 @@ func (r *recoveryReader) firstRecord() (fileClass, bool, error) {
 			return nil, false, err
 		}
 		if c == nil {
-			return nil, false, HeaderUncertainError{Path: r.path}
+			return nil, true, nil
 		}
 		return c, false, nil
 	}
 }
 
 // record reads one record after its opening '{' and reports whether it closed (decoded as v), ran a string into a
-// raw LF (malformed; the LF is consumed and counted in line), or is ambiguous.
+// raw LF on its first line (malformed; the LF is consumed and counted in line), or is ambiguous. A candidate that
+// already crossed a line before such an LF is ambiguous: a failed multiline candidate never consumes a line that
+// could hold an independent header.
 //
 // Example: v, outcome, err := r.record(&line).
 func (r *recoveryReader) record(line *int) (leadingValue, recordOutcome, error) {
 	rec := []byte{'{'}
-	depth, inString, escaped := 1, false, false
+	depth, inString, escaped, spanned := 1, false, false, false
 	for {
 		b, ok, err := r.next()
 		if err != nil || !ok {
@@ -228,9 +233,14 @@ func (r *recoveryReader) record(line *int) (leadingValue, recordOutcome, error) 
 		}
 		if b == '\n' {
 			*line++
-			if inString {
+			switch {
+			case inString && spanned:
+				// The candidate already crossed lines: one of them may hold an independent header.
+				return nil, recordAmbiguous, nil
+			case inString:
 				return nil, recordMalformed, nil
 			}
+			spanned = true
 		}
 		rec = append(rec, b)
 		if len(rec) > headerMaxPrefix {
@@ -320,4 +330,36 @@ func confirmVersion(
 		return VersionChangedError{Path: path}
 	}
 	return nil
+}
+
+// checkedDecision validates a decision taken after read bytes of the file: no byte past the observed size, an
+// observed EOF exactly at it, and the descriptor still the opened version.
+//
+// Example: return c, checkedDecision(src, opened, path, int64(len(head)), eof).
+func checkedDecision(
+	src headerSource,
+	opened fileVersion,
+	path string,
+	read int64,
+	eof bool,
+) error {
+	if read > opened.Size || eof && read != opened.Size {
+		return ExtentMismatchError{Path: path}
+	}
+	return confirmVersion(src, opened, path)
+}
+
+// uncertainOrChanged is the content uncertainty of a file read to its end: a HeaderUncertainError for its opened
+// version when the descriptor is still that version, the version failure otherwise.
+//
+// Example: return nil, uncertainOrChanged(src, opened, path).
+func uncertainOrChanged(
+	src headerSource,
+	opened fileVersion,
+	path string,
+) error {
+	if err := confirmVersion(src, opened, path); err != nil {
+		return err
+	}
+	return HeaderUncertainError{Path: path, Version: opened}
 }

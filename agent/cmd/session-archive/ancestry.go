@@ -61,6 +61,7 @@ type ancestryIndex struct {
 //
 // Example: filepath.WalkDir(s.Sessions, c.visit).
 type ancestryCollector struct {
+	store   Store
 	headers map[string]transcriptHeader
 }
 
@@ -84,7 +85,7 @@ func (c *ancestryCollector) visit(
 	if !d.Type().IsRegular() {
 		return nil
 	}
-	class, err := classifyVertex(path)
+	class, err := c.store.classifyVertex(path)
 	switch {
 	case err == nil:
 	case isVanishedOpen(err):
@@ -160,7 +161,7 @@ func (c *ancestryCollector) resolvePath(
 //
 // Example: x, err := s.observeAncestry().
 func (s Store) observeAncestry() (ancestryIndex, error) {
-	c := ancestryCollector{headers: map[string]transcriptHeader{}}
+	c := ancestryCollector{store: s, headers: map[string]transcriptHeader{}}
 	for _, r := range s.observedRoots() {
 		if err := filepath.WalkDir(r.Dir, c.visit); err != nil {
 			return ancestryIndex{}, err

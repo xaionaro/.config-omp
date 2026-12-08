@@ -70,7 +70,7 @@ func (a Archiver) archiveUnusedGroup(
 	}
 	// The checked snapshot is classified once; what a move would commit, and the final guard's scope, both come from
 	// those facts, and nothing is read again after the guard.
-	facts, err := groupScope(entries)
+	facts, err := a.Store.groupScope(entries)
 	switch why, err := asChanged(err); {
 	case err != nil:
 		return err

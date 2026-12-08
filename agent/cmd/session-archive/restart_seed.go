@@ -343,7 +343,7 @@ func (a Archiver) refuseRestarted(
 			continue
 		}
 		path := filepath.Join(project, n.Name())
-		class, err := classifyVertex(path)
+		class, err := a.Store.classifyVertex(path)
 		switch {
 		case err == nil:
 		case isVanishedOpen(err):
