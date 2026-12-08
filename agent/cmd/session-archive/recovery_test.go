@@ -166,3 +166,20 @@ func TestUncertaintyCarriesItsVersion(t *testing.T) {
 	require.ErrorAs(t, err, &u)
 	assert.Equal(t, v, u.Version, "the oracle adjudicates exactly the classified version")
 }
+
+func TestKnownEOFBeforeTheObservedSizeIsAnExtentMismatch(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "x.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(`{"type":"x"}`+"\n\n"), 0o600))
+	v, err := statVersion(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 14, v.Size)
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+	v.Size = 37
+
+	_, err = readHeader(f, v, path)
+
+	require.ErrorAs(t, err, &ExtentMismatchError{}, "14 bytes then EOF never stand for 37")
+}

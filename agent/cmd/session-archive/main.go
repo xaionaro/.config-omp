@@ -388,17 +388,18 @@ func runArchiveDuty(
 	if err != nil {
 		return err
 	}
-	oracle, err := newRunOracle(ctx)
+	oracle, err := newRunOracle(ctx, store)
 	if err != nil {
-		return err
-	}
-	if oracle != nil {
+		logger.Warnf(ctx, "stock header oracle unavailable, uncertain headers stay protected: %v", err)
+		store.HeadersErr = err
+	} else {
 		store.Headers = oracle
 		defer closeJoin(&_err, oracle)
+		// The run's adjudication cost is logged after the duty, beside its outcome.
 		defer func() {
 			s := oracle.Stats()
-			logger.Infof(ctx, "stock header oracle: %d uncertain versions, %d launches, %d snapshot bytes, %v, disabled: %v",
-				s.Versions, s.Launches, s.Bytes, s.Elapsed, s.Disabled)
+			logger.Infof(ctx, "stock header oracle: %d uncertain versions, %d attempts, %d snapshot bytes, %v, disabled: %v",
+				s.Versions, s.Attempts, s.Bytes, s.Elapsed, s.Disabled)
 		}()
 	}
 	a := newArchiver(store, ompBinary, dryRun, minAge)

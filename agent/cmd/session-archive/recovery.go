@@ -65,7 +65,7 @@ type recoveryReader struct {
 }
 
 // fill makes pending hold the next bytes: first the leading window, then reads from src. A read error is returned
-// even when its read delivered bytes; a byte past the observed size is a HeaderUncertainError.
+// even when its read delivered bytes; a byte past the observed size is an ExtentMismatchError.
 //
 // Example: if err := r.fill(); err != nil { return err }.
 func (r *recoveryReader) fill() error {
@@ -120,22 +120,25 @@ func (r *recoveryReader) next() (byte, bool, error) {
 }
 
 // recoverHeader decides a file whose leading window did not establish its first value, from head (every byte read
-// so far) and then src: the first record that closes decides it (a title slot only as the first record on line 1);
+// so far; headEOF: the leading read already reached EOF) and then src: the first record that closes decides it (a title slot only as the first record on line 1);
 // a file whose every line is provably no record is ordinary at a stable EOF of the observed version. An ambiguity
 // falls back to the spelling proof over the whole observed extent. Read errors, a byte past the extent and a version
 // change never classify.
 //
-// Example: c, err := recoverHeader(f, v, path, head).
+// Example: c, err := recoverHeader(f, v, path, head, false).
 func recoverHeader(
 	src headerSource,
 	opened fileVersion,
 	path string,
 	head []byte,
+	headEOF bool,
 ) (fileClass, error) {
 	r := &recoveryReader{pending: head, src: src, size: opened.Size, path: path}
 	if err := r.fill(); err != nil {
 		return nil, err
 	}
+	// An EOF the leading read already saw is known: no further read may contradict it.
+	r.eof = headEOF
 	c, ambiguous, err := r.firstRecord()
 	switch {
 	case err != nil:

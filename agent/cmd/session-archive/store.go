@@ -105,6 +105,8 @@ type Store struct {
 	// Headers, when set, adjudicates content-uncertain headers with the pinned stock build for this run; nil keeps
 	// every such file protected.
 	Headers *HeaderOracle
+	// HeadersErr is why this run has no oracle (setup failed); every content-uncertain header stays protected with it.
+	HeadersErr error
 	// excluded are the roles (namespaces) of the session roots the duties skip: absent ones (nothing to keep bounded)
 	// and Unsupported ones. A role, not a path: a hosted root aliasing the sessions root excludes only hosting.
 	excluded []string
@@ -811,6 +813,16 @@ func readHeader(
 		if head, eof, err = readPrefix(src, head, limit+1); err != nil {
 			return nil, err
 		}
+		if int64(len(head)) > opened.Size || eof && int64(len(head)) != opened.Size {
+			return nil, ExtentMismatchError{Path: path}
+		}
+		if eof {
+			c, err := decideLeadingValue(head, eof)
+			if c != nil || err != nil {
+				return c, errors.Join(err, confirmVersion(src, opened, path))
+			}
+			return recoverHeader(src, opened, path, head, true)
+		}
 		c, err := decideLeadingValue(head, eof)
 		switch {
 		case err != nil:
@@ -819,7 +831,7 @@ func readHeader(
 			return c, checkedDecision(src, opened, path, int64(len(head)), eof)
 		}
 	}
-	return recoverHeader(src, opened, path, head)
+	return recoverHeader(src, opened, path, head, false)
 }
 
 // readPrefix continues reading r into head until head holds n bytes or r reports EOF; eof reports that EOF. Any
@@ -1175,8 +1187,8 @@ func (s Store) classifyVertex(path string) (fileClass, error) {
 }
 
 // settle turns exactly a content HeaderUncertainError (not one joined with any other failure) into roleOrdinary when
-// the run's stock oracle certifies the file's exact version as having no header; every other result is returned
-// unchanged.
+// the run's stock oracle certifies the file's exact version as having no header. When it does not, or there is no
+// oracle, the uncertainty stays, joined with the reason as its diagnostic; every other result is returned unchanged.
 //
 // Example: c, err = s.settle(c, err).
 func (s Store) settle(
@@ -1184,8 +1196,18 @@ func (s Store) settle(
 	err error,
 ) (fileClass, error) {
 	u, ok := err.(HeaderUncertainError)
-	if !ok || s.Headers == nil || !s.Headers.ordinary(u) {
+	switch {
+	case !ok:
+		return c, err
+	case s.Headers == nil:
+		if s.HeadersErr != nil {
+			return c, errors.Join(err, OracleError{Path: u.Path, Err: s.HeadersErr})
+		}
 		return c, err
 	}
-	return roleOrdinary, nil
+	ordinary, why := s.Headers.ordinary(u)
+	if ordinary {
+		return roleOrdinary, nil
+	}
+	return c, errors.Join(err, OracleError{Path: u.Path, Err: why})
 }
