@@ -7,7 +7,7 @@ description: Use when writing, reviewing, shortening, tightening, deduplicating,
 
 **Core rule:** Apply meaning-preserving compression. Remove a word only when supported meaning stays intact and locally recoverable.
 
-Every token costs context window in every session. Waste is cumulative.
+Every token costs context window in every session. Waste is cumulative. For repeated prompts, apply [Recurring production cost](../coding-common/SKILL.md#design-and-apis) to the model requests they actually incur. For advisor cost comparisons, compare tokens and dollars per actual review cycle using input, output and cache usage, charged model continuations, applicable provider/model routes and rates, and cadence. Put the comparison in design evidence.
 
 Follow [coding-common](../coding-common/SKILL.md).
 

@@ -61,7 +61,7 @@ Before a destructive Git action, resolve the repository and concrete paths. Stop
 
 Within ECI, Producers own and author new tracked repository contributions, check their complete scope, and make their own commits. This includes documentation, configuration, analysis, and administrative output; a Producer integrates delegated Helper work. Preserve any pre-existing authorized Supervisor-authored repository change with its original author, exact scope, and provenance, then explicitly hand it to a Producer for integration, checking, and its own checkpoint. Session coordination grants no Supervisor authority to author a new tracked contribution or stage or commit it.
 
-Within ECI, Producers commit, report their ranges, and resolve conflicts under [Commits](../../explore-critique-implement/references/task-orchestrator.md#commits). Reviewers receive those reported ranges in the iteration's review scope and explicit exclusions; exclude later ambient changes. This is review scope, not admission proof.
+Within ECI, Producers hand off checked scope and resolve conflicts under [Commits](../../explore-critique-implement/references/task-orchestrator.md#commits). Reviewers receive that scope and its explicit exclusions; exclude later ambient changes. This is review scope, not admission proof.
 
 For ECI fast contributions, apply the [adoption boundary](../../explore-critique-implement/references/fast-path.md#adoption-review-and-closure), including cumulative review beyond the iteration range and both-producer closure. Normal-path completion requires the post-Fast sequence, even after a clean intermediate review.
 
