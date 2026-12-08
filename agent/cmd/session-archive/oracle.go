@@ -385,6 +385,8 @@ func (o *HeaderOracle) command(
 		"XDG_RUNTIME_DIR=" + filepath.Join(o.root, "run"),
 		"TMPDIR=" + filepath.Join(o.root, "tmp"),
 		"PATH=/usr/bin:/bin",
+		// Not a credential: stock only needs some key to start a session. It grants no access, the sandbox has no
+		// network, and the user's real keys stay hidden under the tmpfs over /home.
 		"OPENAI_API_KEY=" + oracleDummyKey,
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
