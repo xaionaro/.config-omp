@@ -976,3 +976,34 @@ func TestRestartRefusesWhenAHostedJournalCannotBeRead(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(f.rec, "calls"), "no seed")
 	assert.Equal(t, []string{".", "locked.jsonl"}, f.hostedJournals(t, a), "no successor")
 }
+
+// numericCwdHeader is a session header whose cwd is not a string: a decode failure, not a wrong entry type.
+const numericCwdHeader = titleSlot + "\n" + `{"type":"session","id":"01b00000-0000-7000-8000-000000000009","cwd":123}` + "\n"
+
+func TestRestartAndAdoptKeepTheHeaderDecodeCause(t *testing.T) {
+	t.Parallel()
+	t.Run("restart", func(t *testing.T) {
+		t.Parallel()
+		f := newRestartFixture(t, "")
+		f.e.write(t, "p/x.jsonl", numericCwdHeader, old)
+		a := f.e.archiver(t, fakeLeases{}, nil, false)
+
+		_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+		var typeErr *json.UnmarshalTypeError
+		require.ErrorAs(t, err, &typeErr, "the decode cause is kept")
+		assert.Equal(t, "cwd", typeErr.Field)
+	})
+	t.Run("adopt", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		e.group(t, "x", old, "")
+		e.write(t, "p/x.jsonl", numericCwdHeader, old)
+
+		_, err := e.archiver(t, fakeLeases{}, nil, false).Adopt(e.ctx(), filepath.Join(e.Sessions, "p", "x.jsonl"), adoptCwd)
+
+		var typeErr *json.UnmarshalTypeError
+		require.ErrorAs(t, err, &typeErr, "the decode cause is kept")
+		assert.Equal(t, "cwd", typeErr.Field)
+	})
+}

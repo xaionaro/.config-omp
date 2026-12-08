@@ -16,19 +16,32 @@ const (
 )
 
 // HeaderCwdError is a journal whose checked version has no session header with a cwd where one must be: its first
-// line (after a title slot) is not a session header, or that header has no cwd.
+// line (after a title slot) does not decode as a header (Err holds the decode cause), is not a session header, or
+// that header has no cwd.
 //
 // Example: HeaderCwdError{Path: "/s/p/x.jsonl", Problem: "first entry is not a session header"}.
 type HeaderCwdError struct {
 	Path    string
 	Problem string
+	Err     error
 }
 
-// Error names the journal and the problem.
+// Error names the journal, the problem and any decode cause.
 //
-// Example: "/s/p/x.jsonl: first entry is not a session header".
+// Example: "/s/p/x.jsonl: undecodable session header: json: cannot unmarshal number into ... cwd of type string".
 func (e HeaderCwdError) Error() string {
-	return e.Path + ": " + e.Problem
+	msg := e.Path + ": " + e.Problem
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+// Unwrap returns the decode cause.
+//
+// Example: errors.As(err, new(*json.UnmarshalTypeError)).
+func (e HeaderCwdError) Unwrap() error {
+	return e.Err
 }
 
 // cwdHeader is the only part of a session header checkedCwd validates; other fields (parentSession, for one) are
@@ -66,7 +79,10 @@ func checkedCwd(e groupEntry) (_ string, _err error) {
 			continue
 		}
 		var h cwdHeader
-		if json.Unmarshal(line, &h) != nil || h.Type != entrySession {
+		if err := json.Unmarshal(line, &h); err != nil {
+			return "", HeaderCwdError{Path: e.Path, Problem: "undecodable session header", Err: err}
+		}
+		if h.Type != entrySession {
 			return "", HeaderCwdError{Path: e.Path, Problem: "first entry is not a session header"}
 		}
 		if h.Cwd == "" {
