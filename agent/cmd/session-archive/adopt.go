@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -183,14 +182,8 @@ func (a Archiver) backupCopy(
 	if _, err := copyFile(e.Path, tmp); err != nil {
 		return "", err
 	}
-	after, err := os.Lstat(e.Path)
-	if err != nil {
-		return "", err
-	}
-	st, ok := after.Sys().(*syscall.Stat_t)
-	if !ok || st.Ino != e.Version.Ino || uint64(st.Dev) != e.Version.Dev ||
-		after.Size() != e.Version.Size || !after.ModTime().Equal(e.Version.ModTime()) {
-		return "", AdoptError{Path: e.Path, Reason: reasonChanged}
+	if ok, err := stillChecked(e.Path, e.Version); err != nil || !ok {
+		return "", errors.Join(err, AdoptError{Path: e.Path, Reason: reasonChanged})
 	}
 	if dst, err = a.Mover.Move(tmp.Name(), dst); err != nil {
 		return "", err

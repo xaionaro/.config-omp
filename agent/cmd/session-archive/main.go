@@ -17,6 +17,10 @@
 //	adopt       move one stopped stock session (-path, its main transcript in ~/.omp/agent/sessions; -cwd, its
 //	            project dir as pwd prints it) with its whole group into the hosted store, after hard-linking every file into the
 //	            backup; prints the hosted journal for `omp-hosted run --resume`
+//	restart     archive one stopped stock session (-path, -cwd as for adopt) as a verified complete group under
+//	            <backup>/restarts, then publish a fresh hosted session linked to that archive and seeded with the
+//	            reviewed handoff (-handoff, or its latest /handoff compaction); the original is left in place, and
+//	            prints the `omp-hosted run --resume` command for the successor
 //
 // Backup layout: a session path <agent-dir>/<root>/<rel> (root sessions or hosted-sessions) goes to
 // <backup>/<root>/<rel>, a blob name N to <backup>/blobs/N; the tool's own temps live in
@@ -552,13 +556,13 @@ type UsageError struct {
 
 // Error names the problem and the input.
 //
-// Example: `unknown subcommand "gc", want unused, big, all, place or hosted-dir`.
+// Example: `unknown subcommand "gc", want unused, big, all, place, hosted-dir, adopt or restart`.
 func (e UsageError) Error() string {
 	switch e.Problem {
 	case missingSubcommandProblem:
-		return "usage: session-archive {unused|big|all|place|hosted-dir} [flags]"
+		return "usage: session-archive {unused|big|all|place|hosted-dir|adopt|restart} [flags]"
 	case unknownSubcommandProblem:
-		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big, all, place or hosted-dir"
+		return "unknown subcommand " + strconv.Quote(e.Name) + ", want unused, big, all, place, hosted-dir, adopt or restart"
 	case extraArgumentsProblem:
 		return "unexpected arguments [" + strings.Join(e.Args, " ") + "]"
 	case missingFlagProblem:

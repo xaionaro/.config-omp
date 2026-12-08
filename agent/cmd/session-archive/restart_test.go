@@ -3,13 +3,10 @@ package main
 import (
 	"bufio"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -50,6 +47,7 @@ for filter in '`+header+`' '`+strings.ReplaceAll(seedLines, "\n", "' '")+`'; do
 	jq -nc --rawfile s "$RESTART_SEED_FILE" --arg p "$RESTART_PARENT" --arg cwd "$RESTART_WORKSPACE" "$filter" >> "$f" || exit 9
 done
 : > "$RESTART_STAGE/.`+restartSuccessorName+`.lock.os"
+[ -n "$RESTART_RECEIPT" ] && jq -nc --arg path "$f" --arg id "$(jq -rs 'map(select(.type=="session"))[0].id // ""' "$f")" '{path:$path,id:$id}' > "$RESTART_RECEIPT"
 exit `+strconv.Itoa(exit)+`
 `)
 }
@@ -85,7 +83,16 @@ func newRestartFixture(
 	extra string,
 ) *restartFixture {
 	t.Helper()
-	e := newEnv(t)
+	return newRestartFixtureIn(t, newEnv(t), extra)
+}
+
+// newRestartFixtureIn writes the fixture group into e.
+func newRestartFixtureIn(
+	t *testing.T,
+	e *testEnv,
+	extra string,
+) *restartFixture {
+	t.Helper()
 	e.group(t, "x", old, "")
 	main := filepath.Join(e.Sessions, "p", "x.jsonl")
 	if extra != "" {
@@ -137,6 +144,42 @@ func (f *restartFixture) hostedJournals(t *testing.T, a Archiver) []string {
 func (f *restartFixture) restartsTree(t *testing.T) []string {
 	t.Helper()
 	return tree(t, filepath.Join(f.e.Backup, restartsDirName))
+}
+
+// unitDir returns the single restart unit of project p.
+func (f *restartFixture) unitDir(t *testing.T) string {
+	t.Helper()
+	units, err := filepath.Glob(filepath.Join(f.e.Backup, restartsDirName, "p", "x@*"))
+	require.NoError(t, err)
+	require.Len(t, units, 1)
+	return units[0]
+}
+
+// unitPath returns rel inside the single restart unit.
+func (f *restartFixture) unitPath(t *testing.T, rel string) string {
+	t.Helper()
+	return filepath.Join(f.unitDir(t), rel)
+}
+
+// unitBytes returns every file of the single restart unit with its bytes.
+func (f *restartFixture) unitBytes(t *testing.T) map[string][]byte {
+	t.Helper()
+	out := map[string][]byte{}
+	unit := f.unitDir(t)
+	for _, rel := range tree(t, unit) {
+		if info, err := os.Lstat(filepath.Join(unit, rel)); err == nil && info.Mode().IsRegular() {
+			b, err := os.ReadFile(filepath.Join(unit, rel))
+			require.NoError(t, err)
+			out[rel] = b
+		}
+	}
+	return out
+}
+
+// assertArchivedGroup checks the single restart unit holds exactly the stopped group's bytes.
+func (f *restartFixture) assertArchivedGroup(t *testing.T) {
+	t.Helper()
+	assert.Equal(t, f.before, f.unitBytes(t), "the archived unit is the complete stopped group")
 }
 
 // journalLines decodes every line of path.
@@ -279,26 +322,76 @@ func TestRestartRefusesPublishingNothing(t *testing.T) {
 	}
 }
 
-func TestRestartRefusesPriorArchiveOfTheSameVersion(t *testing.T) {
+func TestRestartRerunsAfterAFailedSeedReusingTheVerifiedArchive(t *testing.T) {
 	t.Parallel()
 	f := newRestartFixture(t, "")
 	a := f.e.archiver(t, fakeLeases{}, nil, false)
-	first, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
-	require.NoError(t, err)
+	_, err := a.Restart(f.e.ctx(), f.request(stockScript(t, "exit 1\n")))
+	var re RestartError
+	require.ErrorAs(t, err, &re)
+	require.Equal(t, restartStepSeed, re.Step)
 	archived := f.restartsTree(t)
-	firstBytes, err := os.ReadFile(first.Archive)
-	require.NoError(t, err)
-	require.NoError(t, os.Remove(first.Successor))
+	require.NotNil(t, archived)
+	before := f.unitBytes(t)
 
-	_, err = a.Restart(f.e.ctx(), f.request(seedingStock(t, t.TempDir(), "", "", 0)))
+	res, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 1)))
+
+	require.NoError(t, err, "a corrected rerun of the same stopped version succeeds")
+	assert.Equal(t, archived, f.restartsTree(t), "the archive is reused: no second unit, no merge, no suffix")
+	assert.Equal(t, before, f.unitBytes(t), "the prior archive is unchanged")
+	assert.Equal(t, []string{".", restartSuccessorName}, f.hostedJournals(t, a), "exactly one successor")
+	assert.Equal(t, res.Archive, journalLines(t, res.Successor)[0]["parentSession"])
+	f.assertOriginalIntact(t)
+
+	again := t.TempDir()
+	_, err = a.Restart(f.e.ctx(), f.request(seedingStock(t, again, "", "", 0)))
+	var restarted RestartedError
+	require.ErrorAs(t, err, &restarted, "a version already restarted is not restarted twice")
+	assert.Equal(t, res.Successor, restarted.Successor)
+	assert.NoFileExists(t, filepath.Join(again, "calls"), "stock never ran")
+	assert.Equal(t, []string{".", restartSuccessorName}, f.hostedJournals(t, a))
+}
+
+func TestRestartRefusesAnArchiveThatDiffersFromTheGroup(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	_, err := a.Restart(f.e.ctx(), f.request(stockScript(t, "exit 1\n")))
+	require.Error(t, err)
+	worker := f.unitPath(t, "x/Worker.jsonl")
+	require.NoError(t, os.WriteFile(worker, []byte("tampered\n"), 0o600))
+	tampered := f.unitBytes(t)
+
+	_, err = a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
 
 	require.ErrorAs(t, err, &RestartError{})
-	assert.Equal(t, archived, f.restartsTree(t), "no second unit, no merge, no suffixed copy")
-	again, err := os.ReadFile(first.Archive)
-	require.NoError(t, err)
-	assert.Equal(t, firstBytes, again)
-	assert.Equal(t, []string{"."}, f.hostedJournals(t, a), "no successor published")
+	assert.Equal(t, tampered, f.unitBytes(t), "the existing archive is never replaced or merged")
+	assert.Nil(t, f.hostedJournals(t, a), "no successor published")
+	assert.NoFileExists(t, filepath.Join(f.rec, "calls"), "stock never ran")
 	f.assertOriginalIntact(t)
+}
+
+func TestRestartVersionKeyCoversTheWholeGroup(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	_, err := a.Restart(f.e.ctx(), f.request(stockScript(t, "exit 1\n")))
+	require.Error(t, err)
+	first := f.restartsTree(t)
+	worker := filepath.Join(f.e.Sessions, "p", "x", "Worker.jsonl")
+	b, err := os.ReadFile(worker)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(worker, append(b, "{\"type\":\"later\"}\n"...), 0o640))
+	require.NoError(t, os.Chtimes(worker, old, old))
+	f.before = f.snapshot(t)
+
+	res, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+	require.NoError(t, err, "a changed child is a new version, not a collision with the old unit")
+	got, err := os.ReadFile(filepath.Join(filepath.Dir(res.Archive), "x", "Worker.jsonl"))
+	require.NoError(t, err)
+	assert.Equal(t, f.before["x/Worker.jsonl"], got)
+	assert.Len(t, f.restartsTree(t), len(first)+5, "a second complete unit")
 }
 
 func TestRestartRejectsUnverifiedSeed(t *testing.T) {
@@ -306,10 +399,11 @@ func TestRestartRejectsUnverifiedSeed(t *testing.T) {
 	const goodHeader = `{type:"session",version:3,id:"01b00000-0000-7000-8000-000000000001",cwd:$cwd,parentSession:$p,forkTrigger:"linked"}`
 	const seed = `{type:"custom_message",customType:"` + restartSeedType + `",id:"s1",content:$s,display:true}`
 	cases := map[string]struct {
-		header string
-		lines  string
-		exit   int
-		body   string
+		header    string
+		lines     string
+		exit      int
+		body      string
+		noReceipt bool
 	}{
 		"stock exit 1 without a journal": {body: "exit 1\n"},
 		"malformed":                      {header: goodHeader, lines: seed + "\n" + `"not an entry"`},
@@ -320,6 +414,9 @@ func TestRestartRejectsUnverifiedSeed(t *testing.T) {
 		"altered seed":                   {header: goodHeader, lines: `{type:"custom_message",customType:"` + restartSeedType + `",id:"s1",content:($s+"x"),display:true}`},
 		"oversize": {header: goodHeader, lines: seed + "\n" +
 			`{type:"custom",customType:"pad",data:("y"*` + strconv.Itoa(restartJournalLimit) + `)}`},
+		"seed before the header": {header: seed, lines: goodHeader},
+		"not a uuid":             {header: `{type:"session",version:3,id:"not-a-uuid",cwd:$cwd,parentSession:$p,forkTrigger:"linked"}`},
+		"no helper receipt":      {noReceipt: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -327,6 +424,14 @@ func TestRestartRejectsUnverifiedSeed(t *testing.T) {
 			f := newRestartFixture(t, "")
 			a := f.e.archiver(t, fakeLeases{}, nil, false)
 			stock := seedingStock(t, f.rec, tc.header, tc.lines, tc.exit)
+			if tc.noReceipt {
+				b, err := os.ReadFile(stock)
+				require.NoError(t, err)
+				syscall.ForkLock.RLock()
+				err = os.WriteFile(stock, []byte(strings.Replace(string(b), `[ -n "$RESTART_RECEIPT" ]`, "false", 1)), 0o700)
+				syscall.ForkLock.RUnlock()
+				require.NoError(t, err)
+			}
 			if tc.body != "" {
 				stock = stockScript(t, tc.body)
 			}
@@ -337,7 +442,7 @@ func TestRestartRejectsUnverifiedSeed(t *testing.T) {
 			require.ErrorAs(t, err, &re)
 			assert.Equal(t, restartStepSeed, re.Step)
 			assert.Nil(t, f.hostedJournals(t, a), "no successor published")
-			assert.NotNil(t, f.restartsTree(t), "the verified archive stays")
+			f.assertArchivedGroup(t)
 			f.assertOriginalIntact(t)
 		})
 	}
@@ -362,29 +467,234 @@ func TestRestartNeverReplacesAnExistingHostedJournal(t *testing.T) {
 	f.assertOriginalIntact(t)
 }
 
-func TestRestartWithRealStockMakesNoProviderRequest(t *testing.T) {
+func TestRestartWithRealStockWritesAVerifiedSeed(t *testing.T) {
 	stock := filepath.Join(os.Getenv("HOME"), ".local", "bin", "omp")
 	if _, err := os.Stat(stock); err != nil {
 		t.Skip("stock omp is not installed at " + stock)
 	}
-	var requests atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer srv.Close()
-	t.Setenv("OPENAI_API_KEY", "k")
-	t.Setenv("OPENAI_BASE_URL", srv.URL+"/v1")
-	t.Setenv("ANTHROPIC_BASE_URL", srv.URL)
-	t.Setenv("ANTHROPIC_API_KEY", "k")
+	t.Parallel()
 	f := newRestartFixture(t, "")
 	a := f.e.archiver(t, fakeLeases{}, nil, false)
 
 	res, err := a.Restart(f.e.ctx(), f.request(stock))
 
 	require.NoError(t, err)
-	assert.Zero(t, requests.Load(), "the seed helper reaches no provider")
 	assert.NotEqual(t, SessionID("X"), res.NewID)
 	assert.Equal(t, restartHandoff, journalLines(t, res.Successor)[2]["content"], "the stock-written seed")
+	f.assertArchivedGroup(t)
 	f.assertOriginalIntact(t)
+}
+
+func TestRestartHelperSeesNoAmbientCredentialsOrHome(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".omp", "agent"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".omp", "agent", "models.yml"),
+		[]byte("providers:\n  sentinel:\n    baseUrl: http://127.0.0.1:9/SENTINEL-ENDPOINT\n    apiKey: SENTINEL-KEY\n"), 0o600))
+	t.Setenv("HOME", home)
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(home, ".omp", "agent"))
+	t.Setenv("OPENAI_API_KEY", "SENTINEL-KEY")
+	t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/SENTINEL-ENDPOINT")
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	probe := stockScript(t, `
+env > '`+f.rec+`/env'
+grep -rl SENTINEL "$HOME" "${PI_CODING_AGENT_DIR:-/nonexistent}" > '`+f.rec+`/visible' 2>/dev/null
+exit 1
+`)
+
+	_, err := a.Restart(f.e.ctx(), f.request(probe))
+
+	require.Error(t, err, "the probe writes no journal")
+	env, err := os.ReadFile(filepath.Join(f.rec, "env"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(env), "SENTINEL", "no ambient credential or endpoint reaches the helper")
+	assert.NotContains(t, string(env), "HOME="+home+"\n", "not the operator's home")
+	visible, err := os.ReadFile(filepath.Join(f.rec, "visible"))
+	require.NoError(t, err)
+	assert.Empty(t, string(visible), "no provider config is readable from the helper's home or agent dir")
+}
+
+func TestRestartRefusesASymlinkedHostedBucket(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	external := filepath.Join(filepath.Dir(f.e.Backup), "external")
+	require.NoError(t, os.MkdirAll(external, 0o700))
+	bucket := a.Store.HostedProjectDir(adoptCwd)
+	require.NoError(t, os.MkdirAll(filepath.Dir(bucket), 0o700))
+	require.NoError(t, os.Symlink(external, bucket))
+
+	_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+	require.ErrorAs(t, err, &RestartError{})
+	assert.Equal(t, []string{"."}, tree(t, external), "nothing written outside the hosted store")
+	target, err := os.Readlink(bucket)
+	require.NoError(t, err)
+	assert.Equal(t, external, target, "the bucket is left as it was")
+	f.assertOriginalIntact(t)
+}
+
+func TestRestartRefusesWithoutEveryBlobVerifiedInTheBackup(t *testing.T) {
+	t.Parallel()
+	cases := map[string]func(t *testing.T, f *restartFixture, h string) LeaseQuery{
+		"gone during the guard": func(t *testing.T, f *restartFixture, h string) LeaseQuery {
+			return fakeLeases{OnQuery: func() {
+				for _, n := range []string{h, h + ".png"} {
+					_ = os.Remove(filepath.Join(f.e.Blobs, n))
+				}
+			}}
+		},
+		"wrong bytes already in the backup": func(t *testing.T, f *restartFixture, h string) LeaseQuery {
+			require.NoError(t, os.MkdirAll(filepath.Join(f.e.Backup, blobsDirName), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(f.e.Backup, blobsDirName, h), []byte("unrelated"), 0o600))
+			return fakeLeases{}
+		},
+	}
+	for name, leases := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			h := e.storeBlob(t, "image A")
+			f := newRestartFixtureIn(t, e, `{"type":"message","content":"blob:sha256:`+h+`"}`+"\n")
+			wrong, _ := os.ReadFile(filepath.Join(f.e.Backup, blobsDirName, h))
+			a := f.e.archiver(t, leases(t, f, h), nil, false)
+
+			_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+			require.ErrorAs(t, err, &RestartError{})
+			assert.Nil(t, f.restartsTree(t), "no archive unit published")
+			assert.Nil(t, f.hostedJournals(t, a), "no successor published")
+			if wrong != nil {
+				still, err := os.ReadFile(filepath.Join(f.e.Backup, blobsDirName, h))
+				require.NoError(t, err)
+				assert.Equal(t, wrong, still, "existing backup data is never overwritten")
+			}
+		})
+	}
+}
+
+func TestRestartPreservesAndVerifiesReferencedBlobs(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	h := e.storeBlob(t, "image A")
+	f := newRestartFixtureIn(t, e, `{"type":"message","content":"blob:sha256:`+h+`"}`+"\n")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+
+	_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+	require.NoError(t, err)
+	got, err := os.ReadFile(filepath.Join(f.e.Backup, blobsDirName, h))
+	require.NoError(t, err)
+	assert.Equal(t, "image A", string(got))
+}
+
+func TestRestartResolvesABareStockNameThroughPATHBeforeArchiving(t *testing.T) {
+	f := newRestartFixture(t, "")
+	stock := seedingStock(t, f.rec, "", "", 1)
+	t.Setenv("PATH", filepath.Dir(stock)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	req := f.request("omp")
+
+	res, err := a.Restart(f.e.ctx(), req)
+
+	require.NoError(t, err, "a bare -omp resolves through PATH, not the working directory")
+	assert.FileExists(t, res.Successor)
+
+	g := newRestartFixture(t, "")
+	t.Setenv("PATH", t.TempDir())
+	_, err = g.e.archiver(t, fakeLeases{}, nil, false).Restart(g.e.ctx(), g.request("omp"))
+	require.ErrorAs(t, err, &RestartError{})
+	assert.Nil(t, g.restartsTree(t), "an unresolvable stock refuses before any archive is published")
+}
+
+// syncFailBelowFS fails every directory sync below Under, after the rename it follows has committed.
+type syncFailBelowFS struct {
+	osFileSystem
+	Under string
+}
+
+func (f syncFailBelowFS) SyncDir(dir string) error {
+	if strings.HasPrefix(dir, f.Under) {
+		return syscall.EIO
+	}
+	return f.osFileSystem.SyncDir(dir)
+}
+
+func TestRestartReportsCommittedPlacementsWhoseSyncFails(t *testing.T) {
+	t.Parallel()
+	for name, under := range map[string]func(f *restartFixture, a Archiver) string{
+		"archive unit": func(f *restartFixture, _ Archiver) string {
+			return filepath.Join(f.e.Backup, restartsDirName)
+		},
+		"successor": func(_ *restartFixture, a Archiver) string { return a.Store.HostedProjectDir(adoptCwd) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newRestartFixture(t, "")
+			a := f.e.archiver(t, fakeLeases{}, nil, false)
+			a.Mover.FS = syncFailBelowFS{Under: under(f, a)}
+
+			res, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+			var placed PlacedError
+			require.ErrorAs(t, err, &placed, "a committed rename is reported as placed")
+			assert.ErrorIs(t, err, syscall.EIO)
+			assert.FileExists(t, res.Archive, "the placed archive is reported")
+			assert.Contains(t, []string{filepath.Dir(res.Archive), res.Successor}, placed.Path)
+			if name == "successor" {
+				assert.FileExists(t, res.Successor, "the placed successor is reported")
+			} else {
+				assert.Empty(t, res.Successor)
+				assert.NoFileExists(t, filepath.Join(f.rec, "calls"), "no seed after an undurable archive")
+			}
+			f.assertOriginalIntact(t)
+		})
+	}
+}
+
+func TestRestartRefusesASymlinkedArchiveDestination(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	require.NoError(t, os.MkdirAll(filepath.Join(f.e.Backup, restartsDirName), 0o700))
+	require.NoError(t, os.Symlink(filepath.Join(f.e.Sessions, "p"), filepath.Join(f.e.Backup, restartsDirName, "p")))
+
+	_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+	var bad BackupPathError
+	require.ErrorAs(t, err, &bad)
+	assert.Nil(t, f.hostedJournals(t, a))
+	f.assertOriginalIntact(t)
+}
+
+func TestRestartFinalCheckBeforeTheArchiveRenameVetoes(t *testing.T) {
+	t.Parallel()
+	for name, late := range map[string]func(f *restartFixture, held map[SessionID]bool){
+		"late lease": func(_ *restartFixture, held map[SessionID]bool) { held["X"] = true },
+		"late member": func(f *restartFixture, _ map[SessionID]bool) {
+			f.e.write(t, "p/x/Late.jsonl", header("L"), old)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newRestartFixture(t, "")
+			held := map[SessionID]bool{}
+			calls := 0
+			a := f.e.archiver(t, fakeLeases{Held: held, OnQuery: func() {
+				if calls++; calls == 2 {
+					late(f, held)
+				}
+			}}, nil, false)
+
+			_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+			var re RestartError
+			require.ErrorAs(t, err, &re)
+			assert.Equal(t, restartStepGuard, re.Step)
+			assert.Equal(t, 2, calls, "vetoed by the check right before the rename")
+			units, _ := filepath.Glob(filepath.Join(f.e.Backup, restartsDirName, "p", "x@*"))
+			assert.Empty(t, units, "no archive unit published")
+			assert.Nil(t, f.hostedJournals(t, a))
+		})
+	}
 }

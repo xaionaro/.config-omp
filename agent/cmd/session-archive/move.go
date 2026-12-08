@@ -192,9 +192,10 @@ func (m Mover) PreserveBlob(
 }
 
 // PublishUnit moves the staged unit src (a directory holding one complete group) to dst as one rename
-// (collisionUnique) and returns dst; an existing dst is a CollisionError.
+// (collisionUnique) and returns dst; an existing dst is a CollisionError. The parent sync after the rename goes
+// through m.FS; when it fails, dst is still returned with the error, since the unit is already placed.
 //
-// Example: dst, err := m.PublishUnit("/b/.session-archive-tmp/restart-1/unit", "/b/restarts/p/x@1-2-3-4").
+// Example: dst, err := m.PublishUnit("/b/.session-archive-tmp/restart-1/unit", "/b/restarts/p/x@0123456789abcdef").
 func (m Mover) PublishUnit(
 	src string,
 	dst string,
@@ -259,6 +260,8 @@ func (m Mover) placeAt(
 ) (string, error) {
 	err := m.direct(op, src, cand)
 	switch {
+	case err == nil && policy == collisionUnique:
+		return cand, m.FS.SyncDir(filepath.Dir(cand))
 	case err == nil:
 		return cand, syncDir(filepath.Dir(cand))
 	case errors.Is(err, unix.EEXIST) && policy == collisionPreserved:

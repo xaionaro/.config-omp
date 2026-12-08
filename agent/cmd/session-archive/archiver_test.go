@@ -648,8 +648,8 @@ func TestUsageFailure(t *testing.T) {
 		args []string
 		line string
 	}{
-		"no subcommand":      {nil, "usage: session-archive {unused|big|all|place|hosted-dir} [flags]"},
-		"unknown subcommand": {[]string{"gc"}, `unknown subcommand "gc", want unused, big, all, place or hosted-dir`},
+		"no subcommand":      {nil, "usage: session-archive {unused|big|all|place|hosted-dir|adopt|restart} [flags]"},
+		"unknown subcommand": {[]string{"gc"}, `unknown subcommand "gc", want unused, big, all, place, hosted-dir, adopt or restart`},
 		"extra argument":     {[]string{"all", "x"}, "unexpected arguments [x]"},
 		"help flag":          {[]string{"all", "-h"}, ""},    // the flag package already printed the usage text
 		"bad flag":           {[]string{"all", "-nope"}, ""}, // the flag package already printed it
