@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -40,7 +41,14 @@ func TestAdoptMovesStoppedGroupIntoHostedStoreKeepingBackup(t *testing.T) {
 	require.NoError(t, err)
 	hi, err := os.Stat(hosted)
 	require.NoError(t, err)
-	assert.True(t, os.SameFile(bi, hi), "backup is a second name of the original inode")
+	assert.False(t, os.SameFile(bi, hi), "backup is an independent copy, not a second name")
+	f, err := os.OpenFile(hosted, os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteString("{\"type\":\"stale-append\"}\n")
+	require.NoError(t, errors.Join(err, f.Close()))
+	backed, err := os.ReadFile(filepath.Join(backup, "x.jsonl"))
+	require.NoError(t, err)
+	assert.Equal(t, orig, backed, "a later append to the adopted journal does not reach the backup")
 }
 
 func TestAdoptRefusesWithoutMoving(t *testing.T) {

@@ -148,21 +148,55 @@ func (a Archiver) backupGroup(
 		if err != nil {
 			return err
 		}
-		if dst, err = a.Mover.Link(e.Path, dst); err != nil {
+		if dst, err = a.backupCopy(e, dst); err != nil {
 			return err
-		}
-		linked, err := os.Lstat(dst)
-		if err != nil {
-			return err
-		}
-		st, ok := linked.Sys().(*syscall.Stat_t)
-		if !ok || st.Ino != e.Version.Ino || uint64(st.Dev) != e.Version.Dev || !os.SameFile(info, linked) ||
-			linked.Size() != e.Version.Size || !linked.ModTime().Equal(e.Version.ModTime()) {
-			return AdoptError{Path: e.Path, Reason: Reason("backup " + dst + " is not the checked file")}
 		}
 		logger.Debugf(ctx, "backed up %s -> %s", e.Path, dst)
 	}
 	return nil
+}
+
+// backupCopy copies e's file into a scratch temp, moves it to dst (Mover.Move, never overwriting) and returns the
+// destination used. A copy, not a hard link: a stale writer's later append to the adopted inode must not reach the
+// backup. The source must still be e's checked inode, size and mtime after the copy (copyFile checks the copied
+// size), so the backup holds exactly the guarded bytes.
+//
+// Example: dst, err := a.backupCopy(e, "/b/sessions/p/x.jsonl").
+func (a Archiver) backupCopy(
+	e groupEntry,
+	dst string,
+) (_ string, _err error) {
+	if err := os.MkdirAll(a.Store.Scratch(), backupDirPerm); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(a.Store.Scratch(), "adopt-*")
+	if err != nil {
+		return "", err
+	}
+	placed := false
+	defer func() {
+		_err = errors.Join(_err, tmp.Close())
+		if !placed {
+			_err = errors.Join(_err, os.Remove(tmp.Name()))
+		}
+	}()
+	if _, err := copyFile(e.Path, tmp); err != nil {
+		return "", err
+	}
+	after, err := os.Lstat(e.Path)
+	if err != nil {
+		return "", err
+	}
+	st, ok := after.Sys().(*syscall.Stat_t)
+	if !ok || st.Ino != e.Version.Ino || uint64(st.Dev) != e.Version.Dev ||
+		after.Size() != e.Version.Size || !after.ModTime().Equal(e.Version.ModTime()) {
+		return "", AdoptError{Path: e.Path, Reason: reasonChanged}
+	}
+	if dst, err = a.Mover.Move(tmp.Name(), dst); err != nil {
+		return "", err
+	}
+	placed = true
+	return dst, nil
 }
 
 // adoptRefusal wraps a non-empty skip reason as an AdoptError, or returns nil.
