@@ -14,7 +14,25 @@ Tag every factual claim. An untagged claim or unpromoted T5 is not review eviden
 
 The current Job owner—its Orchestrator—assigns the Job's required workflow reviews. The Supervisor retains acceptance. A reviewer may use Helpers for bounded support, but personally establishes its independent baseline, verifies evidence, supplies its required verdict, and performs its assigned required E2E run. A Helper cannot replace any of those duties or carry conclusions into another independent review.
 
-On governed prod code, each critic applies [coding-policy enforcement](../../references/workflow-runtime/coding-policy-enforcement.md) through its own lane below; only Critic A audits full adherence.
+On governed prod code, each critic applies [coding-policy enforcement](../../references/workflow-runtime/coding-policy-enforcement.md) through its own lane below, and Critic A checks every applicable rule for adherence.
+
+## Coding-common owners
+
+The table names the primary owner of each [coding-common](../../coding-common/SKILL.md) section. Each primary owner explicitly checks its assigned rules and reports every applicable violation it finds, even if another lane passes. Grade and route findings under the existing rules for your role. Every lane reports violations it finds outside its assignments. Each cell starts with its default owner; exceptions assign only the named rule or aspect. Assign a language refinement to the owner of the common rule or aspect it refines. For an applicable rule or aspect with no mapped counterpart, C/quality own architecture, domain models, invariants, ownership and lifecycle; B/goal-fit own behavior or requirement fidelity and proof (goal-fit also owns comparative production-cost evidence); A/quality own the remaining compliance checks. Columns are code/design, respectively.
+
+| Section | Prod code | Code designs (Step 2) |
+|---|---|---|
+| [Engineering priorities](../../coding-common/SKILL.md#engineering-priorities) | C | quality |
+| [Design and APIs](../../coding-common/SKILL.md#design-and-apis) | C; A: *Read before using*; B: *Honor requirements and contracts* | quality; goal-fit: *Honor requirements and contracts* and *Recurring production cost* evidence |
+| [Design complexity](../../coding-common/SKILL.md#design-complexity) | C, including the migration boundary; A: migration tool absent from main code | quality |
+| [Organization and names](../../coding-common/SKILL.md#organization-and-names) | A; C: semantic grouping and specific naming | quality |
+| [Errors and concurrency](../../coding-common/SKILL.md#errors-and-concurrency) | B; C: fallback placement, lock scope and state split, serializable boundary values | quality |
+| [Documentation and maintenance](../../coding-common/SKILL.md#documentation-and-maintenance) | A; C: discoverable rationale, replacement comments, workaround smells | quality |
+| [Computational complexity](../../coding-common/SKILL.md#computational-complexity) | C | quality |
+| [Semantic integrity](../../coding-common/SKILL.md#semantic-integrity) | C | quality |
+| [Semantic consistency](../../coding-common/SKILL.md#semantic-consistency) | C, including rename strategy; A: mechanical rename propagation | quality |
+| [Locality, lifetime, and consistency](../../coding-common/SKILL.md#locality-lifetime-and-consistency) | A; B: references past logical lifetime; C: package-level state and lifetime ownership | quality |
+| [Inspiration ideas](../../coding-common/SKILL.md#inspiration-ideas): [Design and APIs](../../coding-common/SKILL.md#design-and-apis-1), [Concurrency](../../coding-common/SKILL.md#concurrency) | C | quality |
 
 ## Critic A — coding requirements
 

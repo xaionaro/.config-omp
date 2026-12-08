@@ -36,7 +36,7 @@ As the finding critic, make the [finding decisions](../SKILL.md#step-handoffs) f
 
 ## Selection vote
 
-For each design selection, the Job owner dispatches two fresh, mutually blind `critic-step2` critics in parallel on the same Explorer options. Both grade every option and strictly rank every option they do not REJECT. Goal-fit checks requirements, option scope, plan, proof, forecast and [recurring production cost](../../coding-common/SKILL.md#design-and-apis) evidence. Quality checks long-term health, interfaces, ownership and applicable coding requirements. Report material out-of-lens issues without waiving any hard requirement. A clean option needs no adverse grade.
+For each design selection, the Job owner dispatches two fresh, mutually blind `critic-step2` critics in parallel on the same Explorer options. Both grade every option and strictly rank every option they do not REJECT. Goal-fit checks requirements, option scope, plan, proof, forecast and [recurring production cost](../../coding-common/SKILL.md#design-and-apis) evidence. Quality checks long-term health, interfaces, ownership and applicable coding requirements. Each strictly owns its entries in the code-design column of the [coding-common owners](review.md#coding-common-owners) table. Report material out-of-lens issues without waiving any hard requirement. A clean option needs no adverse grade.
 
 REJECT a sourced wrong-shaped option or one that needs re-exploration. Make a bounded same-design correction CONDITIONAL; it binds if the option wins. A NIT is optional. Judgment without an applicable rule breach or concrete qualifying consequence informs ranking only. Proof and other hard-contract failures keep their own consequences.
 
