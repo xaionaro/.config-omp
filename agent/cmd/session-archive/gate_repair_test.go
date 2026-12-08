@@ -32,9 +32,7 @@ func TestGateCancelAfterReadBeforeExit(t *testing.T) {
 		var marker [1]byte
 		_, err := io.ReadFull(reader, marker[:])
 		ackResult <- err
-		if err == nil {
-			cancel()
-		}
+		cancel()
 	}()
 	resp, why, err := (OmpResumeVerifier{Binary: bin}).resume(ctx, "/mock/a.jsonl", dir)
 	_ = reader.Close()
