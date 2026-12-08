@@ -368,31 +368,44 @@ func (u *UnmetBound) edit(
 	dir string,
 	change func(*unmetrecord.Record) bool,
 ) error {
-	stale := false
-	var observed unmetrecord.Record
-	err := unmetrecord.Update(dir, u.Identity.Journal, func(cur *unmetrecord.Record) *unmetrecord.Record {
-		if cur == nil || cur.Episode != u.Episode || cur.Identity.Generation != u.Identity.Generation ||
-			cur.Identity.SessionID != u.Identity.SessionID || cur.Identity.GoalID != u.Identity.GoalID {
-			// This episode is gone, was replaced by a later one, or is not this handle's: the update is stale.
-			stale = true
-			return nil
-		}
-		next := *cur
-		if !change(&next) {
-			observed = *cur
-			return nil
-		}
-		observed = next
-		return &next
-	})
-	if err != nil {
+	txn := episodeEdit{Handle: u, Change: change}
+	if err := unmetrecord.Update(dir, u.Identity.Journal, txn.apply); err != nil {
 		return err
 	}
-	if stale {
+	if txn.Stale {
 		return StaleEpisodeError{Journal: u.Identity.Journal, Episode: u.Episode}
 	}
-	u.Record = observed
+	u.Record = txn.Observed
 	return nil
+}
+
+// episodeEdit carries an exact-episode mutation and its observed record across the locked store operation.
+//
+// Example: unmetrecord.Update(dir, journal, txn.apply).
+type episodeEdit struct {
+	Handle   *UnmetBound
+	Change   func(*unmetrecord.Record) bool
+	Observed unmetrecord.Record
+	Stale    bool
+}
+
+// apply proposes a write only when the exact current episode matches and the edit changes it.
+//
+// Example: a superseded nonce sets Stale and proposes no write.
+func (e *episodeEdit) apply(cur *unmetrecord.Record) *unmetrecord.Record {
+	u := e.Handle
+	if cur == nil || cur.Episode != u.Episode || cur.Identity.Generation != u.Identity.Generation ||
+		cur.Identity.SessionID != u.Identity.SessionID || cur.Identity.GoalID != u.Identity.GoalID {
+		e.Stale = true
+		return nil
+	}
+	next := *cur
+	if !e.Change(&next) {
+		e.Observed = *cur
+		return nil
+	}
+	e.Observed = next
+	return &next
 }
 
 // StaleEpisodeError is an update for an unmet-bound episode that no longer is the journal's record.

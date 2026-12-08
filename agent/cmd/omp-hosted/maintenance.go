@@ -549,9 +549,9 @@ func (m Maintainer) evaluate(
 
 // observeWriter is the one transition for a proved full stat v of the writer's file (the bound file, or one a fresh
 // sample just proved): it settles the episode before any growth, busy or cut outcome uses it. Another inode, or the
-// same file back at the bound, ends the old episode: its exact unsettled row retires with its old version, archive
-// and backup, its checkpoint and handle are dropped. Otherwise a parked refused row is refreshed under the record
-// lock and reactivated only while still outstanding and not cold-settled, and the active row follows v.
+// same file back at the bound, ends the old episode, retiring the exact unsettled row with its old facts.
+// A storage error keeps a parked handle and its checkpoint blocked until a later observation succeeds.
+// Otherwise the locked edit refreshes the parked row and reactivates it only if still outstanding and not cold-settled.
 //
 // Example: m.observeWriter(ctx, s, unmetrecord.VersionOf(info)).
 func (m Maintainer) observeWriter(
@@ -593,7 +593,8 @@ func (m Maintainer) observeWriter(
 	}
 }
 
-// retire ends an unsettled episode's watch, keeping its facts; a stale or settled row is left as it is.
+// retire reports whether the caller can drop the watch: retired, already settled/retired, or proven stale.
+// A non-stale storage failure is logged and returns false so a parked watch can be retained.
 //
 // Example: m.retire(ctx, s.record, "the journal's oversize episode ended").
 func (m Maintainer) retire(
@@ -658,9 +659,8 @@ func (m Maintainer) onWatchEvent(
 }
 
 // resumeRefusal settles a returning attachment's refused episode against the identity its Hello observed live:
-// another file ends the episode at once, and the old row's watch is retired with its facts (a cold result kept).
-// The same file, or no observed file, leaves the row parked: only a matching full stat (observeWriter) reactivates
-// it.
+// another file retires the old watch with its facts intact (including a cold result), unless storage fails and
+// the guard must stay parked. The same file or no identity leaves reactivation to a matching full stat.
 //
 // Example: s.version = liveIdentity(hello); m.resumeRefusal(ctx, s).
 func (m Maintainer) resumeRefusal(
@@ -821,7 +821,7 @@ func (m Maintainer) decide(
 	if !namesAttachment(status, s) {
 		return nil
 	}
-	v, ok := m.provedWriterVersion(ctx, s, status.LeafID)
+	v, ok := m.proveWriterVersionAndReportConflict(ctx, s, status.LeafID)
 	if !ok {
 		return nil
 	}

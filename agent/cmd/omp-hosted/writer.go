@@ -24,7 +24,7 @@ import (
 // liveIdentity is the writer identity an attachment binds to: the one the extension observed live in its Hello
 // frame. A Hello without one (a journal not yet materialized when the extension reported it, or a frame queued
 // after the exit) stays pending (zero) and authorizes nothing: a file found at the path later is bound only by
-// bindWriter's positive writer proof, never by a pathname stat.
+// a positive writer proof followed by observeWriter, never by a pathname stat alone.
 //
 // Example: s.version = liveIdentity(hello).
 func liveIdentity(hello ControlMessage) unmetrecord.Version {
@@ -54,14 +54,12 @@ func parseFileID(text string) (fileIdentity, bool) {
 	return fileIdentity{Dev: d, Ino: i}, true
 }
 
-// provedWriterVersion decides, on a fresh sample naming branch leaf leaf, whether the regular file now at the journal path is
-// the writer's journal, and returns its full stat for observeWriter: the identity already bound, or, checked once per
-// mismatch or first materialization, a file the generation's own stock process holds open for writing that carries
-// this session's header and the sampled leaf. Otherwise a replaced writer is reported once, the old identity stands
-// and nothing is decided.
+// proveWriterVersionAndReportConflict returns the full stat of the bound writer, or proves a new writer from
+// the generation's writable descriptor, matching session header and sampled leaf. A failed proof of a
+// replacement reports the conflict once; a successful new proof clears that notice state. Binding is separate.
 //
-// Example: if v, ok := m.provedWriterVersion(ctx, s, status.LeafID); ok { m.observeWriter(ctx, s, v) }.
-func (m Maintainer) provedWriterVersion(
+// Example: prove the writer from a status sample before passing its stat to observeWriter.
+func (m Maintainer) proveWriterVersionAndReportConflict(
 	ctx context.Context,
 	s *session,
 	leaf EntryID,

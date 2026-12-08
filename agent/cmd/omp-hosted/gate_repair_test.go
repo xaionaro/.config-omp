@@ -54,9 +54,12 @@ func TestGateParkedWriteFailure(t *testing.T) {
 			require.False(t, f.s.cuttable(), "failed durable reconciliation cannot enable a cut")
 			require.Nil(t, f.s.record, "failed durable reconciliation cannot activate the handle")
 			successor := f.s.gen
+			require.NoError(t, os.Chmod(f.m.UnmetDir, 0o700))
+			warnings := f.warnings(t)
 			f.m.bridgeUnavailable(context.Background(), f.s, "test disconnect")
 			require.Equal(t, refused.Record, f.recordOf(t, f.journal).Record)
-			require.NoError(t, os.Chmod(f.m.UnmetDir, 0o700))
+			require.Nil(t, f.s.record, "bridge loss must not activate a proposed episode")
+			require.Equal(t, warnings, f.warnings(t), "bridge loss must not report a new busy episode")
 			f.m.evaluate(context.Background(), f.s)
 			got := f.recordOf(t, f.journal)
 			if shrink {

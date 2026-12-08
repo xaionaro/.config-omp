@@ -1897,41 +1897,42 @@ func TestScopeLiveAttribution(t *testing.T) {
 		desc   liveScope
 		want   archivepolicy.Blocker
 		// cites is the path or session the display reason must be about; empty for no blocker.
-		cites string
+		cites    string
+		excludes string
 	}{
 		"L0 held T": {fakeLeases{Held: held("T")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, "T"},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, "[T]", ""},
 		"L1 held D, unknown T, no open FD": {fakeLeases{Held: held("D"), Unknown: held("T")},
 			liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}}, liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}},
-			archivepolicy.BlockerDescendant, "D"},
+			archivepolicy.BlockerDescendant, "[D]", "[T]"},
 		"L2 unknown T, open T": {fakeLeases{Unknown: held("T")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{openT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, openT},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, openT, ""},
 		"L3 unknown D, open D": {fakeLeases{Unknown: held("D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{openD}}, archivepolicy.BlockerDescendant, openD},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{openD}}, archivepolicy.BlockerDescendant, openD, ""},
 		"L4 held D, unknown T, open T": {fakeLeases{Held: held("D"), Unknown: held("T")},
 			liveScope{IDs: []SessionID{"T"}, Paths: []string{openT}}, liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}},
-			archivepolicy.BlockerTarget, openT},
+			archivepolicy.BlockerTarget, openT, ""},
 		"L5 held D only": {fakeLeases{Held: held("D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerDescendant, "D"},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerDescendant, "[D]", ""},
 		"L6a unknown T only": {fakeLeases{Unknown: held("T")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerUnknown, "T"},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerUnknown, "[T]", "held"},
 		"L6b unknown D only": {fakeLeases{Unknown: held("D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerUnknown, "D"},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerUnknown, "[D]", "held"},
 		"L7 open T only": {fakeLeases{}, liveScope{IDs: []SessionID{"T"}, Paths: []string{openT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, openT},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, openT, ""},
 		"L8 unknown D, open T": {fakeLeases{Unknown: held("D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{openT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, openT},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, openT, ""},
 		"L9 no lease or open FD": {fakeLeases{}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerNone, ""},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerNone, "", ""},
 		"LV1 no candidate paths, held D, unknown T": {fakeLeases{Held: held("D"), Unknown: held("T")},
-			liveScope{IDs: []SessionID{"T"}}, liveScope{IDs: []SessionID{"D"}}, archivepolicy.BlockerDescendant, "D"},
+			liveScope{IDs: []SessionID{"T"}}, liveScope{IDs: []SessionID{"D"}}, archivepolicy.BlockerDescendant, "[D]", "[T]"},
 		"LV2 both held": {fakeLeases{Held: held("T", "D")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
-			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, "T"},
+			liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, "[T]", "D"},
 		"LV3 held T, unknown D": {fakeLeases{Held: held("T"), Unknown: held("D")},
 			liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}}, liveScope{IDs: []SessionID{"D"}, Paths: []string{idleD}},
-			archivepolicy.BlockerTarget, "T"},
+			archivepolicy.BlockerTarget, "[T]", "D"},
 		"LV4 same id on both sides, held": {fakeLeases{Held: held("T")}, liveScope{IDs: []SessionID{"T"}, Paths: []string{idleT}},
-			liveScope{IDs: []SessionID{"T"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, "T"},
+			liveScope{IDs: []SessionID{"T"}, Paths: []string{idleD}}, archivepolicy.BlockerTarget, "[T]", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var queries [][]SessionID
@@ -1943,13 +1944,12 @@ func TestScopeLiveAttribution(t *testing.T) {
 			} else {
 				assert.Contains(t, string(live.Reason), tc.cites, "the reason is about the selected side's fact")
 			}
-			switch {
-			case strings.HasPrefix(name, "L1 "):
-				assert.NotContains(t, string(live.Reason), "[T]", "unknown target did not determine the reason")
-			case strings.HasPrefix(name, "L6b "):
+			if tc.excludes != "" {
+				assert.NotContains(t, string(live.Reason), tc.excludes, "the reason excludes unselected or unconfirmed evidence")
+			}
+			if tc.want == archivepolicy.BlockerUnknown {
+				assert.Contains(t, string(live.Reason), "inconclusive")
 				assert.NotContains(t, string(live.Reason), reasonAncestor, "an unknown descendant is not confirmed live")
-			case strings.HasPrefix(name, "LV2 "), strings.HasPrefix(name, "LV3 "):
-				assert.NotContains(t, string(live.Reason), "D", "the losing descendant is not cited")
 			}
 			require.Len(t, queries, 1, "one lease query for the union")
 			assert.Len(t, queries[0], len(slices.Compact(slices.Sorted(slices.Values(append(tc.target.IDs, tc.desc.IDs...))))),

@@ -49,7 +49,7 @@ const (
 
 	// reasonAncestor prefixes the Reason of an item kept because a live session reaches it through parentSession.
 	//
-	// Example: "ancestor of a live session: live: lease held [01a2...] unknown []".
+	// Example: "ancestor of a live session: live: lease held [01a2...]".
 	reasonAncestor Reason = "ancestor of a live session: "
 
 	// reasonNotTranscript is the Reason for a placement whose file has no session header.
@@ -190,8 +190,8 @@ type Liveness struct {
 }
 
 // leaseLiveness classifies a lease report alone, by precedence: a confirmed target hold, else a confirmed
-// descendant hold, else an id omp could not attribute (either side), else none. Each reason names the side it
-// stands for; only a descendant's reads "ancestor of a live session: ...".
+// descendant hold, else an id omp could not attribute (either side), else none. Only the selected fact is
+// displayed; a confirmed descendant hold uses the ancestor prefix, and unknown evidence is inconclusive.
 //
 // Example: live := leaseLiveness(report, isTarget).
 func leaseLiveness(
