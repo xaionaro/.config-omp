@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -248,10 +246,11 @@ func (a Archiver) Restart(
 	if !ok {
 		return RestartResult{}, RestartError{Path: path, Step: restartStepGuard, Reason: "no session header"}
 	}
-	headerCwd, err := entryCwd(mainEntry)
+	header, err := entryHeader(mainEntry)
 	if err != nil {
-		return RestartResult{}, restartFailure(path, restartStepGuard, "", err)
+		return RestartResult{}, RestartError{Path: path, Step: restartStepGuard, Reason: "no session header", Err: err}
 	}
+	headerCwd := header.Cwd
 	if !sameDir(headerCwd, req.Cwd) {
 		return RestartResult{}, RestartError{Path: path, Step: restartStepGuard,
 			Reason: Reason("session cwd " + headerCwd + " is not " + req.Cwd)}
@@ -347,36 +346,6 @@ func (a Archiver) restartGroup(path string) (Group, error) {
 		return Group{}, RestartError{Path: path, Step: restartStepGuard, Reason: "not a session's main transcript"}
 	}
 	return g, nil
-}
-
-// entryCwd returns the session header cwd of main's checked version: the header is read only while the file still
-// is that version, so the cwd and every later decision describe the same journal.
-//
-// Example: cwd, err := entryCwd(mainEntry).
-func entryCwd(main groupEntry) (_ string, _err error) {
-	f, err := openEntry(main)
-	if err != nil {
-		return "", err
-	}
-	defer closeJoin(&_err, f)
-	r := bufio.NewReaderSize(f, headerMaxPrefix)
-	for range adoptHeaderLines {
-		line, err := r.ReadSlice('\n')
-		if err != nil {
-			return "", RestartError{Path: main.Path, Step: restartStepGuard, Reason: "no session header", Err: err}
-		}
-		var h struct {
-			Type EntryType `json:"type"`
-			Cwd  string    `json:"cwd"`
-		}
-		if err := json.Unmarshal(line, &h); err != nil {
-			return "", RestartError{Path: main.Path, Step: restartStepGuard, Reason: "unparsable header", Err: err}
-		}
-		if h.Type == entrySession && h.Cwd != "" {
-			return h.Cwd, nil
-		}
-	}
-	return "", RestartError{Path: main.Path, Step: restartStepGuard, Reason: "no session header with cwd"}
 }
 
 // mainTranscript returns the checked entry and header ID of the group's main transcript path.

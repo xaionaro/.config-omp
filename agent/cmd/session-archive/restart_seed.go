@@ -265,7 +265,7 @@ func checkSeedEntries(
 		if e.Type == "" {
 			return "", SeedError{Journal: journal, Line: n, Problem: "entry without a type"}
 		}
-		if n == 1 && e.Type == entryTitle {
+		if n == 1 && isTitleSlotLine(s.Bytes()) {
 			continue
 		}
 		if logical++; logical == 1 && e.Type != entrySession {
@@ -298,7 +298,8 @@ func checkSeedEntries(
 	return headers[0].ID, nil
 }
 
-// RestartedError is an archive that already has a successor: a stopped version is restarted once.
+// RestartedError is an archive that already has a successor in the current hosted bucket: within that bucket an
+// archive gets at most one successor.
 //
 // Example: RestartedError{Archive: a, Successor: s}.
 type RestartedError struct {
@@ -345,7 +346,7 @@ func (a Archiver) refuseRestarted(
 	return nil
 }
 
-// headerParent returns the parentSession of path's session header among its first lines ("" without one).
+// headerParent returns the parentSession of path's session header ("" when it has none); read errors propagate.
 //
 // Example: parent, err := headerParent("/h/--p--/y.jsonl").
 func headerParent(path string) (_ string, _err error) {
@@ -354,21 +355,11 @@ func headerParent(path string) (_ string, _err error) {
 		return "", err
 	}
 	defer closeJoin(&_err, f)
-	r := bufio.NewReaderSize(f, headerMaxPrefix)
-	for range adoptHeaderLines {
-		line, err := r.ReadSlice('\n')
-		if len(line) == 0 {
-			return "", nil
-		}
-		var e seedEntry
-		if json.Unmarshal(line, &e) == nil && e.Type == entrySession {
-			return e.ParentSession, nil
-		}
-		if err != nil {
-			return "", nil
-		}
+	h, err := readSessionHeader(f)
+	if errors.Is(err, errNoSessionHeader) {
+		return "", nil
 	}
-	return "", nil
+	return h.ParentSession, err
 }
 
 // HostedDirError is a hosted project dir that is not a canonical real directory: a symlinked bucket could make the
@@ -386,7 +377,7 @@ func (e HostedDirError) Error() string {
 	return "hosted dir " + e.Dir + " is not a canonical directory"
 }
 
-// publishSuccessor checks cwd's hosted dir is a canonical real directory (no symlink anywhere on its path), moves
+// publishSuccessor checks every existing dir from the agent dir to cwd's hosted dir is a real directory (canonicalDir, before creating any), moves
 // the verified staged journal into it by rename without replacing anything, and checks the result is what
 // omp-hosted accepts for --resume: a canonical regular file directly in that dir. After the rename commits, any
 // failure returns the target with a PlacedError.
@@ -397,18 +388,9 @@ func (a Archiver) publishSuccessor(
 	cwd string,
 ) (string, error) {
 	project := a.Store.HostedProjectDir(cwd)
-	if err := os.MkdirAll(filepath.Dir(project), hostedDirPerm); err != nil {
+	if _, err := canonicalDir(filepath.Dir(a.Store.Hosted), hostedDirPerm, true, filepath.Base(a.Store.Hosted),
+		filepath.Base(project)); err != nil {
 		return "", err
-	}
-	if err := os.Mkdir(project, hostedDirPerm); err != nil && !errors.Is(err, os.ErrExist) {
-		return "", err
-	}
-	info, err := os.Lstat(project)
-	if err != nil {
-		return "", err
-	}
-	if resolved, err := filepath.EvalSymlinks(project); err != nil || resolved != project || !info.IsDir() {
-		return "", errors.Join(err, HostedDirError{Dir: project})
 	}
 	target := filepath.Join(project, filepath.Base(staged))
 	if err := a.Mover.FS.RenameNoReplace(staged, target); err != nil {
@@ -418,6 +400,7 @@ func (a Archiver) publishSuccessor(
 		return target, PlacedError{Path: target, Err: err}
 	}
 	resolved, err := filepath.EvalSymlinks(target)
+	var info os.FileInfo
 	if err == nil {
 		info, err = os.Lstat(target)
 	}

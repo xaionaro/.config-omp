@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,56 +22,74 @@ const (
 	restartKeyHexLen = 16
 )
 
-// BackupPathError is a backup directory that does not resolve to itself below the resolved backup root: a symlink
-// on the way could make a placement land elsewhere, even in the stock store.
+// DirPathError is a directory on the way to a placement that is not a real directory (a symlink or other file):
+// following it could make the placement, or a directory created for it, land outside its store.
 //
-// Example: BackupPathError{Dir: "/b/restarts/p", Resolved: "/s/p"}.
-type BackupPathError struct {
-	Dir      string
-	Resolved string
+// Example: DirPathError{Dir: "/b/restarts", Mode: fs.ModeSymlink}.
+type DirPathError struct {
+	Dir  string
+	Mode fs.FileMode
 }
 
-// Error names the directory and where it resolves.
+// Error names the directory and what it is instead.
 //
-// Example: "backup dir /b/restarts/p resolves to /s/p, outside the backup root".
-func (e BackupPathError) Error() string {
-	return "backup dir " + e.Dir + " resolves to " + e.Resolved + ", outside the backup root"
+// Example: "/b/restarts is not a real directory (L---------)".
+func (e DirPathError) Error() string {
+	return e.Dir + " is not a real directory (" + e.Mode.String() + ")"
 }
 
-// backupDir returns the directory parts below the backup root only when it resolves, symlink-free, to the same place
-// below the resolved backup root; with create it is made first, without, a missing dir is returned unchecked.
+// canonicalDir returns root/parts... after checking, component by component from root, that every existing one is
+// a real directory (no symlink) before anything is created: with create the missing components are made one by one
+// with perm; without, the path is returned as soon as one is missing. root itself (the configured store root) may
+// be reached through symlinks.
+//
+// Example: dir, err := canonicalDir(a.Store.Backup, backupDirPerm, true, restartsDirName, "--p--").
+func canonicalDir(
+	root string,
+	perm fs.FileMode,
+	create bool,
+	parts ...string,
+) (string, error) {
+	if create {
+		if err := os.MkdirAll(root, perm); err != nil {
+			return "", err
+		}
+	}
+	dir := root
+	for _, p := range parts {
+		dir = filepath.Join(dir, p)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			if !create {
+				return filepath.Join(append([]string{root}, parts...)...), nil
+			}
+			if err := os.Mkdir(dir, perm); err != nil && !errors.Is(err, fs.ErrExist) {
+				return "", err
+			}
+			info, err = os.Lstat(dir)
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", DirPathError{Dir: dir, Mode: info.Mode()}
+		}
+	}
+	return dir, nil
+}
+
+// backupDir is canonicalDir below the backup root.
 //
 // Example: dir, err := a.backupDir(true, restartsDirName, "--p--").
 func (a Archiver) backupDir(
 	create bool,
 	parts ...string,
 ) (string, error) {
-	dir := filepath.Join(append([]string{a.Store.Backup}, parts...)...)
-	if _, err := os.Lstat(dir); !create && errors.Is(err, fs.ErrNotExist) {
-		return dir, nil
-	}
-	if err := os.MkdirAll(a.Store.Backup, backupDirPerm); err != nil {
-		return "", err
-	}
-	root, err := filepath.EvalSymlinks(a.Store.Backup)
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(dir, backupDirPerm); err != nil {
-		return "", err
-	}
-	resolved, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", err
-	}
-	if want := filepath.Join(append([]string{root}, parts...)...); resolved != want {
-		return "", BackupPathError{Dir: dir, Resolved: resolved}
-	}
-	return dir, nil
+	return canonicalDir(a.Store.Backup, backupDirPerm, create, parts...)
 }
 
 // restartUnit returns the version-unique archive unit of group g: its name is the stem plus a digest of every
-// entry's relative path, type, size, mtime and inode, so a change anywhere in the group is another version.
+// entry's relative path, type, size, mtime, ctime and inode, so a change anywhere in the group is another version.
 //
 // Example: unit, err := a.restartUnit(g, entries) is "<backup>/restarts/--p--/x@0123456789abcdef".
 func (a Archiver) restartUnit(
@@ -84,8 +103,8 @@ func (a Archiver) restartUnit(
 			return "", err
 		}
 		v := e.Version
-		_, _ = fmt.Fprintf(h, "%s\x00%o\x00%d\x00%d\x00%d\x00%d\n", rel, v.Mode&syscall.S_IFMT, v.Size,
-			v.ModTime().UnixNano(), v.Dev, v.Ino)
+		_, _ = fmt.Fprintf(h, "%s\x00%o\x00%d\x00%d\x00%d\x00%d\x00%d\n", rel, v.Mode&syscall.S_IFMT, v.Size,
+			v.ModTime().UnixNano(), v.Ctim.Nano(), v.Dev, v.Ino)
 	}
 	parent, err := a.backupDir(false, restartsDirName, filepath.Base(g.Key.Project))
 	if err != nil {
@@ -96,8 +115,9 @@ func (a Archiver) restartUnit(
 }
 
 // archiveOrReuse returns the published unit of the checked group: an existing unit of this version is reused only
-// when it holds exactly the group's checked bytes (never merged into or replaced), and its blobs are preserved and
-// verified; otherwise archiveGroup publishes a new one.
+// when it holds exactly the group's checked bytes (never merged into or replaced), its blobs are preserved and
+// verified, the final guard (groupBlocker) still passes and its parent dir syncs, the same barriers a fresh unit
+// passes; otherwise archiveGroup publishes a new one. A reused unit whose sync fails is returned with a PlacedError.
 //
 // Example: unit, err := a.archiveOrReuse(ctx, g, entries, facts, work, unit).
 func (a Archiver) archiveOrReuse(
@@ -120,6 +140,13 @@ func (a Archiver) archiveOrReuse(
 	}
 	if err := a.preserveBlobsVerified(unit); err != nil {
 		return "", err
+	}
+	why, err := a.groupBlocker(ctx, g, entries, facts)
+	if err != nil || why != "" {
+		return "", restartFailure(g.Members[0], restartStepGuard, why, err)
+	}
+	if err := a.Mover.FS.SyncDir(filepath.Dir(unit)); err != nil {
+		return unit, PlacedError{Path: unit, Err: err}
 	}
 	return unit, nil
 }
@@ -157,6 +184,7 @@ func sameGroupBytes(
 		want[rel] = e
 	}
 	var got []string
+	// The walk lists every path below unit relative to it.
 	err := filepath.WalkDir(unit, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || path == unit {
 			return err
@@ -273,12 +301,12 @@ func (a Archiver) archiveGroup(
 	if err := a.preserveBlobsVerified(staged); err != nil {
 		return "", err
 	}
+	if _, err := a.backupDir(true, restartsDirName, filepath.Base(g.Key.Project)); err != nil {
+		return "", err
+	}
 	why, err := a.groupBlocker(ctx, g, entries, facts)
 	if err != nil || why != "" {
 		return "", restartFailure(g.Members[0], restartStepGuard, why, err)
-	}
-	if _, err := a.backupDir(true, restartsDirName, filepath.Base(g.Key.Project)); err != nil {
-		return "", err
 	}
 	published, err := a.Mover.PublishUnit(staged, unit)
 	switch {
@@ -338,54 +366,112 @@ func (e BlobVerifyError) Error() string {
 }
 
 // preserveBlobsVerified makes the backup hold, under every blob-store name, the exact bytes of every blob the
-// regular files under dir reference: a hash the blob store no longer holds, or a backup name (existing or just
-// placed) whose bytes do not hash to it, is a BlobVerifyError. It never overwrites an existing backup name.
+// regular files under dir reference, inside the checked backup custody (canonicalDir <backup>/blobs). A hash whose
+// bare name (the one stock reads) the blob store does not hold, a blob-store copy whose bytes do not hash to its name (checked before any backup name
+// is made), or a backup name that is not a regular file with those bytes is a BlobVerifyError. It never overwrites
+// an existing backup name.
 //
 // Example: err := a.preserveBlobsVerified(staged).
 func (a Archiver) preserveBlobsVerified(dir string) error {
 	var files []groupEntry
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	// collect lists every regular file under dir with its version for blobRefs.
+	collect := func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.Type().IsRegular() {
 			return err
 		}
 		v, err := statVersion(path)
 		files = append(files, groupEntry{Path: path, Version: v})
 		return err
-	})
-	if err != nil {
+	}
+	if err := filepath.WalkDir(dir, collect); err != nil {
 		return err
 	}
 	refs, err := blobRefs(files)
 	if err != nil || len(refs) == 0 {
 		return err
 	}
+	if _, err := a.backupDir(true, blobsDirName); err != nil {
+		return err
+	}
 	names, err := blobStoreNames(a.Store.Blobs)
 	if err != nil {
 		return BlobError{Step: listingBlobsStep, Err: err}
 	}
-	for _, h := range slices.Sorted(func(yield func(BlobHash) bool) {
-		for h := range refs {
-			if !yield(h) {
-				return
-			}
-		}
-	}) {
-		if len(names[h]) == 0 {
-			return BlobVerifyError{Hash: h, Problem: "missing from the blob store"}
+	for _, h := range slices.Sorted(maps.Keys(refs)) {
+		if !slices.Contains(names[h], string(h)) {
+			return BlobVerifyError{Hash: h, Problem: "bare blob missing from the blob store (stock reads only that name)"}
 		}
 		for _, name := range names[h] {
-			dst := a.Store.BlobBackupPath(name)
-			if err := a.Mover.PreserveBlob(filepath.Join(a.Store.Blobs, name), dst); err != nil {
-				return BlobError{Step: preservingBlobStep, Name: name, Err: err}
-			}
-			got, err := fileSHA256(dst)
-			if err != nil {
+			if err := a.preserveBlobName(h, name); err != nil {
 				return err
-			}
-			if got != h {
-				return BlobVerifyError{Hash: h, Problem: "backup copy " + dst + " has other bytes"}
 			}
 		}
 	}
 	return nil
+}
+
+// preserveBlobName places blob-store name (of hash h) in the backup only after its source hashes to h, then accepts
+// the backup name only as a regular file, opened without following a symlink, that hashes to h.
+//
+// Example: err := a.preserveBlobName(h, h+".png").
+func (a Archiver) preserveBlobName(
+	h BlobHash,
+	name string,
+) error {
+	src := filepath.Join(a.Store.Blobs, name)
+	dst := a.Store.BlobBackupPath(name)
+	if _, err := os.Lstat(dst); errors.Is(err, fs.ErrNotExist) {
+		got, err := noFollowSHA256(src)
+		if err != nil {
+			return errors.Join(err, BlobVerifyError{Hash: h, Problem: "blob store copy " + src + " unreadable"})
+		}
+		if got != h {
+			return BlobVerifyError{Hash: h, Problem: "blob store copy " + src + " has other bytes"}
+		}
+		if err := a.Mover.PreserveBlob(src, dst); err != nil {
+			return BlobError{Step: preservingBlobStep, Name: name, Err: err}
+		}
+	}
+	got, err := noFollowSHA256(dst)
+	if err != nil {
+		return errors.Join(err, BlobVerifyError{Hash: h, Problem: "backup copy " + dst + " is not a readable regular file"})
+	}
+	if got != h {
+		return BlobVerifyError{Hash: h, Problem: "backup copy " + dst + " has other bytes"}
+	}
+	return nil
+}
+
+// NotRegularError is a path that is not a regular file where one is required.
+//
+// Example: NotRegularError{Path: "/b/blobs/h", Mode: fs.ModeNamedPipe}.
+type NotRegularError struct {
+	Path string
+	Mode fs.FileMode
+}
+
+// Error names the path and its type.
+//
+// Example: "/b/blobs/h is not a regular file (p---------)".
+func (e NotRegularError) Error() string {
+	return e.Path + " is not a regular file (" + e.Mode.String() + ")"
+}
+
+// noFollowSHA256 hashes path, refusing a symlink (O_NOFOLLOW) or any non-regular file (checked on the open file).
+//
+// Example: sum, err := noFollowSHA256("/b/blobs/h").
+func noFollowSHA256(path string) (_ BlobHash, _err error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer closeJoin(&_err, f)
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", NotRegularError{Path: path, Mode: info.Mode()}
+	}
+	return readerSHA256(f)
 }

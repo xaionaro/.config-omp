@@ -648,13 +648,11 @@ func TestUsageFailure(t *testing.T) {
 		args []string
 		line string
 	}{
-		"no subcommand":      {nil, "usage: session-archive {unused|big|all|place|hosted-dir|adopt|restart} [flags]"},
-		"unknown subcommand": {[]string{"gc"}, `unknown subcommand "gc", want unused, big, all, place, hosted-dir, adopt or restart`},
-		"extra argument":     {[]string{"all", "x"}, "unexpected arguments [x]"},
-		"help flag":          {[]string{"all", "-h"}, ""},    // the flag package already printed the usage text
-		"bad flag":           {[]string{"all", "-nope"}, ""}, // the flag package already printed it
-		"hosted-dir no cwd":  {[]string{"hosted-dir"}, "-cwd is required"},
-		"hosted-dir empty":   {[]string{"hosted-dir", "-cwd", ""}, "-cwd is required"},
+		"extra argument":    {[]string{"all", "x"}, "unexpected arguments [x]"},
+		"help flag":         {[]string{"all", "-h"}, ""},    // the flag package already printed the usage text
+		"bad flag":          {[]string{"all", "-nope"}, ""}, // the flag package already printed it
+		"hosted-dir no cwd": {[]string{"hosted-dir"}, "-cwd is required"},
+		"hosted-dir empty":  {[]string{"hosted-dir", "-cwd", ""}, "-cwd is required"},
 	} {
 		line, isUsage := usageLine(run(ctx, tc.args, io.Discard))
 		assert.True(t, isUsage, name)
@@ -663,6 +661,28 @@ func TestUsageFailure(t *testing.T) {
 	_, isUsage := usageLine(LockHeldError{})
 	assert.False(t, isUsage, "an own failure is not a usage failure")
 	assert.Equal(t, "invalid flags", UsageError{Problem: flagsProblem}.Error(), "a nil Err never panics")
+}
+
+func TestUsageNamesEverySubcommand(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		args    []string
+		problem UsageProblem
+	}{
+		"no subcommand":      {nil, missingSubcommandProblem},
+		"unknown subcommand": {[]string{"gc"}, unknownSubcommandProblem},
+	} {
+		err := run(ctx, tc.args, io.Discard)
+		var ue UsageError
+		require.ErrorAs(t, err, &ue, name)
+		assert.Equal(t, tc.problem, ue.Problem, name)
+		line, isUsage := usageLine(err)
+		assert.True(t, isUsage, name)
+		for _, sub := range []string{"unused", "big", "all", "place", "hosted-dir", "adopt", "restart"} {
+			assert.Contains(t, line, sub, name)
+		}
+	}
 }
 
 // fakeRunner is an executable written once by TestMain, before any test forks: it sources the file "body" beside

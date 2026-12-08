@@ -65,8 +65,8 @@ func statVersion(path string) (fileVersion, error) {
 	return versionOf(path, info)
 }
 
-// stillChecked reports whether path is still the file of checked version v by inode, device, size and mtime, the
-// identity a checked copy rechecks after reading: a writer that rewrote or replaced it changes one of them.
+// stillChecked reports whether path is still the file of checked version v by inode, device, size, mtime and ctime,
+// the identity a checked copy rechecks after reading: a writer that rewrote or replaced it changes one of them.
 //
 // Example: if ok, err := stillChecked(e.Path, e.Version); !ok { the copy is not of the checked bytes }.
 func stillChecked(
@@ -78,7 +78,8 @@ func stillChecked(
 		return false, err
 	}
 	st, ok := after.Sys().(*syscall.Stat_t)
-	return ok && st.Ino == v.Ino && st.Dev == v.Dev && after.Size() == v.Size && after.ModTime().Equal(v.ModTime()), nil
+	return ok && st.Ino == v.Ino && st.Dev == v.Dev && after.Size() == v.Size && after.ModTime().Equal(v.ModTime()) &&
+		st.Ctim == v.Ctim, nil
 }
 
 const (

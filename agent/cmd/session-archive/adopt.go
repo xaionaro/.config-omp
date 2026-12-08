@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,11 +14,6 @@ import (
 )
 
 const (
-	// adoptHeaderLines is how many leading journal lines adopt reads for the session header (title slot, header).
-	//
-	// Example: a journal starting {"type":"title"...} then {"type":"session"...} finds its header on line 2.
-	adoptHeaderLines = 2
-
 	// hostedDirPerm is the mode of a hosted project dir adopt creates, matching omp-hosted's private session dir.
 	//
 	// Example: os.MkdirAll(project, hostedDirPerm).
@@ -75,14 +68,6 @@ func (a Archiver) Adopt(
 	if g.Key.Kind != GroupSession || len(g.Members) == 0 || g.Members[0] != path {
 		return "", AdoptError{Path: path, Reason: "not a session's main transcript"}
 	}
-	headerCwd, err := journalCwd(path)
-	if err != nil {
-		return "", err
-	}
-	if !sameDir(headerCwd, cwd) {
-		return "", AdoptError{Path: path, Reason: Reason("session cwd " + headerCwd + " is not " + cwd)}
-	}
-
 	entries, err := g.Entries()
 	if err != nil {
 		return "", err
@@ -90,6 +75,17 @@ func (a Archiver) Adopt(
 	facts, err := groupScope(entries)
 	if why, err := asChanged(err); err != nil || why != "" {
 		return "", errors.Join(err, adoptRefusal(path, why))
+	}
+	mainEntry, _, ok := mainTranscript(facts, path)
+	if !ok {
+		return "", AdoptError{Path: path, Reason: "no session header"}
+	}
+	header, err := entryHeader(mainEntry)
+	if err != nil {
+		return "", err
+	}
+	if !sameDir(header.Cwd, cwd) {
+		return "", AdoptError{Path: path, Reason: Reason("session cwd " + header.Cwd + " is not " + cwd)}
 	}
 	// The hosted dir is keyed by cwd as given, the same text omp-hosted passes to hosted-dir (Go's os.Getwd prefers
 	// $PWD, which may spell a symlinked path differently from the resolved cwd stock recorded in the header).
@@ -203,35 +199,6 @@ func adoptRefusal(
 		return nil
 	}
 	return AdoptError{Path: path, Reason: why}
-}
-
-// journalCwd returns the cwd of the session header among path's leading lines.
-//
-// Example: cwd, err := journalCwd("/s/p/x.jsonl").
-func journalCwd(path string) (_ string, _err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer closeJoin(&_err, f)
-	r := bufio.NewReaderSize(f, headerMaxPrefix)
-	for range adoptHeaderLines {
-		line, err := r.ReadSlice('\n')
-		if err != nil {
-			return "", fmt.Errorf("read header of %s: %w", path, err)
-		}
-		var h struct {
-			Type EntryType `json:"type"`
-			Cwd  string    `json:"cwd"`
-		}
-		if err := json.Unmarshal(line, &h); err != nil {
-			return "", fmt.Errorf("parse header of %s: %w", path, err)
-		}
-		if h.Type == entrySession && h.Cwd != "" {
-			return h.Cwd, nil
-		}
-	}
-	return "", AdoptError{Path: path, Reason: "no session header with cwd"}
 }
 
 // sameDir reports whether a and b name the same directory after resolving symlinks (falling back to cleaned text

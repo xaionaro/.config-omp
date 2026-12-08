@@ -105,20 +105,34 @@ func newRestartFixtureIn(
 	return f
 }
 
-// snapshot returns every regular file of the stock project dir with its bytes.
+// snapshot returns every entry of the stock project dir: a regular file's bytes, and a marker naming any other
+// type, so a stray directory or link shows as a difference too.
 func (f *restartFixture) snapshot(t *testing.T) map[string][]byte {
 	t.Helper()
+	return treeContents(t, filepath.Join(f.e.Sessions, "p"))
+}
+
+// treeContents maps every path below dir to its bytes (regular files) or "<type>" (anything else).
+func treeContents(
+	t *testing.T,
+	dir string,
+) map[string][]byte {
+	t.Helper()
 	out := map[string][]byte{}
-	project := filepath.Join(f.e.Sessions, "p")
-	for _, rel := range tree(t, project) {
-		path := filepath.Join(project, rel)
+	for _, rel := range tree(t, dir) {
+		if rel == "." {
+			continue
+		}
+		path := filepath.Join(dir, rel)
 		info, err := os.Lstat(path)
 		require.NoError(t, err)
-		if info.Mode().IsRegular() {
-			b, err := os.ReadFile(path)
-			require.NoError(t, err)
-			out[rel] = b
+		if !info.Mode().IsRegular() {
+			out[rel] = []byte("<" + info.Mode().Type().String() + ">")
+			continue
 		}
+		b, err := os.ReadFile(path)
+		require.NoError(t, err)
+		out[rel] = b
 	}
 	return out
 }
@@ -161,19 +175,10 @@ func (f *restartFixture) unitPath(t *testing.T, rel string) string {
 	return filepath.Join(f.unitDir(t), rel)
 }
 
-// unitBytes returns every file of the single restart unit with its bytes.
+// unitBytes returns treeContents of the single restart unit.
 func (f *restartFixture) unitBytes(t *testing.T) map[string][]byte {
 	t.Helper()
-	out := map[string][]byte{}
-	unit := f.unitDir(t)
-	for _, rel := range tree(t, unit) {
-		if info, err := os.Lstat(filepath.Join(unit, rel)); err == nil && info.Mode().IsRegular() {
-			b, err := os.ReadFile(filepath.Join(unit, rel))
-			require.NoError(t, err)
-			out[rel] = b
-		}
-	}
-	return out
+	return treeContents(t, f.unitDir(t))
 }
 
 // assertArchivedGroup checks the single restart unit holds exactly the stopped group's bytes.
@@ -215,11 +220,7 @@ func TestRestartPublishesArchiveAndLinkedSuccessor(t *testing.T) {
 	assert.True(t, strings.HasPrefix(unit, filepath.Join(f.e.Backup, restartsDirName)+string(filepath.Separator)),
 		"own backup namespace, not the sessions mirror")
 	assert.Equal(t, []string{".", ".x.jsonl.lock.os", "x", "x.jsonl", "x/Worker.jsonl"}, tree(t, unit), "complete group")
-	for rel, want := range f.before {
-		got, err := os.ReadFile(filepath.Join(unit, rel))
-		require.NoError(t, err)
-		assert.Equal(t, want, got, "archived %s byte-identical", rel)
-	}
+	assert.Equal(t, f.before, treeContents(t, unit), "archived group byte-identical")
 	ai, err := os.Stat(res.Archive)
 	require.NoError(t, err)
 	oi, err := os.Stat(f.main)
@@ -404,9 +405,10 @@ func TestRestartRejectsUnverifiedSeed(t *testing.T) {
 		exit      int
 		body      string
 		noReceipt bool
+		line      int
 	}{
 		"stock exit 1 without a journal": {body: "exit 1\n"},
-		"malformed":                      {header: goodHeader, lines: seed + "\n" + `"not an entry"`},
+		"malformed":                      {header: goodHeader, lines: seed + "\n" + `"not an entry"`, line: 3},
 		"same id as the old session":     {header: `{type:"session",version:3,id:"X",cwd:$cwd,parentSession:$p,forkTrigger:"linked"}`},
 		"other parent":                   {header: `{type:"session",version:3,id:"01b00000-0000-7000-8000-000000000001",cwd:$cwd,parentSession:"/other.jsonl",forkTrigger:"linked"}`},
 		"not linked":                     {header: `{type:"session",version:3,id:"01b00000-0000-7000-8000-000000000001",cwd:$cwd,parentSession:$p}`},
@@ -414,9 +416,10 @@ func TestRestartRejectsUnverifiedSeed(t *testing.T) {
 		"altered seed":                   {header: goodHeader, lines: `{type:"custom_message",customType:"` + restartSeedType + `",id:"s1",content:($s+"x"),display:true}`},
 		"oversize": {header: goodHeader, lines: seed + "\n" +
 			`{type:"custom",customType:"pad",data:("y"*` + strconv.Itoa(restartJournalLimit) + `)}`},
-		"seed before the header": {header: seed, lines: goodHeader},
-		"not a uuid":             {header: `{type:"session",version:3,id:"not-a-uuid",cwd:$cwd,parentSession:$p,forkTrigger:"linked"}`},
-		"no helper receipt":      {noReceipt: true},
+		"seed before the header":     {header: seed, lines: goodHeader},
+		"malformed title slot first": {header: `{type:"title",v:2,title:"t",updatedAt:"u",pad:""}`, lines: goodHeader + "\n" + seed},
+		"not a uuid":                 {header: `{type:"session",version:3,id:"not-a-uuid",cwd:$cwd,parentSession:$p,forkTrigger:"linked"}`},
+		"no helper receipt":          {noReceipt: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -441,6 +444,11 @@ func TestRestartRejectsUnverifiedSeed(t *testing.T) {
 			var re RestartError
 			require.ErrorAs(t, err, &re)
 			assert.Equal(t, restartStepSeed, re.Step)
+			if tc.line != 0 {
+				var se SeedError
+				require.ErrorAs(t, err, &se)
+				assert.Equal(t, tc.line, se.Line, "the failing physical line is named")
+			}
 			assert.Nil(t, f.hostedJournals(t, a), "no successor published")
 			f.assertArchivedGroup(t)
 			f.assertOriginalIntact(t)
@@ -556,8 +564,9 @@ func TestRestartRefusesWithoutEveryBlobVerifiedInTheBackup(t *testing.T) {
 			e := newEnv(t)
 			h := e.storeBlob(t, "image A")
 			f := newRestartFixtureIn(t, e, `{"type":"message","content":"blob:sha256:`+h+`"}`+"\n")
+			q := leases(t, f, h)
 			wrong, _ := os.ReadFile(filepath.Join(f.e.Backup, blobsDirName, h))
-			a := f.e.archiver(t, leases(t, f, h), nil, false)
+			a := f.e.archiver(t, q, nil, false)
 
 			_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
 
@@ -622,17 +631,25 @@ func (f syncFailBelowFS) SyncDir(dir string) error {
 
 func TestRestartReportsCommittedPlacementsWhoseSyncFails(t *testing.T) {
 	t.Parallel()
-	for name, under := range map[string]func(f *restartFixture, a Archiver) string{
-		"archive unit": func(f *restartFixture, _ Archiver) string {
-			return filepath.Join(f.e.Backup, restartsDirName)
+	cases := map[string]struct {
+		under  func(f *restartFixture, a Archiver) string
+		placed func(res RestartResult) string
+	}{
+		"archive unit": {
+			under:  func(f *restartFixture, _ Archiver) string { return filepath.Join(f.e.Backup, restartsDirName) },
+			placed: func(res RestartResult) string { return filepath.Dir(res.Archive) },
 		},
-		"successor": func(_ *restartFixture, a Archiver) string { return a.Store.HostedProjectDir(adoptCwd) },
-	} {
+		"successor": {
+			under:  func(_ *restartFixture, a Archiver) string { return a.Store.HostedProjectDir(adoptCwd) },
+			placed: func(res RestartResult) string { return res.Successor },
+		},
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newRestartFixture(t, "")
 			a := f.e.archiver(t, fakeLeases{}, nil, false)
-			a.Mover.FS = syncFailBelowFS{Under: under(f, a)}
+			a.Mover.FS = syncFailBelowFS{Under: tc.under(f, a)}
 
 			res, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
 
@@ -640,7 +657,7 @@ func TestRestartReportsCommittedPlacementsWhoseSyncFails(t *testing.T) {
 			require.ErrorAs(t, err, &placed, "a committed rename is reported as placed")
 			assert.ErrorIs(t, err, syscall.EIO)
 			assert.FileExists(t, res.Archive, "the placed archive is reported")
-			assert.Contains(t, []string{filepath.Dir(res.Archive), res.Successor}, placed.Path)
+			assert.Equal(t, tc.placed(res), placed.Path)
 			if name == "successor" {
 				assert.FileExists(t, res.Successor, "the placed successor is reported")
 			} else {
@@ -661,7 +678,7 @@ func TestRestartRefusesASymlinkedArchiveDestination(t *testing.T) {
 
 	_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
 
-	var bad BackupPathError
+	var bad DirPathError
 	require.ErrorAs(t, err, &bad)
 	assert.Nil(t, f.hostedJournals(t, a))
 	f.assertOriginalIntact(t)
@@ -697,4 +714,205 @@ func TestRestartFinalCheckBeforeTheArchiveRenameVetoes(t *testing.T) {
 			assert.Nil(t, f.hostedJournals(t, a))
 		})
 	}
+}
+
+func TestRestartReuseKeepsTheSyncBarrier(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	_, err := a.Restart(f.e.ctx(), f.request(stockScript(t, "exit 1\n")))
+	require.Error(t, err)
+	a.Mover.FS = syncFailBelowFS{Under: filepath.Join(f.e.Backup, restartsDirName)}
+
+	res, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+	var placed PlacedError
+	require.ErrorAs(t, err, &placed, "an undurable reused archive is reported as placed")
+	assert.FileExists(t, res.Archive)
+	assert.NoFileExists(t, filepath.Join(f.rec, "calls"), "no seed before the archive is durable")
+	assert.Nil(t, f.hostedJournals(t, a))
+
+	a.Mover.FS = osFileSystem{}
+	_, err = a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+	require.NoError(t, err)
+	assert.Equal(t, []string{".", restartSuccessorName}, f.hostedJournals(t, a), "exactly one successor")
+	f.assertOriginalIntact(t)
+}
+
+func TestRestartReuseFinalCheckVetoes(t *testing.T) {
+	t.Parallel()
+	for name, late := range map[string]func(f *restartFixture, held map[SessionID]bool){
+		"late lease": func(_ *restartFixture, held map[SessionID]bool) { held["X"] = true },
+		"late member": func(f *restartFixture, _ map[SessionID]bool) {
+			f.e.write(t, "p/x/Late.jsonl", header("L"), old)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newRestartFixture(t, "")
+			held := map[SessionID]bool{}
+			calls := 0
+			a := f.e.archiver(t, fakeLeases{Held: held, OnQuery: func() {
+				if calls++; calls == 4 {
+					late(f, held)
+				}
+			}}, nil, false)
+			_, err := a.Restart(f.e.ctx(), f.request(stockScript(t, "exit 1\n")))
+			require.Error(t, err)
+			require.Equal(t, 2, calls)
+
+			_, err = a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+			var re RestartError
+			require.ErrorAs(t, err, &re)
+			assert.Equal(t, restartStepGuard, re.Step)
+			assert.Equal(t, 4, calls, "the reuse is vetoed by its own final check")
+			assert.NoFileExists(t, filepath.Join(f.rec, "calls"), "stock never ran")
+			assert.Nil(t, f.hostedJournals(t, a))
+		})
+	}
+}
+
+func TestRestartRefusesUnverifiableBlobSources(t *testing.T) {
+	t.Parallel()
+	cases := map[string]func(t *testing.T, f *restartFixture, h string){
+		"corrupt blob store copy": func(t *testing.T, f *restartFixture, h string) {
+			for _, n := range []string{h, h + ".png"} {
+				p := filepath.Join(f.e.Blobs, n)
+				require.NoError(t, os.Remove(p))
+				require.NoError(t, os.WriteFile(p, []byte("corrupt"), 0o600))
+			}
+		},
+		"symlinked backup name": func(t *testing.T, f *restartFixture, h string) {
+			outside := filepath.Join(t.TempDir(), "same-bytes")
+			require.NoError(t, os.WriteFile(outside, []byte("image A"), 0o600))
+			require.NoError(t, os.MkdirAll(filepath.Join(f.e.Backup, blobsDirName), 0o700))
+			require.NoError(t, os.Symlink(outside, filepath.Join(f.e.Backup, blobsDirName, h)))
+		},
+	}
+	for name, prepare := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			h := e.storeBlob(t, "image A")
+			f := newRestartFixtureIn(t, e, `{"type":"message","content":"blob:sha256:`+h+`"}`+"\n")
+			prepare(t, f, h)
+			link, _ := os.Readlink(filepath.Join(f.e.Backup, blobsDirName, h))
+			a := f.e.archiver(t, fakeLeases{}, nil, false)
+
+			_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+			var bad BlobVerifyError
+			require.ErrorAs(t, err, &bad)
+			assert.Nil(t, f.hostedJournals(t, a))
+			if link == "" {
+				assert.NoFileExists(t, filepath.Join(f.e.Backup, blobsDirName, h), "no unverified blob is published")
+			} else {
+				got, err := os.Readlink(filepath.Join(f.e.Backup, blobsDirName, h))
+				require.NoError(t, err)
+				assert.Equal(t, link, got, "the existing name is left as it was")
+			}
+		})
+	}
+}
+
+func TestRestartCreatesNothingBelowASymlinkedAncestor(t *testing.T) {
+	t.Parallel()
+	cases := map[string]func(f *restartFixture, a Archiver) string{
+		"restarts": func(f *restartFixture, _ Archiver) string { return filepath.Join(f.e.Backup, restartsDirName) },
+		"hosted":   func(_ *restartFixture, a Archiver) string { return a.Store.Hosted },
+		"blobs":    func(f *restartFixture, _ Archiver) string { return filepath.Join(f.e.Backup, blobsDirName) },
+	}
+	for name, link := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			h := e.storeBlob(t, "image A")
+			f := newRestartFixtureIn(t, e, `{"type":"message","content":"blob:sha256:`+h+`"}`+"\n")
+			a := f.e.archiver(t, fakeLeases{}, nil, false)
+			external := t.TempDir()
+			at := link(f, a)
+			require.NoError(t, os.MkdirAll(filepath.Dir(at), 0o700))
+			require.NoError(t, os.RemoveAll(at))
+			require.NoError(t, os.Symlink(external, at))
+
+			_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+			var bad DirPathError
+			require.ErrorAs(t, err, &bad)
+			assert.Equal(t, []string{"."}, tree(t, external), "nothing is created through the symlink")
+			got, err := os.Readlink(at)
+			require.NoError(t, err)
+			assert.Equal(t, external, got)
+			f.assertOriginalIntact(t)
+		})
+	}
+}
+
+func TestRestartAcceptsStockTitleSlotFirst(t *testing.T) {
+	t.Parallel()
+	const slot = `{type:"title",v:1,title:"t",updatedAt:"2026-12-08T00:00:00Z",pad:"  ",source:"auto"}`
+	const hdr = `{type:"session",version:3,id:"01b00000-0000-7000-8000-000000000001",cwd:$cwd,parentSession:$p,forkTrigger:"linked"}`
+	const seed = `{type:"custom_message",customType:"` + restartSeedType + `",id:"s1",content:$s,display:true}`
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+
+	res, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, slot, hdr+"\n"+seed, 0)))
+
+	require.NoError(t, err, "a valid stock title slot may precede the header")
+	assert.Equal(t, SessionID("01b00000-0000-7000-8000-000000000001"), res.NewID)
+}
+
+func TestRestartVersionKeyIncludesCtime(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	_, err := a.Restart(f.e.ctx(), f.request(stockScript(t, "exit 1\n")))
+	require.Error(t, err)
+	first := f.restartsTree(t)
+	worker := filepath.Join(f.e.Sessions, "p", "x", "Worker.jsonl")
+	b, err := os.ReadFile(worker)
+	require.NoError(t, err)
+	same := []byte(strings.Repeat("z", len(b)-1) + "\n")
+	require.NoError(t, os.WriteFile(worker, same, 0o640))
+	require.NoError(t, os.Chtimes(worker, old, old))
+	f.before = f.snapshot(t)
+
+	res, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+	require.NoError(t, err, "a same-size rewrite with a restored mtime is a new version, not a mismatching reuse")
+	got, err := os.ReadFile(filepath.Join(filepath.Dir(res.Archive), "x", "Worker.jsonl"))
+	require.NoError(t, err)
+	assert.Equal(t, same, got)
+	assert.Len(t, f.restartsTree(t), len(first)+5, "a second complete unit")
+}
+
+func TestRestartRetriesACorrectedBlobSourceAndNeedsTheBareName(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	h := e.storeBlob(t, "image A")
+	f := newRestartFixtureIn(t, e, `{"type":"message","content":"blob:sha256:`+h+`"}`+"\n")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	bare := filepath.Join(f.e.Blobs, h)
+	require.NoError(t, os.Rename(bare, bare+".moved"))
+
+	_, err := a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+
+	var bad BlobVerifyError
+	require.ErrorAs(t, err, &bad, "a typed alias alone does not stand for the bare blob stock reads")
+	assert.NoFileExists(t, filepath.Join(f.e.Backup, blobsDirName, h+".png"))
+
+	require.NoError(t, os.Remove(bare+".moved"))
+	require.NoError(t, os.WriteFile(bare, []byte("corrupt"), 0o600))
+	_, err = a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+	require.ErrorAs(t, err, &bad)
+	assert.Equal(t, map[string][]byte{}, treeContents(t, filepath.Join(f.e.Backup, blobsDirName)), "no name is created from a wrong source")
+
+	require.NoError(t, os.Remove(bare))
+	require.NoError(t, os.WriteFile(bare, []byte("image A"), 0o600))
+	_, err = a.Restart(f.e.ctx(), f.request(seedingStock(t, f.rec, "", "", 0)))
+	require.NoError(t, err, "a corrected source is not poisoned by the earlier refusals")
+	got, err := os.ReadFile(filepath.Join(f.e.Backup, blobsDirName, h))
+	require.NoError(t, err)
+	assert.Equal(t, "image A", string(got))
 }
