@@ -54,6 +54,11 @@ const (
 	//
 	// Example: a blob preserved by an earlier group needs no new name.
 	collisionPreserved
+	// collisionUnique places a version-unique unit (a whole archived group): only dst, never merged, suffixed or
+	// replaced; an existing dst is a CollisionError and the source stays.
+	//
+	// Example: a second restart archive of the same session version is refused.
+	collisionUnique
 )
 
 // placeOp is the kind of placement: moving the source away, or giving it a second name.
@@ -186,6 +191,17 @@ func (m Mover) PreserveBlob(
 	return err
 }
 
+// PublishUnit moves the staged unit src (a directory holding one complete group) to dst as one rename
+// (collisionUnique) and returns dst; an existing dst is a CollisionError.
+//
+// Example: dst, err := m.PublishUnit("/b/.session-archive-tmp/restart-1/unit", "/b/restarts/p/x@1-2-3-4").
+func (m Mover) PublishUnit(
+	src string,
+	dst string,
+) (string, error) {
+	return m.place(placeMove, src, dst, collisionUnique)
+}
+
 // candidates lists the destinations policy allows for dst, in order.
 //
 // Example: m.candidates("/b/x", collisionSuffix) is ["/b/x", "/b/x.20261206T111201Z"].
@@ -196,7 +212,7 @@ func (m Mover) candidates(
 	switch policy {
 	case collisionSuffix:
 		return []string{dst, dst + "." + m.RunTime.UTC().Format(collisionSuffixLayout)}, nil
-	case collisionPreserved:
+	case collisionPreserved, collisionUnique:
 		return []string{dst}, nil
 	default:
 		return nil, UnknownValueError{Kind: collisionPolicyEnum, Value: int(policy)}
@@ -247,7 +263,7 @@ func (m Mover) placeAt(
 		return cand, syncDir(filepath.Dir(cand))
 	case errors.Is(err, unix.EEXIST) && policy == collisionPreserved:
 		return cand, nil
-	case errors.Is(err, unix.EEXIST) && first && op == placeMove:
+	case errors.Is(err, unix.EEXIST) && first && op == placeMove && policy == collisionSuffix:
 		return m.mergeIfDirs(src, cand)
 	case errors.Is(err, unix.EEXIST):
 		return "", nil

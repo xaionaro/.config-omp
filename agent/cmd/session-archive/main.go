@@ -157,6 +157,11 @@ const (
 	//
 	// Example: session-archive adopt -path ~/.omp/agent/sessions/--p--/x.jsonl -cwd /home/u/p.
 	subcommandAdopt
+	// subcommandRestart archives one stopped stock session and publishes a fresh hosted successor seeded with its
+	// handoff, leaving the original in place.
+	//
+	// Example: session-archive restart -path ~/.omp/agent/sessions/--p--/x.jsonl -cwd /home/u/p -handoff h.md.
+	subcommandRestart
 )
 
 // parseSubcommand maps a subcommand name to its value.
@@ -176,6 +181,8 @@ func parseSubcommand(name string) (subcommand, error) {
 		return subcommandHostedDir, nil
 	case "adopt":
 		return subcommandAdopt, nil
+	case "restart":
+		return subcommandRestart, nil
 	default:
 		return 0, UsageError{Problem: unknownSubcommandProblem, Name: name}
 	}
@@ -263,6 +270,20 @@ func run(
 			return UsageError{Problem: missingFlagProblem, Name: "path and -cwd"}
 		}
 		return runAdopt(ctx, roots, *path, *cwd, *dryRun, *lockWait, out)
+	case subcommandRestart:
+		req := RestartRequest{}
+		fset.StringVar(&req.Path, "path", "", "the stopped stock session's main transcript")
+		fset.StringVar(&req.Cwd, "cwd", "", "the project dir as `pwd` prints it where omp-hosted will run (must resolve to the header cwd)")
+		fset.StringVar(&req.HandoffFile, "handoff", "", "the reviewed handoff to seed; default: the session's latest /handoff compaction")
+		fset.StringVar(&req.Stock, "omp", ompBinary, "the stock omp that writes the seeded successor")
+		lockWait := fset.Duration("lock-wait", defaultPlaceLockWait, "how long to wait for a running archive run")
+		if err := parseFlags(fset, args[1:]); err != nil {
+			return err
+		}
+		if req.Path == "" || req.Cwd == "" {
+			return UsageError{Problem: missingFlagProblem, Name: "path and -cwd"}
+		}
+		return runRestart(ctx, roots, req, *lockWait, out)
 	default:
 		dryRun := fset.Bool("dry-run", false, "log planned actions and change nothing")
 		minAge := fset.Duration("min-age", defaultMinAge, "unused, all: minimum time since a group's newest modification")
