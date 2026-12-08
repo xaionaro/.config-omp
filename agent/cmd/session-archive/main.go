@@ -14,6 +14,9 @@
 //	            0 placed, 3 not compactable (original kept), 4 conflict, 1 failure (its line says whether the
 //	            original was already replaced)
 //	hosted-dir  print the private session dir omp-hosted gives omp for project dir -cwd
+//	adopt       move one stopped stock session (-path, its main transcript in ~/.omp/agent/sessions; -cwd, its
+//	            project dir as pwd prints it) with its whole group into the hosted store, after hard-linking every file into the
+//	            backup; prints the hosted journal for `omp-hosted run --resume`
 //
 // Backup layout: a session path <agent-dir>/<root>/<rel> (root sessions or hosted-sessions) goes to
 // <backup>/<root>/<rel>, a blob name N to <backup>/blobs/N; the tool's own temps live in
@@ -150,6 +153,10 @@ const (
 	//
 	// Example: session-archive hosted-dir -cwd /home/u/proj.
 	subcommandHostedDir
+	// subcommandAdopt moves one stopped stock session into the hosted store.
+	//
+	// Example: session-archive adopt -path ~/.omp/agent/sessions/--p--/x.jsonl -cwd /home/u/p.
+	subcommandAdopt
 )
 
 // parseSubcommand maps a subcommand name to its value.
@@ -167,6 +174,8 @@ func parseSubcommand(name string) (subcommand, error) {
 		return subcommandPlace, nil
 	case "hosted-dir":
 		return subcommandHostedDir, nil
+	case "adopt":
+		return subcommandAdopt, nil
 	default:
 		return 0, UsageError{Problem: unknownSubcommandProblem, Name: name}
 	}
@@ -242,6 +251,18 @@ func run(
 		}
 		_, err = fmt.Fprintln(out, store.HostedProjectDir(*cwd))
 		return err
+	case subcommandAdopt:
+		path := fset.String("path", "", "the stopped stock session's main transcript")
+		cwd := fset.String("cwd", "", "the project dir as `pwd` prints it where omp-hosted will run (must resolve to the header cwd)")
+		dryRun := fset.Bool("dry-run", false, "check and print the hosted path; change nothing")
+		lockWait := fset.Duration("lock-wait", defaultPlaceLockWait, "how long to wait for a running archive run")
+		if err := parseFlags(fset, args[1:]); err != nil {
+			return err
+		}
+		if *path == "" || *cwd == "" {
+			return UsageError{Problem: missingFlagProblem, Name: "path and -cwd"}
+		}
+		return runAdopt(ctx, roots, *path, *cwd, *dryRun, *lockWait, out)
 	default:
 		dryRun := fset.Bool("dry-run", false, "log planned actions and change nothing")
 		minAge := fset.Duration("min-age", defaultMinAge, "unused, all: minimum time since a group's newest modification")
