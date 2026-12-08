@@ -429,6 +429,9 @@ func (a Archiver) targetBlocker(
 	if now != t.Entry.Version {
 		return Liveness{Reason: reasonChanged}, nil
 	}
+	if err := a.Store.bindingIntact(); err != nil {
+		return Liveness{}, err
+	}
 	return Liveness{}, nil
 }
 

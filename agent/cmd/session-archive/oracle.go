@@ -58,11 +58,15 @@ const (
 	// Example: 1 MiB of stdout.
 	oracleOutputLimit = 1 << 20
 
-	// oracleSwitchID and oracleStateID correlate the two RPC requests of an adjudication with their responses.
+	// oracleSwitchID correlates the switch_session request of an adjudication with its response.
 	//
 	// Example: {"id":"session-archive-switch","type":"switch_session","sessionPath":"/o/snap-1/s/snapshot.log"}.
 	oracleSwitchID = "session-archive-switch"
-	oracleStateID  = "session-archive-state"
+
+	// oracleStateID correlates the get_state request of an adjudication with its response.
+	//
+	// Example: {"id":"session-archive-state","type":"get_state"}.
+	oracleStateID = "session-archive-state"
 
 	// oracleControlID is the session id of the valid control.
 	//
@@ -116,12 +120,15 @@ type HeaderOracle struct {
 	bwrap   string
 	root    string
 	timeout time.Duration
+	// create, when set, replaces the snapshot and control file creation (tests inject write failures through it).
+	create func(path string, perm os.FileMode) (io.WriteCloser, error)
 
-	mu       sync.Mutex
-	verdicts map[string]bool
-	checked  bool
-	disabled error
-	stats    OracleStats
+	mu        sync.Mutex
+	verdicts  map[string]error
+	certified int
+	checked   bool
+	disabled  error
+	stats     OracleStats
 }
 
 // OracleStats is the cost of one run's adjudications.
@@ -158,18 +165,54 @@ func (e OracleError) Unwrap() error {
 	return e.Err
 }
 
+// OracleLimit names one of the oracle's per-run bounds.
+//
+// Example: limitAttempts.
+type OracleLimit int
+
+const (
+	// limitAttempts is oracleMaxAttempts.
+	//
+	// Example: the 65th attempt.
+	limitAttempts OracleLimit = iota
+	// limitFileSize is oracleMaxFileBytes.
+	//
+	// Example: a 20 MiB spill.
+	limitFileSize
+	// limitSnapshotBytes is oracleMaxTotalBytes.
+	//
+	// Example: the run already copied 64 MiB.
+	limitSnapshotBytes
+)
+
+// String names the bound.
+//
+// Example: limitAttempts.String() is "attempts".
+func (l OracleLimit) String() string {
+	switch l {
+	case limitAttempts:
+		return "attempts"
+	case limitFileSize:
+		return "file size"
+	case limitSnapshotBytes:
+		return "snapshot bytes"
+	default:
+		return "OracleLimit(" + strconv.Itoa(int(l)) + ")"
+	}
+}
+
 // OracleBudgetError is an adjudication the run's bounds do not allow.
 //
-// Example: OracleBudgetError{Limit: "attempts"}.
+// Example: OracleBudgetError{Limit: limitAttempts}.
 type OracleBudgetError struct {
-	Limit string
+	Limit OracleLimit
 }
 
 // Error names the exhausted bound.
 //
 // Example: "run budget exhausted: attempts".
 func (e OracleBudgetError) Error() string {
-	return "run budget exhausted: " + e.Limit
+	return "run budget exhausted: " + e.Limit.String()
 }
 
 // OracleVerdictError is a stock run that gave no certifying answer.
@@ -201,9 +244,11 @@ func (e OracleOverlapError) Error() string {
 	return "oracle root " + e.Root + " overlaps " + e.Store
 }
 
-// NewHeaderOracle returns an oracle for the pinned stock build, sandboxed by the bwrap executable. Its private root
-// is made in the first of the runtime dir and the system temp dir that lies outside every store root, and is refused
-// when it still overlaps a store root or a runtime mount; Close removes it.
+// NewHeaderOracle returns an oracle for the pinned stock build, sandboxed by the bwrap executable. A store root (as
+// configured or resolved) that intersects a runtime mount the sandbox shows is refused. The private root is made in
+// the first of the runtime dir and /tmp that is neither a store root nor inside one (a store below the base is fine:
+// the root is its sibling), and the made child is refused when it still overlaps a store root or a runtime mount;
+// Close removes it.
 //
 // Example: o, err := NewHeaderOracle(build, bwrap, []string{store.Sessions, store.Backup}).
 func NewHeaderOracle(
@@ -211,10 +256,16 @@ func NewHeaderOracle(
 	bwrap string,
 	stores []string,
 ) (*HeaderOracle, error) {
-	resolved := make([]string, 0, len(stores))
+	var resolved []string
 	for _, s := range stores {
-		if s != "" {
-			resolved = append(resolved, resolvedOrClean(s))
+		if s == "" {
+			continue
+		}
+		for _, p := range []string{filepath.Clean(s), resolvedOrClean(s)} {
+			if err := overlapsAny(p, oracleRuntimeMounts); err != nil {
+				return nil, err
+			}
+			resolved = append(resolved, p)
 		}
 	}
 	var root string
@@ -224,7 +275,7 @@ func NewHeaderOracle(
 			continue
 		}
 		base = resolvedOrClean(base)
-		if err := overlapsAny(base, resolved); err != nil {
+		if err := insideAny(base, resolved); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -242,7 +293,7 @@ func NewHeaderOracle(
 	if err := errors.Join(overlapsAny(root, resolved), overlapsAny(root, oracleRuntimeMounts)); err != nil {
 		return nil, errors.Join(err, os.RemoveAll(root))
 	}
-	return &HeaderOracle{build: build, bwrap: bwrap, root: root, timeout: oracleTimeout, verdicts: map[string]bool{}}, nil
+	return &HeaderOracle{build: build, bwrap: bwrap, root: root, timeout: oracleTimeout, verdicts: map[string]error{}}, nil
 }
 
 // overlapsAny reports an OracleOverlapError when path is one of others, inside one, or contains one.
@@ -297,21 +348,24 @@ func (o *HeaderOracle) ordinary(u HeaderUncertainError) (bool, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	key := u.Path + "\x00" + refusalVersion(u.Version)
-	if refused, ok := o.verdicts[key]; ok {
-		if !refused {
-			return false, OracleVerdictError{Reason: "earlier in this run"}
+	if why, ok := o.verdicts[key]; ok {
+		if why != nil {
+			return false, why
 		}
 		if err := o.build.Check(); err != nil {
 			return false, err
 		}
-		if !stillVersion(u.Path, u.Version) {
-			return false, VersionChangedError{Path: u.Path}
+		if err := checkVersion(u.Path, u.Version); err != nil {
+			return false, err
 		}
 		return true, nil
 	}
 	o.stats.Versions++
 	err := o.adjudicate(context.Background(), u)
-	o.verdicts[key] = err == nil
+	o.verdicts[key] = err
+	if err == nil {
+		o.certified++
+	}
 	return err == nil, err
 }
 
@@ -322,7 +376,7 @@ func (o *HeaderOracle) ordinary(u HeaderUncertainError) (bool, error) {
 func (o *HeaderOracle) adjudicate(
 	ctx context.Context,
 	u HeaderUncertainError,
-) error {
+) (_err error) {
 	if !o.checked {
 		o.checked = true
 		o.disabled = o.runControls(ctx)
@@ -331,14 +385,17 @@ func (o *HeaderOracle) adjudicate(
 		return o.disabled
 	}
 	if u.Version.Size > oracleMaxFileBytes {
-		return OracleBudgetError{Limit: "file size"}
+		return OracleBudgetError{Limit: limitFileSize}
 	}
 	dir, err := o.attempt(u.Version.Size)
 	if err != nil {
 		return err
 	}
-	// The attempt's private dir, snapshot included, goes at the attempt boundary, also after a partial copy.
-	defer func() { _ = os.RemoveAll(dir) }()
+	// The attempt's private dir, snapshot included, goes at the attempt boundary, also after a partial copy; a
+	// failed removal voids the certificate.
+	//
+	// Example: a snapshot left behind turns a refusal into a protected uncertainty with the removal error.
+	defer func() { _err = errors.Join(_err, os.RemoveAll(dir)) }()
 	snap, sum, err := o.snapshot(u, dir)
 	if err != nil {
 		return err
@@ -353,8 +410,8 @@ func (o *HeaderOracle) adjudicate(
 	if err := errors.Join(o.build.Check(), unchangedSnapshot(snap, sum)); err != nil {
 		return err
 	}
-	if !stillVersion(u.Path, u.Version) {
-		return VersionChangedError{Path: u.Path}
+	if err := checkVersion(u.Path, u.Version); err != nil {
+		return err
 	}
 	return nil
 }
@@ -365,9 +422,9 @@ func (o *HeaderOracle) adjudicate(
 func (o *HeaderOracle) attempt(size int64) (string, error) {
 	switch {
 	case o.stats.Attempts >= oracleMaxAttempts:
-		return "", OracleBudgetError{Limit: "attempts"}
+		return "", OracleBudgetError{Limit: limitAttempts}
 	case o.stats.Bytes+size > oracleMaxTotalBytes:
-		return "", OracleBudgetError{Limit: "snapshot bytes"}
+		return "", OracleBudgetError{Limit: limitSnapshotBytes}
 	}
 	o.stats.Attempts++
 	return os.MkdirTemp(o.root, "attempt-")
@@ -405,7 +462,7 @@ func (e OracleControlError) Unwrap() error {
 //
 // Example: err := o.runControls(ctx).
 func (o *HeaderOracle) runControls(ctx context.Context) error {
-	cwd := filepath.Join(o.root, "cwd")
+	cwd := newOracleLayout(o.root).Cwd
 	for _, c := range []struct {
 		name    string
 		content string
@@ -435,15 +492,23 @@ func (o *HeaderOracle) runControl(
 	if err != nil {
 		return err
 	}
+	// The control's attempt dir goes when the control ends; a failed removal fails the control.
+	//
+	// Example: an undeletable control dir disables the oracle for the run.
 	defer func() { _err = errors.Join(_err, os.RemoveAll(dir)) }()
 	snap := filepath.Join(dir, "control-"+name, "snapshot.log")
 	if err := os.Mkdir(filepath.Dir(snap), 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(snap, []byte(content), privateFilePerm); err != nil {
+	f, err := o.createFile(snap, privateFilePerm)
+	if err != nil {
 		return err
 	}
-	o.stats.Bytes += int64(len(content))
+	written, err := io.WriteString(f, content)
+	o.stats.Bytes += int64(written)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
 	got, err := o.run(ctx, snap, oracleControlID)
 	if err != nil {
 		return err
@@ -475,18 +540,27 @@ func (o *HeaderOracle) snapshot(
 	if err := os.Mkdir(filepath.Dir(snap), 0o700); err != nil {
 		return "", "", err
 	}
-	dst, err := os.OpenFile(snap, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o400)
+	dst, err := o.createFile(snap, 0o400)
 	if err != nil {
 		return "", "", err
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, v.Size+1))
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, v.Size))
 	o.stats.Bytes += n
 	if err := errors.Join(err, dst.Close()); err != nil {
 		return "", "", err
 	}
-	if n != v.Size || !stillVersion(u.Path, u.Version) {
+	// One byte of lookahead, kept in memory, tells the observed end from growth.
+	var extra [1]byte
+	grown, err := src.Read(extra[:])
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", "", err
+	}
+	if n != v.Size || grown != 0 {
 		return "", "", ExtentMismatchError{Path: u.Path}
+	}
+	if err := checkVersion(u.Path, u.Version); err != nil {
+		return "", "", err
 	}
 	return snap, hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -508,15 +582,22 @@ func unchangedSnapshot(
 	return nil
 }
 
-// stillVersion reports whether path is still exactly version v.
+// checkVersion returns nil when path is still exactly version v, the stat failure when it cannot be read, and a
+// VersionChangedError when it is another version.
 //
-// Example: if !stillVersion(p, v) { keep it protected }.
-func stillVersion(
+// Example: if err := checkVersion(p, v); err != nil { keep it protected }.
+func checkVersion(
 	path string,
 	v fileVersion,
-) bool {
+) error {
 	now, err := statVersion(path)
-	return err == nil && now == v
+	switch {
+	case err != nil:
+		return err
+	case now != v:
+		return VersionChangedError{Path: path}
+	}
+	return nil
 }
 
 // run asks the pinned build, in the sandbox, to switch to snap and report its state, and classifies the answer
@@ -530,6 +611,8 @@ func (o *HeaderOracle) run(
 ) (oracleVerdict, error) {
 	start := time.Now()
 	// The elapsed time of every launch, also a failed one, is charged to the run.
+	//
+	// Example: a 30 s timeout adds 30 s to Stats().Elapsed.
 	defer func() { o.stats.Elapsed += time.Since(start) }()
 	runCtx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
@@ -568,10 +651,11 @@ type oracleFrame struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-// classifyStockRun maps stock's stdout to a verdict: every line must be a JSON frame, either a notice frame
-// (oracleNoticeFrames) or one of the two correlated responses, each exactly once. verdictRefused needs the switch
-// to fail with exactly stockRefusal(snap) and the state not to be the snapshot; verdictLoaded needs the switch to
-// succeed uncancelled and the state to name exactly snap and controlID. Anything else is an OracleVerdictError.
+// classifyStockRun maps stock's stdout to a verdict: every line must be a well-formed JSON frame (wellFormedFrame),
+// either a notice frame (oracleNoticeFrames) or one of the two correlated responses, each exactly once.
+// verdictRefused needs the switch to fail with exactly stockRefusal(snap) and a coherent state that is not the
+// snapshot; verdictLoaded needs the switch to succeed uncancelled and the state to name exactly snap and controlID.
+// Anything else is an OracleVerdictError.
 //
 // Example: v, err := classifyStockRun(snap, "", stdout).
 func classifyStockRun(
@@ -585,14 +669,17 @@ func classifyStockRun(
 	for s.Scan() {
 		var f oracleFrame
 		if err := json.Unmarshal(s.Bytes(), &f); err != nil {
-			return verdictProtected, OracleVerdictError{Reason: "a stdout line is no RPC frame"}
+			return verdictProtected, errors.Join(OracleVerdictError{Reason: "a stdout line is no RPC frame"}, err)
+		}
+		if err := wellFormedFrame(s.Bytes(), f); err != nil {
+			return verdictProtected, err
 		}
 		switch {
 		case f.Type == "response" && f.ID == oracleSwitchID && f.Command == "switch_session" && sw == nil:
 			sw = &f
 		case f.Type == "response" && f.ID == oracleStateID && f.Command == "get_state" && st == nil:
 			st = &f
-		case f.ID == "" && slices.Contains(oracleNoticeFrames, f.Type) || f.Type == "extension_ui_request":
+		case f.Type != "response" && slices.Contains(oracleNoticeFrames, f.Type):
 		default:
 			return verdictProtected, OracleVerdictError{Reason: "unexpected frame " + strconv.Quote(f.Type)}
 		}
@@ -600,19 +687,16 @@ func classifyStockRun(
 	if err := s.Err(); err != nil {
 		return verdictProtected, err
 	}
-	if sw == nil || st == nil || sw.Success == nil || st.Success == nil || !*st.Success {
+	if sw == nil || st == nil || !*st.Success {
 		return verdictProtected, OracleVerdictError{Reason: "the correlated responses are incomplete"}
 	}
-	var state struct {
-		SessionFile *string `json:"sessionFile"`
-		SessionID   string  `json:"sessionId"`
-	}
-	if err := json.Unmarshal(st.Data, &state); err != nil {
-		return verdictProtected, OracleVerdictError{Reason: "unreadable state"}
+	state, err := sessionState(st.Data)
+	if err != nil {
+		return verdictProtected, err
 	}
 	loadedSnap := state.SessionFile != nil && *state.SessionFile == snap
 	if !*sw.Success {
-		if sw.Error == nil || *sw.Error != stockRefusal(snap) || len(sw.Data) != 0 || loadedSnap {
+		if *sw.Error != stockRefusal(snap) || loadedSnap {
 			return verdictProtected, OracleVerdictError{Reason: "the switch failed without the exact refusal"}
 		}
 		return verdictRefused, nil
@@ -625,6 +709,84 @@ func classifyStockRun(
 		return verdictProtected, OracleVerdictError{Reason: "stock loaded or kept another session"}
 	}
 	return verdictLoaded, nil
+}
+
+// rpcSessionState is the part of stock's RpcSessionState (rpc-types.ts) the oracle requires: a session id and the
+// two activity flags every state carries; sessionFile is absent for a session without a file.
+//
+// Example: {"sessionId":"01a2...","sessionFile":"/o/snap/snapshot.log","isStreaming":false,"isCompacting":false}.
+type rpcSessionState struct {
+	SessionFile  *string `json:"sessionFile"`
+	SessionID    string  `json:"sessionId"`
+	IsStreaming  *bool   `json:"isStreaming"`
+	IsCompacting *bool   `json:"isCompacting"`
+}
+
+// sessionState decodes a successful get_state payload and requires it to be a coherent state object.
+//
+// Example: state, err := sessionState(st.Data).
+func sessionState(data json.RawMessage) (rpcSessionState, error) {
+	var state rpcSessionState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return rpcSessionState{}, errors.Join(OracleVerdictError{Reason: "get_state returned no session state"}, err)
+	}
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) || state.SessionID == "" || state.IsStreaming == nil ||
+		state.IsCompacting == nil {
+		return rpcSessionState{}, OracleVerdictError{Reason: "get_state returned no coherent session state"}
+	}
+	return state, nil
+}
+
+// wellFormedFrame checks the fields stock's frame types require (rpc-types.ts): a ready frame its protocol version,
+// a command list update its commands, an extension UI request its id and method, and a response its command,
+// success, and either data (success) or an error (failure), never both.
+//
+// Example: err := wellFormedFrame(line, f).
+func wellFormedFrame(
+	line []byte,
+	f oracleFrame,
+) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(line, &fields); err != nil {
+		return errors.Join(OracleVerdictError{Reason: "a stdout line is no JSON object"}, err)
+	}
+	// present reports whether every key is in the frame with a non-null value.
+	//
+	// Example: present("protocolVersion") is false for {"type":"ready"}.
+	present := func(keys ...string) bool {
+		for _, k := range keys {
+			if v, ok := fields[k]; !ok || bytes.Equal(v, []byte("null")) {
+				return false
+			}
+		}
+		return true
+	}
+	var ok bool
+	switch f.Type {
+	case "ready":
+		ok = present("protocolVersion")
+	case "available_commands_update":
+		ok = present("commands") && bytes.HasPrefix(bytes.TrimSpace(fields["commands"]), []byte("["))
+	case "extension_ui_request":
+		ok = f.ID != "" && present("method")
+	case "advisor_cost_changed":
+		ok = true
+	case "response":
+		_, hasErr := fields["error"]
+		switch {
+		case f.Command == "" || f.Success == nil:
+		case *f.Success:
+			ok = present("data") && !hasErr
+		default:
+			ok = f.Error != nil && !present("data")
+		}
+	default:
+		ok = true
+	}
+	if !ok {
+		return OracleVerdictError{Reason: "malformed " + strconv.Quote(f.Type) + " frame"}
+	}
+	return nil
 }
 
 // stockRefusal is stock's invalid-header refusal for path, as session-manager.ts builds it (no escaping).
@@ -649,9 +811,9 @@ func (o *HeaderOracle) command(
 	if err := o.build.Check(); err != nil {
 		return nil, err
 	}
-	private := []string{"home", "run", "agent", "tmp", "cwd", "sessions"}
-	for _, d := range private {
-		if err := os.MkdirAll(filepath.Join(o.root, d), 0o700); err != nil {
+	l := newOracleLayout(o.root)
+	for _, d := range l.dirs() {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
 	}
@@ -660,17 +822,17 @@ func (o *HeaderOracle) command(
 	for _, m := range oracleRuntimeMounts {
 		args = append(args, "--ro-bind-try", m, m)
 	}
-	for _, d := range private {
-		args = append(args, "--bind", filepath.Join(o.root, d), filepath.Join(o.root, d))
+	for _, d := range l.dirs() {
+		args = append(args, "--bind", d, d)
 	}
 	snapMount := "--ro-bind"
 	if writable {
 		snapMount = "--bind"
 	}
 	args = append(args, snapMount, filepath.Dir(snap), filepath.Dir(snap), "--dev", "/dev", "--proc", "/proc",
-		"--chdir", filepath.Join(o.root, "cwd"), "--",
+		"--chdir", l.Cwd, "--",
 		"/proc/self/fd/"+strconv.Itoa(stockbuild.AnchoredFD), "--mode", "rpc", "--no-extensions",
-		"--provider", "openai", "--model", "gpt-4o-mini", "--session-dir", filepath.Join(o.root, "sessions"))
+		"--provider", "openai", "--model", "gpt-4o-mini", "--session-dir", l.Sessions)
 	cmd := exec.CommandContext(ctx, o.bwrap, args...)
 	requests, err := oracleRequests(snap)
 	if err != nil {
@@ -678,16 +840,15 @@ func (o *HeaderOracle) command(
 	}
 	cmd.Stdin = bytes.NewReader(requests)
 	cmd.ExtraFiles = []*os.File{o.build.File()}
-	home := filepath.Join(o.root, "home")
 	cmd.Env = []string{
-		"HOME=" + home,
-		"PI_CODING_AGENT_DIR=" + filepath.Join(o.root, "agent"),
-		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
-		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
-		"XDG_STATE_HOME=" + filepath.Join(home, ".local", "state"),
-		"XDG_CACHE_HOME=" + filepath.Join(home, ".cache"),
-		"XDG_RUNTIME_DIR=" + filepath.Join(o.root, "run"),
-		"TMPDIR=" + filepath.Join(o.root, "tmp"),
+		"HOME=" + l.Home,
+		"PI_CODING_AGENT_DIR=" + l.Agent,
+		"XDG_CONFIG_HOME=" + filepath.Join(l.Home, ".config"),
+		"XDG_DATA_HOME=" + filepath.Join(l.Home, ".local", "share"),
+		"XDG_STATE_HOME=" + filepath.Join(l.Home, ".local", "state"),
+		"XDG_CACHE_HOME=" + filepath.Join(l.Home, ".cache"),
+		"XDG_RUNTIME_DIR=" + l.Run,
+		"TMPDIR=" + l.Tmp,
 		"PATH=/usr/bin:/bin",
 		// Not a credential: stock only needs some key to start a session. It grants no access, the sandbox has no
 		// network, and none of the user's files are mounted.
@@ -695,6 +856,8 @@ func (o *HeaderOracle) command(
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	// Cancel kills the whole process group bwrap leads, so no stock child outlives the timeout.
+	//
+	// Example: a hung stock is killed with SIGKILL to -pgid at the deadline.
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = childWaitDelay
 	return cmd, nil
@@ -763,4 +926,83 @@ func newRunOracle(
 	}
 	logger.Debugf(ctx, "stock header oracle: %s pinned as %s", stock, build.Witness())
 	return o, nil
+}
+
+// insideAny reports an OracleOverlapError when path is one of others or inside one.
+//
+// Example: err := insideAny("/tmp", []string{"/tmp"}).
+func insideAny(
+	path string,
+	others []string,
+) error {
+	for _, o := range others {
+		if within(path, o) {
+			return OracleOverlapError{Root: path, Store: o}
+		}
+	}
+	return nil
+}
+
+// bindingIntact rechecks the pinned build when this run certified any file ordinary, so a move or replacement that
+// may rest on a certificate is never made after the build changed; with no oracle or no certificate it needs no
+// stock at all.
+//
+// Example: if err := a.Store.bindingIntact(); err != nil { return err }.
+func (s Store) bindingIntact() error {
+	if s.Headers == nil {
+		return nil
+	}
+	s.Headers.mu.Lock()
+	defer s.Headers.mu.Unlock()
+	if s.Headers.certified == 0 {
+		return nil
+	}
+	return s.Headers.build.Check()
+}
+
+// createFile creates a new private file for a snapshot or control, exclusively.
+//
+// Example: f, err := o.createFile(snap, 0o400).
+func (o *HeaderOracle) createFile(
+	path string,
+	perm os.FileMode,
+) (io.WriteCloser, error) {
+	if o.create != nil {
+		return o.create(path, perm)
+	}
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+}
+
+// oracleLayout is the oracle's private sandbox layout under its root: every dir is created, bound writable into
+// the sandbox, and named in stock's environment and flags from this one value.
+//
+// Example: l := newOracleLayout(o.root); cmd.Env = append(cmd.Env, "HOME="+l.Home).
+type oracleLayout struct {
+	Home     string
+	Run      string
+	Agent    string
+	Tmp      string
+	Cwd      string
+	Sessions string
+}
+
+// newOracleLayout returns the layout under root.
+//
+// Example: l := newOracleLayout("/run/user/1000/session-archive-oracle-1").
+func newOracleLayout(root string) oracleLayout {
+	return oracleLayout{
+		Home:     filepath.Join(root, "home"),
+		Run:      filepath.Join(root, "run"),
+		Agent:    filepath.Join(root, "agent"),
+		Tmp:      filepath.Join(root, "tmp"),
+		Cwd:      filepath.Join(root, "cwd"),
+		Sessions: filepath.Join(root, "sessions"),
+	}
+}
+
+// dirs lists every private dir of the layout.
+//
+// Example: for _, d := range l.dirs() { args = append(args, "--bind", d, d) }.
+func (l oracleLayout) dirs() []string {
+	return []string{l.Home, l.Run, l.Agent, l.Tmp, l.Cwd, l.Sessions}
 }

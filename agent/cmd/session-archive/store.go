@@ -819,7 +819,13 @@ func readHeader(
 		if eof {
 			c, err := decideLeadingValue(head, eof)
 			if c != nil || err != nil {
-				return c, errors.Join(err, confirmVersion(src, opened, path))
+				if err != nil {
+					return nil, err
+				}
+				if err := confirmVersion(src, opened, path); err != nil {
+					return nil, err
+				}
+				return c, nil
 			}
 			return recoverHeader(src, opened, path, head, true)
 		}

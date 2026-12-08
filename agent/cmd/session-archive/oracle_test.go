@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,13 +66,13 @@ func classifyWith(
 const (
 	fakeReadRequests = `read -r a; read -r b
 p=$(printf '%s' "$a" | sed -n 's/.*"sessionPath":"\([^"]*\)".*/\1/p')
-echo '{"type":"ready"}'
+echo '{"type":"ready","protocolVersion":1}'
 `
 	fakeRefuse = `printf '{"id":"session-archive-switch","type":"response","command":"switch_session","success":false,"error":"Cannot resume session \\"%s\\": the session header is missing or malformed. The file was not modified."}\n' "$p"
-echo '{"id":"session-archive-state","type":"response","command":"get_state","success":true,"data":{"sessionFile":"/x/other.jsonl","sessionId":"z"}}'
+echo '{"id":"session-archive-state","type":"response","command":"get_state","success":true,"data":{"sessionFile":"/x/other.jsonl","sessionId":"z","isStreaming":false,"isCompacting":false}}'
 `
 	fakeLoad = `printf '{"id":"session-archive-switch","type":"response","command":"switch_session","success":true,"data":{"cancelled":false}}\n'
-printf '{"id":"session-archive-state","type":"response","command":"get_state","success":true,"data":{"sessionFile":"%s","sessionId":"` + oracleControlID + `"}}\n' "$p"
+printf '{"id":"session-archive-state","type":"response","command":"get_state","success":true,"data":{"sessionFile":"%s","sessionId":"` + oracleControlID + `","isStreaming":false,"isCompacting":false}}\n' "$p"
 `
 )
 
@@ -154,6 +156,12 @@ func TestStockOracleAcceptsOnlyTheExactCorrelatedRefusal(t *testing.T) {
 		"no state response":       {strings.SplitN(fakeRefuse, "\n", 2)[0] + "\n", false},
 		"loaded instead":          {fakeLoad, false},
 		"killed":                  {"kill -9 $$\n", false},
+		"null state":              {strings.Replace(fakeRefuse, `"data":{"sessionFile":"/x/other.jsonl","sessionId":"z","isStreaming":false,"isCompacting":false}`, `"data":null`, 1), false},
+		"empty state":             {strings.Replace(fakeRefuse, `"data":{"sessionFile":"/x/other.jsonl","sessionId":"z","isStreaming":false,"isCompacting":false}`, `"data":{}`, 1), false},
+		"state with an error":     {strings.Replace(fakeRefuse, `"success":true,"data"`, `"success":true,"error":"x","data"`, 1), false},
+		"no-file state":           {strings.Replace(fakeRefuse, `"sessionFile":"/x/other.jsonl",`, "", 1), true},
+		"commands without a list": {fakeRefuse + `echo '{"type":"available_commands_update"}'` + "\n", false},
+		"ready without a version": {fakeRefuse + `echo '{"type":"ready"}'` + "\n", false},
 		"timeout":                 {"sleep 5\n", false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -250,11 +258,17 @@ done
 	require.NoError(t, err, "no store, home or temp dir is visible to stock")
 	assert.Equal(t, roleOrdinary, c)
 
-	e.write(t, "p/x/local/1559.log", "----\n\"session\"\n", old)
+	e.write(t, "p/x/local/1559.log", "----\n\"session\" spill of the dry run\n", old)
 	e.write(t, "p/x.jsonl", header("X"), old)
+	for _, d := range []string{"p/x/local", "p/x"} {
+		require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, d), old, old))
+	}
+	before := o.Stats().Attempts
 	a := e.archiver(t, fakeLeases{}, nil, true)
 	a.Store.Headers = o
 	require.NoError(t, a.All(e.ctx()), "a dry run adjudicates in the same sandbox")
+	assert.Greater(t, o.Stats().Attempts, before, "a fresh adjudication of the dry run's own file")
+	assert.Contains(t, e.Log.String(), "would move", "and the group is planned")
 	assert.Nil(t, tree(t, e.Backup), "and writes nothing")
 }
 
@@ -331,4 +345,131 @@ esac
 	_, err := classifyWith(t, o, "x.log", "----\n\"session\"\n")
 
 	require.ErrorAs(t, err, &OracleControlError{}, "a valid control that loaded another path certifies nothing")
+}
+
+func TestStockOracleRefusesStoresInTheRuntimeView(t *testing.T) {
+	t.Parallel()
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		t.Skip("bwrap is not installed")
+	}
+	alias := filepath.Join(t.TempDir(), "etc-alias")
+	require.NoError(t, os.Symlink("/etc", alias))
+	for name, store := range map[string]string{"under /usr": "/usr/share/omp-store", "alias of /etc": alias} {
+		build, err := stockbuild.Select(fakeStock(t, fakeRefuse))
+		require.NoError(t, err)
+		_, err = NewHeaderOracle(build, bwrap, []string{store})
+		require.ErrorAs(t, err, &OracleOverlapError{}, name)
+		_ = build.Close()
+	}
+}
+
+func TestStockOracleRootIsASiblingOfAStoreInTmp(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	store, err := os.MkdirTemp("/tmp", "oracle-store-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(store) })
+
+	o := testOracle(t, fakeStock(t, fakeRefuse), store)
+
+	assert.False(t, within(o.root, store) || within(store, o.root), "a disjoint private sibling")
+	assert.Equal(t, "/tmp", filepath.Dir(o.root))
+}
+
+// changeBuildOnQuery rewrites the pinned fake build in place on every lease query (the last one included).
+type changeBuildOnQuery struct {
+	fakeLeases
+	build   string
+	queries *int
+}
+
+func (c changeBuildOnQuery) Query(ctx context.Context, ids []SessionID) (LeaseReport, error) {
+	if *c.queries++; *c.queries >= 1 {
+		if err := os.WriteFile(c.build, []byte("#!/bin/sh\n# changed during the final query\nexit 1\n"), 0o700); err != nil {
+			return LeaseReport{}, err
+		}
+	}
+	return c.fakeLeases.Query(ctx, ids)
+}
+
+func TestFinalGuardsRecheckTheBinding(t *testing.T) {
+	t.Parallel()
+	for name, setup := range map[string]func(e *testEnv) (string, func(a Archiver) error){
+		"unused": func(e *testEnv) (string, func(a Archiver) error) {
+			e.group(t, "x", old, "")
+			e.write(t, "p/x/local/1559.log", "----\n\"session\"\n", old)
+			for _, d := range []string{"p/x/local", "p/x"} {
+				require.NoError(t, os.Chtimes(filepath.Join(e.Sessions, d), old, old))
+			}
+			return filepath.Join(e.Backup, sessionsDirName, "p/x.jsonl"), func(a Archiver) error { return a.Unused(e.ctx()) }
+		},
+		"big": func(e *testEnv) (string, func(a Archiver) error) {
+			e.write(t, "p/x.jsonl", header("X"), testNow)
+			e.write(t, "p/x/local/1559.log", "----\n\"session\"\n", old)
+			e.sparse(t, "p/x/tool.log", "x", testBigLimit+1, old)
+			return filepath.Join(e.Backup, sessionsDirName, "p/x/tool.log"), func(a Archiver) error { return a.Big(e.ctx()) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			moved, run := setup(e)
+			stock := fakeStock(t, fakeRefuse)
+			queries := 0
+			a := e.archiver(t, changeBuildOnQuery{build: stock, queries: &queries}, nil, false)
+			a.Store.Headers = testOracle(t, stock)
+
+			err := run(a)
+
+			require.ErrorAs(t, err, &stockbuild.ModifiedError{}, "a build changed during the last query stops the move")
+			assert.NoFileExists(t, moved)
+		})
+	}
+}
+
+// partialWriter accepts limit bytes, then fails.
+type partialWriter struct {
+	limit int
+}
+
+func (w *partialWriter) Write(p []byte) (int, error) {
+	if len(p) > w.limit {
+		n := w.limit
+		w.limit = 0
+		return n, os.ErrClosed
+	}
+	w.limit -= len(p)
+	return len(p), nil
+}
+
+func (w *partialWriter) Close() error { return nil }
+
+func TestStockOracleCountsPartialWrites(t *testing.T) {
+	t.Parallel()
+	o := testOracle(t, fakeStock(t, fakeRefuse))
+	o.create = func(string, os.FileMode) (io.WriteCloser, error) { return &partialWriter{limit: 10}, nil }
+
+	_, err := classifyWith(t, o, "x.log", "----\n\"session\"\n")
+
+	require.ErrorAs(t, err, &OracleControlError{})
+	require.ErrorIs(t, err, os.ErrClosed, "the write failure is the reason")
+	assert.EqualValues(t, 10, o.Stats().Bytes, "bytes written before the failure are charged")
+	assert.Equal(t, 1, o.Stats().Attempts)
+}
+
+func TestStockOracleKeepsTheOriginalReasonAcrossTheCache(t *testing.T) {
+	t.Parallel()
+	o := testOracle(t, fakeStock(t, `echo '{"type":"surprise"}'`+"\n"))
+	path := filepath.Join(t.TempDir(), "x.log")
+	require.NoError(t, os.WriteFile(path, []byte("----\n\"session\"\n"), 0o600))
+	s := Store{Headers: o}
+
+	_, first := s.classifyVertex(path)
+	_, second := s.classifyVertex(path)
+
+	var a, b OracleVerdictError
+	require.ErrorAs(t, first, &a)
+	require.ErrorAs(t, second, &b)
+	assert.Equal(t, a, b, "the cached reason is the original one")
+	assert.Equal(t, 3, o.Stats().Attempts)
 }

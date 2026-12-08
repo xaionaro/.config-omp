@@ -396,6 +396,8 @@ func runArchiveDuty(
 		store.Headers = oracle
 		defer closeJoin(&_err, oracle)
 		// The run's adjudication cost is logged after the duty, beside its outcome.
+		//
+		// Example: "stock header oracle: 9 uncertain versions, 11 attempts, 441116 snapshot bytes, 31.6s, disabled: <nil>".
 		defer func() {
 			s := oracle.Stats()
 			logger.Infof(ctx, "stock header oracle: %d uncertain versions, %d attempts, %d snapshot bytes, %v, disabled: %v",

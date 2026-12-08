@@ -179,7 +179,25 @@ func TestKnownEOFBeforeTheObservedSizeIsAnExtentMismatch(t *testing.T) {
 	t.Cleanup(func() { _ = f.Close() })
 	v.Size = 37
 
-	_, err = readHeader(f, v, path)
-
+	c, err := readHeader(f, v, path)
 	require.ErrorAs(t, err, &ExtentMismatchError{}, "14 bytes then EOF never stand for 37")
+	assert.Nil(t, c, "and no class comes with it")
+}
+
+func TestKnownEOFWithOnlyAVersionChangeIsABareSkip(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "x.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(header("H")), 0o600))
+	v, err := statVersion(path)
+	require.NoError(t, err)
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+	v.Ino++
+
+	c, err := readHeader(f, v, path)
+
+	assert.Nil(t, c)
+	_, bare := err.(VersionChangedError)
+	assert.True(t, bare, "a bare VersionChangedError, which asChanged treats as a skip: %v", err)
 }
