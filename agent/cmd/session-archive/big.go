@@ -206,6 +206,13 @@ func (a Archiver) archiveBig(
 		return err
 	}
 	if a.DryRun {
+		if _, transcript := t.Class.Transcript(); transcript {
+			if why := a.rememberedRefusal(ctx, t); why != "" {
+				logger.Infof(ctx, "would keep %s in place, still over %d bytes (unchanged since refused): %s",
+					t.Entry.Path, a.BigLimit, why)
+				return nil
+			}
+		}
 		n, why, err := a.preserveTargetBlobs(ctx, t)
 		if err != nil || why != "" {
 			logSkip(ctx, t.Entry.Path, why)

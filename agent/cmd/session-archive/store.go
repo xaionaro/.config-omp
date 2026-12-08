@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -786,12 +787,14 @@ type headerSource interface {
 	Stat() (fs.FileInfo, error)
 }
 
-// readHeader classifies src, the opened file path at version opened: a transcriptClass when its first parsed value,
-// after an optional title slot, is a session header, roleOrdinary when the leading bytes establish another first
-// value (decideLeadingValue) or when no session spelling occurs anywhere in the observed file (proveNoHeader). The
-// read starts at headerScanLimit and grows, continuing the same read, to headerMaxPrefix while the leading value is
-// not established. Otherwise the result is a HeaderUncertainError, a VersionChangedError or the read error; a nil
-// error always comes with a class. Production code reaches it only through classifyOpened.
+// readHeader classifies src, the opened file path at version opened, the way omp's loaders find a session header:
+// they skip physical lines that do not parse and take the first value that does, after an optional title slot on the
+// first physical line, as the header. It streams physical lines (recordScan): a transcriptClass when that first value
+// is a session header, roleOrdinary when it is any other value, and roleOrdinary at a stable EOF of the observed
+// version when no line parses. A line longer than headerMaxPrefix is not parsed: one holding a session spelling, or
+// one that could be a value followed by a later header, leaves the file undecided. The result is then a
+// HeaderUncertainError; a byte past the observed extent, a VersionChangedError or a read error also never yields a
+// class. A nil error always comes with a class. Production code reaches it only through classifyOpened.
 //
 // Example: c, err := readHeader(f, v, ".../x.jsonl"); h, ok := c.Transcript().
 func readHeader(
@@ -799,48 +802,23 @@ func readHeader(
 	opened fileVersion,
 	path string,
 ) (fileClass, error) {
-	var head []byte
-	for _, limit := range []int{headerScanLimit, headerMaxPrefix} {
-		// One byte of lookahead distinguishes a newline at the boundary from a line that continues past it.
-		var eof bool
-		var err error
-		if head, eof, err = readPrefix(src, head, limit+1); err != nil {
-			return nil, err
-		}
-		c, err := decideLeadingValue(head, eof)
-		if c != nil || err != nil {
-			return c, err
-		}
+	s := recordScan{r: bufio.NewReaderSize(src, headerMaxPrefix), path: path, size: opened.Size}
+	c, err := s.firstRecord()
+	if c != nil || err != nil {
+		return c, err
 	}
-	if err := proveNoHeader(src, opened, path, head); err != nil {
+	info, err := src.Stat()
+	if err != nil {
 		return nil, err
 	}
-	return roleOrdinary, nil
-}
-
-// readPrefix continues reading r into head until head holds n bytes or r reports EOF; eof reports that EOF. Any
-// other error is returned, also when its read delivered bytes; io.ReadFull would drop such an error on an exact fill,
-// and io.ErrUnexpectedEOF from r is an error, not EOF.
-//
-// Example: head, eof, err := readPrefix(f, head, headerScanLimit+1).
-func readPrefix(
-	r io.Reader,
-	head []byte,
-	n int,
-) ([]byte, bool, error) {
-	head = slices.Grow(head, n-len(head))
-	for len(head) < n {
-		read, err := r.Read(head[len(head):n])
-		head = head[:len(head)+read]
-		switch {
-		case err == nil:
-		case errors.Is(err, io.EOF):
-			return head, true, nil
-		default:
-			return head, false, err
-		}
+	now, err := versionOf(path, info)
+	if err != nil {
+		return nil, err
 	}
-	return head, false, nil
+	if now != opened {
+		return nil, VersionChangedError{Path: path}
+	}
+	return roleOrdinary, nil
 }
 
 // HeaderUncertainError is a file whose leading value the bounded read could not establish and that the negative

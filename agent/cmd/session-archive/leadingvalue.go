@@ -132,41 +132,6 @@ func isTitleSlot(v leadingValue) (bool, error) {
 	return isText && (source == slotSourceAuto || source == slotSourceUser), err
 }
 
-// decideLeadingValue classifies a file from head, its first bytes (eof: the whole file), when they establish its
-// first parsed value: one complete JSON object on the first line, or on the second when the first is a title slot.
-// It returns nil when they do not: an incomplete, malformed or blank line, a non-object value, or a session header
-// the Store cannot represent faithfully.
-//
-// Example: c, err := decideLeadingValue(head, eof); c == nil means the negative proof must decide.
-func decideLeadingValue(
-	head []byte,
-	eof bool,
-) (fileClass, error) {
-	line, rest, found := bytes.Cut(head, []byte{'\n'})
-	if !found && !eof {
-		return nil, nil
-	}
-	v, err := parseObjectLine(line)
-	if v == nil || err != nil {
-		return nil, err
-	}
-	slot, err := isTitleSlot(v)
-	switch {
-	case err != nil:
-		return nil, err
-	case !slot:
-		return classifyLeadingValue(v)
-	}
-	line, _, found = bytes.Cut(rest, []byte{'\n'})
-	if !found && !eof {
-		return nil, nil
-	}
-	if v, err = parseObjectLine(line); v == nil || err != nil {
-		return nil, err
-	}
-	return classifyLeadingValue(v)
-}
-
 // classifyLeadingValue classifies a file by its established first value: a transcriptClass for a session header
 // (type "session", string id), roleOrdinary for any other value, and nil for a header whose id or parentSession
 // the Store cannot represent faithfully (an empty id, a surrogate escape).

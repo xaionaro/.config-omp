@@ -473,7 +473,11 @@ func (a Archiver) Run(
 		unsupported = append(unsupported, e)
 	}
 	// The duty still runs for the supported roots; an unsupported one is reported, never counted as kept bounded.
-	return errors.Join(sweepErr, a.runDuty(ctx, cmd), errors.Join(unsupported...))
+	err := errors.Join(sweepErr, a.runDuty(ctx, cmd), errors.Join(unsupported...))
+	if !a.DryRun {
+		a.recordRun(ctx, cmd, err)
+	}
+	return err
 }
 
 // runDuty runs the subcommand's duty.

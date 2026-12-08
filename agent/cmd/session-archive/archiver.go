@@ -254,7 +254,7 @@ func (a Archiver) SweepStale(ctx context.Context) error {
 		errs = append(errs, a.Store.walkRoot(r, sweeper.visitCandidate))
 	}
 	errs = append(errs, sweeper.sweepScratch(a.Store.Scratch()))
-	errs = append(errs, sweeper.sweepRefusalTemps(filepath.Join(a.Store.Backup, bigRefusalsDirName)))
+	errs = append(errs, sweeper.sweepRefusalTemps(a.Store.Backup))
 	for _, path := range sweeper.removed {
 		logger.Infof(ctx, "stale temp removed: %s", path)
 	}
@@ -307,11 +307,18 @@ func (s *staleSweeper) sweepScratch(scratch string) error {
 	return nil
 }
 
-// sweepRefusalTemps removes stale memo temps (refusalTempPrefix) a killed run left in the refusal memo dir; memos
-// themselves stay. A missing dir is normal.
+// sweepRefusalTemps removes stale memo temps (refusalTempPrefix) a killed run left in <backup>/big-refusals, reached
+// through canonicalDir custody: a symlink or non-directory on the way is a DirPathError and nothing is followed or
+// removed. Memos themselves stay. A missing dir is normal.
 //
-// Example: err := s.sweepRefusalTemps(filepath.Join(backup, bigRefusalsDirName)).
-func (s *staleSweeper) sweepRefusalTemps(dir string) error {
+// Example: err := s.sweepRefusalTemps(store.Backup).
+func (s *staleSweeper) sweepRefusalTemps(
+	backup string,
+) error {
+	dir, err := canonicalDir(backup, backupDirPerm, false, bigRefusalsDirName)
+	if err != nil {
+		return err
+	}
 	entries, err := os.ReadDir(dir)
 	switch {
 	case err == nil:

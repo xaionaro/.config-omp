@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -62,7 +63,7 @@ func (a Archiver) rememberedRefusal(
 	t bigTarget,
 ) Reason {
 	memo := a.refusalPath(t.Entry.Path)
-	data, err := os.ReadFile(memo)
+	data, err := readMemo(memo)
 	if errors.Is(err, fs.ErrNotExist) {
 		return ""
 	}
@@ -137,8 +138,8 @@ func (a Archiver) logKept(
 }
 
 // logDryRun reports what a real run would do with t, writing nothing: an oversized file that is not a transcript
-// would move; a transcript with a remembered refusal of this version would stay in place; any other transcript
-// would be replaced only if its compaction verifies, and otherwise stay in place.
+// would move; a transcript (one without a remembered refusal: archiveBig reports those first, before any blob
+// scan) would be replaced only if its compaction verifies, and otherwise stay in place.
 //
 // Example: a.logDryRun(ctx, t, backup, n).
 func (a Archiver) logDryRun(
@@ -152,11 +153,19 @@ func (a Archiver) logDryRun(
 			t.Entry.Version.Size, backup, blobs)
 		return
 	}
-	if why := a.rememberedRefusal(ctx, t); why != "" {
-		logger.Infof(ctx, "would keep %s in place, still over %d bytes (unchanged since refused): %s", t.Entry.Path,
-			a.BigLimit, why)
-		return
-	}
 	logger.Infof(ctx, "would replace %s (%d bytes) only if its compaction verifies (original to %s); otherwise it "+
 		"stays in place", t.Entry.Path, t.Entry.Version.Size, backup)
+}
+
+// readMemo reads a memo through openRegular: a symlink, FIFO or other non-regular memo is an error (a cache miss
+// for the caller), and the open never waits for a FIFO writer.
+//
+// Example: data, err := readMemo(a.refusalPath(path)).
+func readMemo(path string) (_ []byte, _err error) {
+	f, _, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	defer closeJoin(&_err, f)
+	return io.ReadAll(f)
 }

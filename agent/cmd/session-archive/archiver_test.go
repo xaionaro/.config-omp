@@ -1319,11 +1319,11 @@ func TestReadTranscriptIDClassifies(t *testing.T) {
 		"session header":                 {header("H"), "H", false},
 		"newline-less":                   {"{" + strings.Repeat("a", headerScanLimit+10), "", false},
 		"full window":                    {windowHeader("") + "\n", "H", false},
-		"clipped header":                 {windowHeader("") + "!\n", "", true},
+		"clipped header":                 {windowHeader("") + "!\n", "", false},
 		"clipped after title":            {windowHeader(title) + "!\n", "", false},
 		"malformed parent":               {`{"type":"session","id":"H","parentSession":5}` + "\n", "H", false},
-		"blank lines before a header":    {"\n \n" + `{"type":"session","id":"H"}` + "\n", "", true},
-		"malformed line before a header": {"{oops\n" + `{"type":"session","id":"H"}` + "\n", "", true},
+		"blank lines before a header":    {"\n \n" + `{"type":"session","id":"H"}` + "\n", "H", false},
+		"malformed line before a header": {"{oops\n" + `{"type":"session","id":"H"}` + "\n", "H", false},
 		"ordinary first value, then a header lookalike": {`{"type":"message"}` + "\n" +
 			`{"type":"session","id":"H"}` + "\n", "", false},
 		"incomplete title slot, then a header lookalike": {`{"type":"title","v":1,"title":"t"}` + "\n" +
@@ -1746,7 +1746,7 @@ func (d dataEOF) Read(p []byte) (int, error) {
 func TestHeaderBeyondTheCap(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	tokenAt := headerMaxPrefix + 1 + headerProofChunk - 3
+	tokenAt := 2*headerMaxPrefix - 3
 	split := `{"pad":"` + strings.Repeat("x", tokenAt-8) + `"session"}` + "\n"
 	for name, tc := range map[string]struct {
 		content   string
@@ -1754,7 +1754,7 @@ func TestHeaderBeyondTheCap(t *testing.T) {
 	}{
 		"no session spelling, second record ends at LF":  {overCap + "\n" + `{"k":1}` + "\n", false},
 		"no session spelling, second record at true EOF": {overCap + "\n" + `{"k":1}`, false},
-		"literal spelling after two physical lines":      {overCap + "\n{}\n" + `{"type":"session","id":"Z"}` + "\n", true},
+		"ordinary value before a literal spelling":       {overCap + "\n{}\n" + `{"type":"session","id":"Z"}` + "\n", false},
 		"escaped mixed-case spelling in the first record": {`{"pad":"` + strings.Repeat("x", headerMaxPrefix) +
 			`","type":"se\u0073sio\u006E","id":"M"}` + "\n", true},
 		"literal spelling in the second record": {overCap + "\n" + `{"type":"session","id":"Z"}` + "\n", true},
