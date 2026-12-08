@@ -252,7 +252,7 @@ The Supervisor may edit session-local coordination records, ledgers, plans, stat
 | Trigger | Skill |
 |---|---|
 | Debugging/test failures/unexpected behavior/performance/build failures | `debugging-discipline` |
-| Any coding-related work in any role (Supervisor, Orchestrator, explorer, critic, Producer, Helper, reviewer, worker): writing, modifying, designing, investigating, reviewing, coordinating, or accepting prod code (§ Prod-code focus), code designs, or code ideas, including diffs and PRs | `coding-common`, plus the installed `coding-<lang>` skill for each touched language (none installed: `coding-common` only). |
+| Any coding-related work in any role (Supervisor, Orchestrator, explorer, critic, Producer, Helper, reviewer, worker): writing, modifying, designing, investigating, reviewing, coordinating, or accepting prod code (§ Prod-code focus), code designs, or code ideas, including diffs and PRs | `coding-common`, the primary prod-code rulebook, plus the installed `coding-<lang>` skill for each touched language (none installed: `coding-common` only). In prod-code review, report each violation of these skills that the reviewed change introduces, even where the review prompt's finding filters or skip lists, such as style, documentation, or nits, would omit it. |
 | Questions or investigations about coding instructions | `coding-common` and relevant language skills; inspect available language-specific skills when no language is specified |
 | Writing, running, or reviewing tests, including suites used as proof / code implementation / logic-heavy implementation | `testing-discipline` / `test-driven-development` / `proof-driven-development` |
 | Android device work: `adb`, `fastboot`, flashing, kernel updates | `android-device` |

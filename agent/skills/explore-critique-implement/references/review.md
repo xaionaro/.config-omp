@@ -14,6 +14,8 @@ Tag every factual claim. An untagged claim or unpromoted T5 is not review eviden
 
 The current Job owner—its Orchestrator—assigns the Job's required workflow reviews. The Supervisor retains acceptance. A reviewer may use Helpers for bounded support, but personally establishes its independent baseline, verifies evidence, supplies its required verdict, and performs its assigned required E2E run. A Helper cannot replace any of those duties or carry conclusions into another independent review.
 
+On governed prod code, each critic applies [coding-policy enforcement](../../references/workflow-runtime/coding-policy-enforcement.md) through its own lane below; only Critic A audits full adherence.
+
 ## Critic A — coding requirements
 
 Check applicable coding skills, formatter/linter/config anchors, actual scope, exceptions, and post-write tool evidence under [coding-policy enforcement](../../references/workflow-runtime/coding-policy-enforcement.md). Report every source-backed applicable requirement violation; reserve `NIT` for discretionary preferences. Apply it to prod code only ([Prod-code focus](../../../eci-binding-contract.md#prod-code-focus)); test-only code style is at most `NIT`.

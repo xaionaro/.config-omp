@@ -5,7 +5,7 @@ description: Use when writing, modifying, designing, investigating, reviewing, c
 
 # Coding: Common
 
-Apply these requirements alongside the language-specific coding skill. Every rule in this skill, Inspiration ideas included, is a binding requirement under its stated conditions, never style or a guideline; a prod-code violation is never a `NIT`. Language-specific rules govern language syntax, APIs, and explicit policy differences. Apply type-system requirements where the language supports them. These skills govern prod code only ([Prod-code focus](../../eci-binding-contract.md#prod-code-focus)), instructions included; test-only code follows [testing-discipline](../testing-discipline/SKILL.md). A reviewer of prod code, code designs, or code ideas checks the work against every design and coding rule in these skills.
+Apply these requirements alongside the language-specific coding skill. Every rule in this skill, Inspiration ideas included, is a binding requirement under its stated conditions, never style or a guideline; a prod-code violation is never a `NIT`. Language-specific rules govern language syntax, APIs, and explicit policy differences. Apply type-system requirements where the language supports them. These skills govern prod code only ([Prod-code focus](../../eci-binding-contract.md#prod-code-focus)), instructions included; test-only code follows [testing-discipline](../testing-discipline/SKILL.md). A reviewer of prod code, code designs, or code ideas applies these skills through its assigned review lens and reports every violation it finds. The coding-requirements lane, or an unpartitioned review, checks every applicable rule.
 
 ## Engineering priorities
 

@@ -8,7 +8,7 @@ Apply [fast evidence routing](fast-path.md#evidence-can-reopen-design) when asse
 
 For post-Fast completion, voting critics independently assess final current sources and the new Explorer options; the finding critic decides exactly one canonical disposition for each in-scope inventory item against the selected design under [fast-path.md#post-fast-completion](fast-path.md#post-fast-completion).
 
-Read the target state, original requirements, available lineage context, and relevant coding-policy sources. Independently check applicable coding requirements; skill invocation, producer conclusion, or a bare no-match does not prove actual quality. Audit citations, claim tags, duplication, PoC evidence, scope, mechanism wording, and boundary counterexamples in the material you assess.
+Read the target state, original requirements, available lineage context, and relevant coding-policy sources. Independently check applicable coding requirements through your assigned lens; skill invocation, producer conclusion, or a bare no-match does not prove actual quality. Audit citations, claim tags, duplication, PoC evidence, scope, mechanism wording, and boundary counterexamples in the material you assess.
 
 Records, hashes, receipts, and packet shape are review context, not admission criteria. A missing label or coordination detail is a question to clarify, not a reason to halt a bounded option. A load-bearing claim still needs evidence before it can support a selected design.
 
