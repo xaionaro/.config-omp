@@ -21,6 +21,13 @@ import (
 	"omp.local/stockbuild"
 )
 
+const (
+	// hostedDirPerm is the mode of a hosted project dir restart creates, matching omp-hosted's private session dir.
+	//
+	// Example: canonicalDir(root, hostedDirPerm, true, "hosted-sessions", "--p--").
+	hostedDirPerm = 0o700
+)
+
 // uuidPattern is the canonical lowercase UUID text stock writes as a session ID.
 //
 // Example: uuidPattern.MatchString("01b00000-0000-7000-8000-000000000001").

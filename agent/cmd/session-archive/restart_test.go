@@ -999,3 +999,21 @@ func journalIn(t *testing.T, path string, dir string) bool {
 
 // restartCwd is the fixture project dir, the header cwd of every fixture journal.
 const restartCwd = "/x"
+
+func TestRestartRefusesACwdOtherThanTheHeaderCwd(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, "")
+	a := f.e.archiver(t, fakeLeases{}, nil, false)
+	req := f.request(seedingStock(t, f.rec, "", "", 0))
+	req.Cwd = "/elsewhere"
+
+	_, err := a.Restart(f.e.ctx(), req)
+
+	var re RestartError
+	require.ErrorAs(t, err, &re, "a project dir that is not the session's is refused")
+	assert.Equal(t, restartStepGuard, re.Step)
+	assert.Nil(t, f.restartsTree(t), "no archive")
+	assert.Nil(t, tree(t, a.Store.HostedProjectDir(req.Cwd)), "no successor")
+	assert.NoFileExists(t, filepath.Join(f.rec, "calls"), "stock never ran")
+	f.assertOriginalIntact(t)
+}

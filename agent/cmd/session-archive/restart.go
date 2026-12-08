@@ -369,11 +369,6 @@ func versionWitness(v fileVersion) string {
 	return fmt.Sprintf("%d:%d:%d:%d", v.Dev, v.Ino, v.Size, v.ModTime().UnixNano())
 }
 
-// hostedDirPerm is the mode of a hosted project dir restart creates, matching omp-hosted's private session dir.
-//
-// Example: canonicalDir(root, hostedDirPerm, true, "hosted-sessions", "--p--").
-const hostedDirPerm = 0o700
-
 // sameDir reports whether a and b name the same directory after resolving symlinks (falling back to cleaned text
 // for a path that does not resolve).
 //
