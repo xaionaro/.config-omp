@@ -107,3 +107,98 @@ func TestBigRegatesAfterAnUnavailableVerifier(t *testing.T) {
 
 	assert.Equal(t, 2, e.Verifys, "a transient failure is retried on the next run")
 }
+
+func TestBigTreatsAnUnusableMemoAsAMiss(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	path := writeBigJournal(t, e, "p/big.jsonl", "")
+	a := e.archiver(t, fakeLeases{}, testRejectionError{}, false)
+	memo := a.refusalPath(path)
+	require.NoError(t, os.MkdirAll(filepath.Dir(memo), 0o700))
+	require.NoError(t, os.WriteFile(memo, []byte("{not json"), 0o600))
+
+	require.NoError(t, a.Big(e.ctx()), "a corrupt memo never blocks the run")
+
+	assert.Equal(t, 1, e.Verifys, "the gate still runs")
+	assert.Regexp(t, `kept [^ ]*p/big.jsonl[^ ]* in place, still over`, e.Log.String())
+	assert.Contains(t, e.Log.String(), "refusal memo", "the unusable memo is diagnosed")
+}
+
+func TestBigRemembersOnlyContentRefusals(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		rejection Reason
+		gates     int
+	}{
+		"content refusal":             {"responses differ", 1},
+		"omp resumed another session": {resumedOtherFile("/s/p/fork.jsonl", "/b/copy.jsonl"), 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			writeBigJournal(t, e, "p/big.jsonl", "")
+			a := e.archiver(t, fakeLeases{}, nil, false)
+			a.Verifier = fakeVerifier{Rejection: tc.rejection, Calls: &e.Verifys}
+
+			require.NoError(t, a.Big(e.ctx()))
+			require.NoError(t, a.Big(e.ctx()))
+
+			assert.Equal(t, tc.gates, e.Verifys)
+		})
+	}
+}
+
+func TestBigDryRunHonorsTheMemoAndWritesNothing(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	path := writeBigJournal(t, e, "p/big.jsonl", "")
+	other := writeBigJournal(t, e, "q/big.jsonl", "")
+	live := e.archiver(t, fakeLeases{}, testRejectionError{}, false)
+	require.NoError(t, live.Big(e.ctx()))
+	require.NoError(t, os.Remove(live.refusalPath(other)))
+	before := treeContents(t, e.Backup)
+
+	require.NoError(t, e.archiver(t, fakeLeases{}, testRejectionError{}, true).Big(e.ctx()))
+
+	assert.Equal(t, before, treeContents(t, e.Backup), "a dry run writes nothing")
+	assert.Regexp(t, `would keep [^ ]*p/big.jsonl[^ ]* in place`, e.Log.String(), "a known refusal shows as a keep")
+	assert.Regexp(t, `would replace [^ ]*q/big.jsonl .*only if its compaction verifies`, e.Log.String(), "an unverified replacement is conditional")
+	assert.FileExists(t, path)
+}
+
+func TestSweepStaleRemovesOldRefusalTemps(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	a := e.archiver(t, fakeLeases{}, nil, false)
+	dir := filepath.Join(e.Backup, bigRefusalsDirName)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	stale := filepath.Join(dir, ".refusal-1")
+	fresh := filepath.Join(dir, ".refusal-2")
+	memo := filepath.Join(dir, "kept.json")
+	for _, p := range []string{stale, fresh, memo} {
+		require.NoError(t, os.WriteFile(p, []byte("x"), 0o600))
+	}
+	require.NoError(t, os.Chtimes(stale, old, old))
+	require.NoError(t, os.Chtimes(memo, old, old))
+
+	require.NoError(t, a.SweepStale(e.ctx()))
+
+	assert.NoFileExists(t, stale)
+	assert.FileExists(t, fresh, "a temp of a running write is kept")
+	assert.FileExists(t, memo, "memos are no temps")
+}
+
+func TestBigRemovesTheMemoTempWhenTheRenameFails(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	path := writeBigJournal(t, e, "p/big.jsonl", "")
+	a := e.archiver(t, fakeLeases{}, testRejectionError{}, false)
+	require.NoError(t, os.MkdirAll(filepath.Join(a.refusalPath(path), "occupied"), 0o700))
+
+	require.NoError(t, a.Big(e.ctx()), "an unwritable memo only costs a repeated gate")
+
+	temps, err := filepath.Glob(filepath.Join(e.Backup, bigRefusalsDirName, refusalTempPrefix+"*"))
+	require.NoError(t, err)
+	assert.Empty(t, temps, "no temp is left behind")
+	assert.FileExists(t, path)
+}

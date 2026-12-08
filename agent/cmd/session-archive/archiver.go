@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/facebookincubator/go-belt/tool/logger"
@@ -243,7 +244,7 @@ func (r *entryErrors) skip(
 }
 
 // SweepStale removes own temps older than staleTempAge left by a killed run: candidate files beside transcripts in
-// every session root and entries of the scratch dir.
+// every session root, entries of the scratch dir and refusal memo temps.
 //
 // Example: err := a.SweepStale(ctx).
 func (a Archiver) SweepStale(ctx context.Context) error {
@@ -253,6 +254,7 @@ func (a Archiver) SweepStale(ctx context.Context) error {
 		errs = append(errs, a.Store.walkRoot(r, sweeper.visitCandidate))
 	}
 	errs = append(errs, sweeper.sweepScratch(a.Store.Scratch()))
+	errs = append(errs, sweeper.sweepRefusalTemps(filepath.Join(a.Store.Backup, bigRefusalsDirName)))
 	for _, path := range sweeper.removed {
 		logger.Infof(ctx, "stale temp removed: %s", path)
 	}
@@ -301,6 +303,27 @@ func (s *staleSweeper) sweepScratch(scratch string) error {
 	}
 	for _, e := range entries {
 		s.removeIfStale(filepath.Join(scratch, e.Name()), e)
+	}
+	return nil
+}
+
+// sweepRefusalTemps removes stale memo temps (refusalTempPrefix) a killed run left in the refusal memo dir; memos
+// themselves stay. A missing dir is normal.
+//
+// Example: err := s.sweepRefusalTemps(filepath.Join(backup, bigRefusalsDirName)).
+func (s *staleSweeper) sweepRefusalTemps(dir string) error {
+	entries, err := os.ReadDir(dir)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	default:
+		return err
+	}
+	for _, e := range entries {
+		if e.Type().IsRegular() && strings.HasPrefix(e.Name(), refusalTempPrefix) {
+			s.removeIfStale(filepath.Join(dir, e.Name()), e)
+		}
 	}
 	return nil
 }

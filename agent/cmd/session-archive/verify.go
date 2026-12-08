@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -430,7 +431,7 @@ func takeResumedFile(
 		named, _ := data[sessionFileKey].(string)
 		info, err := os.Stat(named)
 		if named == "" || err != nil || !os.SameFile(info, copyInfo) {
-			return Reason(fmt.Sprintf("omp resumed %q instead of %q", named, copyPath)), nil
+			return resumedOtherFile(named, copyPath), nil
 		}
 		delete(data, sessionFileKey)
 	}
@@ -575,4 +576,29 @@ func (e ResumeError) Error() string {
 // Example: errors.Is(err, context.DeadlineExceeded).
 func (e ResumeError) Unwrap() error {
 	return e.Err
+}
+
+// resumedOtherFilePrefix starts every rejection takeResumedFile makes: omp answered about another file than the
+// candidate copy (a newer continuation, or a fork written while another process held the lease), which says nothing
+// about the candidate's content.
+//
+// Example: strings.HasPrefix(string(r), resumedOtherFilePrefix).
+const resumedOtherFilePrefix = "omp resumed "
+
+// resumedOtherFile is the rejection for a resume that named another file than the candidate copy.
+//
+// Example: resumedOtherFile("/s/p/fork.jsonl", "/b/copy.jsonl").
+func resumedOtherFile(
+	named string,
+	copyPath string,
+) Reason {
+	return Reason(fmt.Sprintf(resumedOtherFilePrefix+"%q instead of %q", named, copyPath))
+}
+
+// isContentRefusal reports whether a rejection is about the candidate's content (structure or gate verdict) and so
+// holds for an unchanged version; a resume of another file is transient and is not.
+//
+// Example: isContentRefusal("responses differ") is true.
+func isContentRefusal(r Reason) bool {
+	return !strings.HasPrefix(string(r), resumedOtherFilePrefix)
 }

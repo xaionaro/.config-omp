@@ -832,7 +832,7 @@ func TestDryRunChangesNothing(t *testing.T) {
 	assert.Equal(t, before, tree(t, e.Sessions))
 	assert.Nil(t, tree(t, e.Backup))
 	assert.Contains(t, e.Log.String(), "would move")
-	assert.Contains(t, e.Log.String(), "would archive")
+	assert.Contains(t, e.Log.String(), "would replace", "an oversized transcript is replaced only if verified")
 }
 
 func TestBigSelectsTargets(t *testing.T) {

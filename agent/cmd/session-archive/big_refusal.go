@@ -20,6 +20,11 @@ const (
 	//
 	// Example: <backup>/big-refusals/<sha256 of the path>.json.
 	bigRefusalsDirName = "big-refusals"
+
+	// refusalTempPrefix starts the temp file a memo is written to before its rename; SweepStale removes stale ones.
+	//
+	// Example: <backup>/big-refusals/.refusal-123.
+	refusalTempPrefix = ".refusal-"
 )
 
 // bigRefusal is one remembered deterministic refusal: the transcript, the exact version refused and why.
@@ -47,26 +52,32 @@ func (a Archiver) refusalPath(path string) string {
 	return filepath.Join(a.Store.Backup, bigRefusalsDirName, hex.EncodeToString(sum[:])+".json")
 }
 
-// rememberedRefusal returns the reason a deterministic refusal of exactly t's version was recorded, or "" when none
-// was (no memo, or one for another version). A memo that cannot be read or parsed is an error.
+// rememberedRefusal returns the reason a content refusal of exactly t's version was recorded, or "" when none was
+// (no memo, or one for another version). A memo that cannot be read or parsed is a cache miss: it is diagnosed in
+// the log and never blocks the gate or the still-over report.
 //
-// Example: why, err := a.rememberedRefusal(t).
-func (a Archiver) rememberedRefusal(t bigTarget) (Reason, error) {
-	data, err := os.ReadFile(a.refusalPath(t.Entry.Path))
+// Example: why := a.rememberedRefusal(ctx, t).
+func (a Archiver) rememberedRefusal(
+	ctx context.Context,
+	t bigTarget,
+) Reason {
+	memo := a.refusalPath(t.Entry.Path)
+	data, err := os.ReadFile(memo)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
+		return ""
 	}
 	var r bigRefusal
-	if err := json.Unmarshal(data, &r); err != nil {
-		return "", err
+	if err == nil {
+		err = json.Unmarshal(data, &r)
+	}
+	if err != nil {
+		logger.Warnf(ctx, "ignoring unusable refusal memo %s of %s: %v", memo, t.Entry.Path, err)
+		return ""
 	}
 	if r.Path != t.Entry.Path || r.Version != refusalVersion(t.Entry.Version) {
-		return "", nil
+		return ""
 	}
-	return r.Reason, nil
+	return r.Reason
 }
 
 // rememberRefusal records a deterministic refusal of t's version (replacing an older memo of the path). A failure
@@ -99,7 +110,7 @@ func (a Archiver) writeRefusal(
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".refusal-*")
+	tmp, err := os.CreateTemp(dir, refusalTempPrefix+"*")
 	if err != nil {
 		return err
 	}
@@ -107,7 +118,10 @@ func (a Archiver) writeRefusal(
 	if err := errors.Join(err, tmp.Close()); err != nil {
 		return errors.Join(err, os.Remove(tmp.Name()))
 	}
-	return os.Rename(tmp.Name(), a.refusalPath(t.Entry.Path))
+	if err := os.Rename(tmp.Name(), a.refusalPath(t.Entry.Path)); err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
+	}
+	return nil
 }
 
 // logKept reports a transcript `big` leaves in place, still over the limit, and why.
@@ -120,4 +134,29 @@ func (a Archiver) logKept(
 ) {
 	logger.Warnf(ctx, "kept %s in place, still over %d bytes (%d bytes): %s", t.Entry.Path, a.BigLimit,
 		t.Entry.Version.Size, why)
+}
+
+// logDryRun reports what a real run would do with t, writing nothing: an oversized file that is not a transcript
+// would move; a transcript with a remembered refusal of this version would stay in place; any other transcript
+// would be replaced only if its compaction verifies, and otherwise stay in place.
+//
+// Example: a.logDryRun(ctx, t, backup, n).
+func (a Archiver) logDryRun(
+	ctx context.Context,
+	t bigTarget,
+	backup string,
+	blobs int,
+) {
+	if _, transcript := t.Class.Transcript(); !transcript {
+		logger.Infof(ctx, "would archive %s (%d bytes) to %s, preserving %d blob names", t.Entry.Path,
+			t.Entry.Version.Size, backup, blobs)
+		return
+	}
+	if why := a.rememberedRefusal(ctx, t); why != "" {
+		logger.Infof(ctx, "would keep %s in place, still over %d bytes (unchanged since refused): %s", t.Entry.Path,
+			a.BigLimit, why)
+		return
+	}
+	logger.Infof(ctx, "would replace %s (%d bytes) only if its compaction verifies (original to %s); otherwise it "+
+		"stays in place", t.Entry.Path, t.Entry.Version.Size, backup)
 }

@@ -211,18 +211,15 @@ func (a Archiver) archiveBig(
 			logSkip(ctx, t.Entry.Path, why)
 			return err
 		}
-		logger.Infof(ctx, "would archive %s (%d bytes) to %s, preserving %d blob names", t.Entry.Path,
-			t.Entry.Version.Size, backup, n)
+		a.logDryRun(ctx, t, backup, n)
 		return nil
 	}
 	if _, transcript := t.Class.Transcript(); !transcript {
 		return a.moveBig(ctx, t, backup)
 	}
-	if why, err := a.rememberedRefusal(t); err != nil || why != "" {
-		if why != "" {
-			a.logKept(ctx, t, "unchanged since refused: "+why)
-		}
-		return err
+	if why := a.rememberedRefusal(ctx, t); why != "" {
+		a.logKept(ctx, t, "unchanged since refused: "+why)
+		return nil
 	}
 	outcome, err := a.tryReplace(ctx, t, backup)
 	if err != nil {
@@ -283,7 +280,9 @@ func (a Archiver) tryReplace(
 			return 0, err
 		}
 		a.logKept(ctx, t, rejection)
-		a.rememberRefusal(ctx, t, rejection)
+		if isContentRefusal(rejection) {
+			a.rememberRefusal(ctx, t, rejection)
+		}
 		return replaceKept, nil
 	}
 	outcome, err := a.publishCandidate(ctx, t, candidate, backup)
