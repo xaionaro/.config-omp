@@ -23,7 +23,7 @@ func TestSpillMentioningSessionIsOrdinaryButALateHeaderIsFound(t *testing.T) {
 		"plain text quoting session only": {`grep "session" out` + "\n" + `matched "session"` + "\n", ""},
 		"late header after non-JSON lines": {"log line one\nlog \"session\" two\n" +
 			`{"type":"session","id":"L","cwd":"/x"}` + "\n", "L"},
-		"escaped late header after non-JSON lines": {"noise\n" + `{"type":"se\u0073sion","id":"E"}` + "\n", "E"},
+		"escaped late header after non-JSON lines": {"Noise\n" + `{"type":"se\u0073sion","id":"E"}` + "\n", "E"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".log")

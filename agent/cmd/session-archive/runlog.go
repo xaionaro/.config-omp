@@ -1,15 +1,13 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
-
-	"github.com/facebookincubator/go-belt/tool/logger"
 )
 
 const (
@@ -30,21 +28,31 @@ type runRecord struct {
 	Error   string `json:"error,omitempty"`
 }
 
-// recordRun appends the run's outcome to <backup>/run-outcomes.jsonl inside the checked backup custody. A failure to
-// record is logged; it never changes the run's own result.
+// RunLogError is a run outcome that could not be recorded durably.
 //
-// Example: a.recordRun(ctx, subcommandAll, err).
-func (a Archiver) recordRun(
-	ctx context.Context,
-	cmd subcommand,
-	runErr error,
-) {
-	if err := a.appendRunRecord(cmd, runErr); err != nil {
-		logger.Warnf(ctx, "recording the run outcome: %v", err)
-	}
+// Example: RunLogError{Path: "/b/run-outcomes.jsonl", Err: syscall.ENXIO}.
+type RunLogError struct {
+	Path string
+	Err  error
 }
 
-// appendRunRecord writes one runRecord line with O_APPEND.
+// Error names the sink and the failure.
+//
+// Example: "recording the run outcome in /b/run-outcomes.jsonl: permission denied".
+func (e RunLogError) Error() string {
+	return "recording the run outcome in " + e.Path + ": " + e.Err.Error()
+}
+
+// Unwrap returns the failure.
+//
+// Example: errors.Is(err, os.ErrPermission).
+func (e RunLogError) Unwrap() error {
+	return e.Err
+}
+
+// appendRunRecord appends one runRecord line to <backup>/run-outcomes.jsonl in the checked backup dir: the sink is
+// opened without following a symlink and without waiting (O_NOFOLLOW, O_NONBLOCK), must be a regular file, and the
+// write, sync and close are all checked; any failure is a RunLogError the run reports.
 //
 // Example: err := a.appendRunRecord(subcommandAll, nil).
 func (a Archiver) appendRunRecord(
@@ -53,8 +61,9 @@ func (a Archiver) appendRunRecord(
 ) (_err error) {
 	dir, err := a.backupDir(true)
 	if err != nil {
-		return err
+		return RunLogError{Path: filepath.Join(a.Store.Backup, runLogName), Err: err}
 	}
+	sink := filepath.Join(dir, runLogName)
 	rec := runRecord{Time: a.Now.UTC().Format(time.RFC3339), Duty: cmd.String(), Outcome: "ok"}
 	if runErr != nil {
 		rec.Outcome, rec.Error = "failed", runErr.Error()
@@ -63,12 +72,29 @@ func (a Archiver) appendRunRecord(
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, runLogName), os.O_WRONLY|os.O_APPEND|os.O_CREATE, privateFilePerm)
+	f, err := os.OpenFile(sink, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK,
+		privateFilePerm)
 	if err != nil {
-		return err
+		return RunLogError{Path: sink, Err: err}
 	}
-	_, err = f.Write(append(line, '\n'))
-	return errors.Join(err, f.Close())
+	info, err := f.Stat()
+	var v fileVersion
+	if err == nil {
+		v, err = versionOf(sink, info)
+	}
+	if err == nil && !v.IsRegular() {
+		err = NonRegularError{Path: sink, Mode: v.Mode}
+	}
+	if err == nil {
+		_, err = f.Write(append(line, '\n'))
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return RunLogError{Path: sink, Err: err}
+	}
+	return nil
 }
 
 // String names the subcommand as typed on the command line.
