@@ -7,10 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/facebookincubator/go-belt/tool/logger"
 	"github.com/xaionaro-go/observability"
 	"golang.org/x/sys/unix"
 	"omp.local/stockbuild"
@@ -47,6 +49,9 @@ type Generation struct {
 	// PTY is the pty master the launcher proxies.
 	PTY *os.File
 	cmd *exec.Cmd
+	// statusMu excludes stop observation and group signals once Wait can release the group leader's PID.
+	statusMu sync.Mutex
+	reaping  bool
 	// exited closes when the main process was reaped; err holds its wait result.
 	exited chan struct{}
 	err    error
@@ -114,12 +119,65 @@ func StartGeneration(
 	return g, nil
 }
 
-// reap waits for the main process and records its result.
+// reap waits until the main process exits before releasing its PID and recording its wait result.
 //
 // Example: observability.Go(ctx, g.reap).
-func (g *Generation) reap(context.Context) {
+func (g *Generation) reap(ctx context.Context) {
+	var event unix.Siginfo
+	for {
+		err := unix.Waitid(unix.P_PID, g.Pid(), &event, unix.WEXITED|unix.WNOWAIT, nil)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			logger.Warnf(ctx, "omp-hosted: observing generation %d exit: %v", g.Number, err)
+		}
+		break
+	}
+
+	g.markReaping()
 	g.err = g.cmd.Wait()
 	close(g.exited)
+}
+
+// markReaping prevents numeric PID or process-group lookups from racing release of the group leader's PID.
+//
+// Example: g.markReaping() immediately before cmd.Wait.
+func (g *Generation) markReaping() {
+	g.statusMu.Lock()
+	defer g.statusMu.Unlock()
+	g.reaping = true
+}
+
+// takeStop consumes a kernel stop for this generation without changing its state or reaping it.
+//
+// Example: stopped, err := g.takeStop() after SIGCHLD.
+func (g *Generation) takeStop() (bool, error) {
+	g.statusMu.Lock()
+	defer g.statusMu.Unlock()
+	if g.reaping {
+		return false, nil
+	}
+	var event unix.Siginfo
+	if err := unix.Waitid(unix.P_PID, g.Pid(), &event, unix.WSTOPPED|unix.WNOHANG, nil); err != nil {
+		return false, jobControlError{Op: "observing the stock stop", Err: err}
+	}
+	return event.Signo != 0, nil
+}
+
+// continueGroup resumes stock and the processes it stopped in its group, if the leader is still owned.
+//
+// Example: err := g.continueGroup() after returning to the foreground.
+func (g *Generation) continueGroup() error {
+	g.statusMu.Lock()
+	defer g.statusMu.Unlock()
+	if g.reaping {
+		return nil
+	}
+	if err := unix.Kill(-g.Pid(), unix.SIGCONT); err != nil && !errors.Is(err, unix.ESRCH) {
+		return jobControlError{Op: "continuing the stock group", Err: err}
+	}
+	return nil
 }
 
 // pumpOutput copies the pty to out until the family releases it (EIO) and then marks it released; the copy's

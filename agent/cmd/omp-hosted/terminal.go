@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -29,6 +30,8 @@ type Terminal struct {
 	in    *os.File
 	out   *os.File
 	saved *term.State
+	// outputMu prevents buffered generation output from appearing over the shell while suspended.
+	outputMu sync.Mutex
 	// target is the pty keystrokes go to; nil while ingress is sealed.
 	target atomic.Pointer[os.File]
 	// mu guards inflight, the pty a keystroke write is in progress on; Seal waits on done for it to end.
@@ -133,7 +136,114 @@ func (e SealError) Unwrap() error {
 //
 // Example: StartGeneration(ctx, spec, t.Output()).
 func (t *Terminal) Output() io.Writer {
-	return t.out
+	return t
+}
+
+// Write forwards generation output only while the host owns the outer terminal.
+//
+// Example: io.Copy(t, generationPTY).
+func (t *Terminal) Write(p []byte) (int, error) {
+	t.outputMu.Lock()
+	defer t.outputMu.Unlock()
+	return t.out.Write(p)
+}
+
+// suspend takes a stopped generation's job to the outer shell and resumes the same group after foregrounding.
+//
+// Example: err := t.suspend(ctx, g) after g.takeStop reports a stop.
+func (t *Terminal) suspend(
+	ctx context.Context,
+	g *Generation,
+) error {
+	fd := int(t.in.Fd())
+	group := unix.Getpgrp()
+	parent := os.Getppid()
+	parentGroup, err := unix.Getpgid(parent)
+	if err != nil {
+		return jobControlError{Op: "finding the parent process group", Err: err}
+	}
+	parentSession, err := unix.Getsid(parent)
+	if err != nil {
+		return jobControlError{Op: "finding the parent terminal session", Err: err}
+	}
+	session, err := unix.Getsid(0)
+	if err != nil {
+		return jobControlError{Op: "finding the host terminal session", Err: err}
+	}
+	// With no separate same-session shell job there is nobody to foreground this host.
+	if parentGroup == group || parentSession != session {
+		return g.continueGroup()
+	}
+
+	t.outputMu.Lock()
+	defer t.outputMu.Unlock()
+	if err := t.Restore(); err != nil {
+		return jobControlError{Op: "restoring the terminal before suspension", Err: err}
+	}
+	if err := waitUntilForeground(ctx, fd, group); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return g.continueGroup()
+	}
+
+	saved, err := term.MakeRaw(fd)
+	if err != nil {
+		return TerminalModeError{Err: err}
+	}
+	t.saved = saved
+	if err := inheritSize(t.in, g.PTY); err != nil {
+		logger.Warnf(ctx, "omp-hosted: resizing the resumed generation: %v", err)
+	}
+	return g.continueGroup()
+}
+
+// waitUntilForeground stops this host, then stops again if the shell resumed it in the background.
+//
+// Example: waitUntilForeground(ctx, int(os.Stdin.Fd()), unix.Getpgrp()) after restoring the tty.
+func waitUntilForeground(
+	ctx context.Context,
+	fd int,
+	group int,
+) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for ctx.Err() == nil {
+		// Target the calling thread so it cannot return to user space before entering the group stop.
+		if err := unix.Tgkill(os.Getpid(), unix.Gettid(), unix.SIGSTOP); err != nil {
+			return jobControlError{Op: "suspending the hosted job", Err: err}
+		}
+		foreground, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+		if err != nil {
+			return jobControlError{Op: "checking terminal foreground ownership", Err: err}
+		}
+		if foreground == group {
+			break
+		}
+	}
+	return nil
+}
+
+// jobControlError reports a failed operation on the host's terminal job or stock generation.
+//
+// Example: jobControlError{Op: "suspending the hosted job", Err: unix.ESRCH}.
+type jobControlError struct {
+	Op  string
+	Err error
+}
+
+// Error identifies the failed job-control operation.
+//
+// Example: "suspending the hosted job: no such process".
+func (e jobControlError) Error() string {
+	return e.Op + ": " + e.Err.Error()
+}
+
+// Unwrap exposes the operation's cause.
+//
+// Example: errors.Is(err, unix.ESRCH).
+func (e jobControlError) Unwrap() error {
+	return e.Err
 }
 
 // Notice prints a launcher message on its own lines without disturbing raw mode.

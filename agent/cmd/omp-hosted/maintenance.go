@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"syscall"
@@ -345,6 +346,10 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 		return 1, err
 	}
 	defer watcher.Close()
+	childState := make(chan os.Signal, 1)
+	signal.Notify(childState, syscall.SIGCHLD)
+	defer signal.Stop(childState)
+
 	first, err := m.selectStock()
 	if err != nil {
 		return 1, err
@@ -384,6 +389,16 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 				logger.Warnf(ctx, "omp-hosted: the session's stream did not end in order; nothing is placed after exit")
 			}
 			return s.gen.ExitCode(), joinClose(err, s.gen)
+		case <-childState:
+			stopped, err := s.gen.takeStop()
+			if err != nil {
+				return 1, errors.Join(err, m.terminated(ctx, s))
+			}
+			if stopped {
+				if err := m.Term.suspend(ctx, s.gen); err != nil {
+					return 1, errors.Join(err, s.gen.continueGroup(), m.terminated(ctx, s))
+				}
+			}
 		case msg := <-m.Control.Events():
 			if err := m.onMessage(ctx, s, watcher, msg); err != nil {
 				return m.abandon(ctx, s, err)
