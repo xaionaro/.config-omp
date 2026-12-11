@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
-	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -27,11 +29,15 @@ import (
 //
 // Example: t, err := OwnTerminal(os.Stdin, os.Stdout); defer t.Restore().
 type Terminal struct {
-	in    *os.File
-	out   *os.File
-	saved *term.State
-	// outputMu prevents buffered generation output from appearing over the shell while suspended.
-	outputMu sync.Mutex
+	in     *os.File
+	out    *os.File
+	saved  *term.State
+	cooked bool
+	// Input and output have private descriptions so deadlines cannot change the shell's descriptors.
+	reader    *os.File
+	transport sync.Mutex
+	admitted  sync.WaitGroup
+	paused    chan struct{}
 	// target is the pty keystrokes go to; nil while ingress is sealed.
 	target atomic.Pointer[os.File]
 	// mu guards inflight, the pty a keystroke write is in progress on; Seal waits on done for it to end.
@@ -47,18 +53,37 @@ func OwnTerminal(
 	in *os.File,
 	out *os.File,
 ) (*Terminal, error) {
-	saved, err := term.MakeRaw(int(in.Fd()))
+	reader, err := openTerminalTransport(in, os.O_RDONLY)
 	if err != nil {
 		return nil, TerminalModeError{Err: err}
 	}
-	return &Terminal{in: in, out: out, saved: saved}, nil
+	writer, err := openTerminalTransport(out, os.O_WRONLY)
+	if err != nil {
+		return nil, TerminalModeError{Err: errors.Join(err, reader.Close())}
+	}
+	saved, err := term.MakeRaw(int(in.Fd()))
+	if err != nil {
+		return nil, TerminalModeError{Err: errors.Join(err, reader.Close(), writer.Close())}
+	}
+	return &Terminal{in: in, out: writer, saved: saved, reader: reader}, nil
 }
 
 // Restore returns the terminal to the mode it had before OwnTerminal.
 //
 // Example: defer t.Restore().
 func (t *Terminal) Restore() error {
-	return term.Restore(int(t.in.Fd()), t.saved)
+	var err error
+	if !t.cooked {
+		err = term.Restore(int(t.in.Fd()), t.saved)
+	}
+	return errors.Join(err, t.reader.Close(), t.out.Close())
+}
+
+// openTerminalTransport opens a pollable description without setting O_NONBLOCK on an inherited descriptor.
+//
+// Example: openTerminalTransport(os.Stdin, os.O_RDONLY).
+func openTerminalTransport(tty *os.File, mode int) (*os.File, error) {
+	return os.OpenFile("/proc/self/fd/"+strconv.FormatUint(uint64(tty.Fd()), 10), mode|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
 }
 
 // Size returns the outer terminal's window size, or nil when it cannot be read.
@@ -143,84 +168,189 @@ func (t *Terminal) Output() io.Writer {
 //
 // Example: io.Copy(t, generationPTY).
 func (t *Terminal) Write(p []byte) (int, error) {
-	t.outputMu.Lock()
-	defer t.outputMu.Unlock()
-	return t.out.Write(p)
+	t.transport.Lock()
+	if t.paused != nil {
+		t.transport.Unlock()
+		return len(p), nil
+	}
+	t.admitted.Add(1)
+	t.transport.Unlock()
+	defer t.admitted.Done()
+	n, err := t.out.Write(p)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		// Once handback fences this write, never replay its bytes over the shell or a future screen.
+		return len(p), nil
+	}
+	return n, err
 }
 
 // suspend takes a stopped generation's job to the outer shell and resumes the same group after foregrounding.
 //
-// Example: err := t.suspend(ctx, g) after g.takeStop reports a stop.
+// Example: err := t.suspend(ctx, g, true) after g.takeStop reports a stop in an attached generation.
 func (t *Terminal) suspend(
 	ctx context.Context,
 	g *Generation,
+	openInput bool,
 ) error {
 	fd := int(t.in.Fd())
 	group := unix.Getpgrp()
-	parent := os.Getppid()
-	parentGroup, err := unix.Getpgid(parent)
-	if err != nil {
-		return jobControlError{Op: "finding the parent process group", Err: err}
-	}
-	parentSession, err := unix.Getsid(parent)
-	if err != nil {
-		return jobControlError{Op: "finding the parent terminal session", Err: err}
-	}
-	session, err := unix.Getsid(0)
-	if err != nil {
-		return jobControlError{Op: "finding the host terminal session", Err: err}
-	}
-	// With no separate same-session shell job there is nobody to foreground this host.
-	if parentGroup == group || parentSession != session {
+	foreground, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+	if errors.Is(err, unix.ENOTTY) {
+		if openInput {
+			t.Open(g.PTY)
+		}
 		return g.continueGroup()
 	}
-
-	t.outputMu.Lock()
-	defer t.outputMu.Unlock()
-	if err := t.Restore(); err != nil {
+	if err != nil {
+		return jobControlError{Op: "checking terminal foreground ownership", Err: err}
+	}
+	supervised, err := supervisingJob(group)
+	if err != nil {
+		return jobControlError{Op: "identifying the supervising terminal job", Err: err}
+	}
+	if foreground != group || !supervised {
+		if openInput {
+			t.Open(g.PTY)
+		}
+		return g.continueGroup()
+	}
+	if err := t.pauseTransport(); err != nil {
+		return jobControlError{Op: "fencing terminal transport", Err: err}
+	}
+	if err := term.Restore(fd, t.saved); err != nil {
 		return jobControlError{Op: "restoring the terminal before suspension", Err: err}
 	}
-	if err := waitUntilForeground(ctx, fd, group); err != nil {
+	t.cooked = true
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if ctx.Err() != nil {
-		return g.continueGroup()
+	// A process-directed group stop can reach a waiting shim before this thread stops. Do not
+	// reclaim the still-foreground tty until the shell actually continues its stopped job.
+	continued := make(chan os.Signal, 1)
+	signal.Notify(continued, unix.SIGCONT)
+	defer signal.Stop(continued)
+	if err := unix.Kill(-group, unix.SIGSTOP); err != nil {
+		return jobControlError{Op: "suspending the hosted job", Err: err}
 	}
-
+	select {
+	case <-continued:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.Exited():
+		return nil
+	}
+	if err := waitUntilForeground(ctx, g.Exited(), fd, group); err != nil || ctx.Err() != nil {
+		return err
+	}
+	select {
+	case <-g.Exited():
+		return nil
+	default:
+	}
 	saved, err := term.MakeRaw(fd)
 	if err != nil {
 		return TerminalModeError{Err: err}
 	}
 	t.saved = saved
-	if err := inheritSize(t.in, g.PTY); err != nil {
+	t.cooked = false
+	if openInput {
+		t.Open(g.PTY)
+	} else if err := inheritSize(t.in, g.PTY); err != nil {
 		logger.Warnf(ctx, "omp-hosted: resizing the resumed generation: %v", err)
+	}
+	if err := t.resumeTransport(); err != nil {
+		return jobControlError{Op: "resuming terminal transport", Err: err}
 	}
 	return g.continueGroup()
 }
 
-// waitUntilForeground stops this host, then stops again if the shell resumed it in the background.
+// supervisingJob looks through same-group waiting shims for an ancestor in a separate group of this session.
 //
-// Example: waitUntilForeground(ctx, int(os.Stdin.Fd()), unix.Getpgrp()) after restoring the tty.
-func waitUntilForeground(
-	ctx context.Context,
-	fd int,
-	group int,
-) error {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	for ctx.Err() == nil {
-		// Target the calling thread so it cannot return to user space before entering the group stop.
-		if err := unix.Tgkill(os.Getpid(), unix.Gettid(), unix.SIGSTOP); err != nil {
-			return jobControlError{Op: "suspending the hosted job", Err: err}
+// Example: supervisingJob(unix.Getpgrp()) in a job launched by an interactive shell.
+func supervisingJob(group int) (bool, error) {
+	session, err := unix.Getsid(0)
+	if err != nil {
+		return false, err
+	}
+	for pid := os.Getppid(); pid > 1; {
+		status, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
 		}
-		foreground, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
 		if err != nil {
-			return jobControlError{Op: "checking terminal foreground ownership", Err: err}
+			return false, err
 		}
-		if foreground == group {
-			break
+		// comm is parenthesized and can itself contain spaces and closing parentheses.
+		fields := strings.Fields(string(status[strings.LastIndexByte(string(status), ')')+1:]))
+		if len(fields) < 4 {
+			return false, fmt.Errorf("incomplete /proc/%d/stat", pid)
+		}
+		if fields[3] != strconv.Itoa(session) {
+			return false, nil
+		}
+		if fields[2] != strconv.Itoa(group) {
+			return true, nil
+		}
+		pid, err = strconv.Atoi(fields[1])
+		if err != nil {
+			return false, err
 		}
 	}
+	return false, nil
+}
+
+// waitUntilForeground samples only while the host is backgrounded; Bash can hand off the tty without SIGCONT.
+//
+// Example: waitUntilForeground(ctx, g.Exited(), fd, group) after the job's single stop.
+func waitUntilForeground(ctx context.Context, exited <-chan struct{}, fd int, group int) error {
+	foreground, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+	if err == nil && foreground == group {
+		return nil
+	}
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for err == nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-exited:
+			return nil
+		case <-tick.C:
+			foreground, err = unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+			if err == nil && foreground == group {
+				return nil
+			}
+		}
+	}
+	return jobControlError{Op: "checking terminal foreground ownership", Err: err}
+}
+
+// pauseTransport fences the actual outer descriptor operations before handing the tty to the shell.
+//
+// Example: t.pauseTransport() before restoring cooked mode and suspending.
+func (t *Terminal) pauseTransport() error {
+	t.transport.Lock()
+	t.paused = make(chan struct{})
+	t.transport.Unlock()
+	now := time.Now()
+	if err := errors.Join(t.reader.SetReadDeadline(now), t.out.SetWriteDeadline(now), t.Seal()); err != nil {
+		return err
+	}
+	t.admitted.Wait()
+	return nil
+}
+
+// resumeTransport re-enables outer tty operations after raw mode and foreground ownership are restored.
+//
+// Example: t.resumeTransport() after the shell's fg.
+func (t *Terminal) resumeTransport() error {
+	if err := errors.Join(t.reader.SetReadDeadline(time.Time{}), t.out.SetWriteDeadline(time.Time{})); err != nil {
+		return err
+	}
+	t.transport.Lock()
+	close(t.paused)
+	t.paused = nil
+	t.transport.Unlock()
 	return nil
 }
 
@@ -250,7 +380,7 @@ func (e jobControlError) Unwrap() error {
 //
 // Example: t.Notice("omp-hosted: journal compacted to 4 MiB; restoring the session").
 func (t *Terminal) Notice(text string) {
-	if _, err := io.WriteString(t.out, "\r\n["+text+"]\r\n"); err != nil {
+	if _, err := io.WriteString(t, "\r\n["+text+"]\r\n"); err != nil {
 		logger.Warnf(context.Background(), "omp-hosted: writing a notice: %v; it was: %s", err, text)
 	}
 }
@@ -262,9 +392,24 @@ func (t *Terminal) Notice(text string) {
 func (t *Terminal) PumpInput(ctx context.Context) {
 	buf := make([]byte, 4096)
 	for ctx.Err() == nil {
-		n, err := t.in.Read(buf)
+		t.transport.Lock()
+		if paused := t.paused; paused != nil {
+			t.transport.Unlock()
+			select {
+			case <-paused:
+			case <-ctx.Done():
+			}
+			continue
+		}
+		t.admitted.Add(1)
+		t.transport.Unlock()
+		n, err := t.reader.Read(buf)
 		if n > 0 {
 			t.deliver(buf[:n])
+		}
+		t.admitted.Done()
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			continue
 		}
 		if err != nil {
 			return

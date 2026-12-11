@@ -1,0 +1,388 @@
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -1382,7 +1382,7 @@
+ 		return manager;
+ 	}
+ 	// A named session is new: it never auto-resumes.
+-	if (sessionDir || sessionId !== undefined) {
++	if ((sessionDir && !parsed.hostedAutoResume) || sessionId !== undefined) {
+ 		return SessionManager.create(
+ 			cwd,
+ 			sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
+@@ -1397,10 +1397,29 @@
+ 		if (manager.getEntries().length > 0) parsed.continue = true;
+ 		return manager;
+ 	}
++	if (sessionDir && parsed.hostedAutoResume) return SessionManager.create(cwd, sessionDir);
+ 	return undefined;
+ }
+ 
+ /**
++ * Release an automatically chosen session when its saved model cannot be restored.
++ * The ordinary startup can let the SDK choose the fresh store; hosted startup must keep its launch store.
++ */
++export async function recoverAutomaticSession(
++	error: unknown,
++	automaticManager: SessionManager | undefined,
++	cwd: string,
++	hostedStore?: string,
++): Promise<{ reason: string; manager: SessionManager | undefined } | undefined> {
++	if (!automaticManager || !(error instanceof SessionModelRestoreError)) return undefined;
++	await automaticManager.close();
++	return {
++		reason: error.message,
++		manager: hostedStore ? SessionManager.create(cwd, hostedStore) : undefined,
++	};
++}
++
++/**
+  * Seeds the startup model, thinking level and cycling scope from `scopedModels`. Runs after `--model`
+  * resolution and is the only other writer of `options.thinkingLevel`, so a level present on entry
+  * alongside `--model` came from its selector and outranks the scope entry for the same model.
+@@ -2413,25 +2432,30 @@
+ 		try {
+ 			createdSession = await createStartupSession();
+ 		} catch (error) {
+-			if (!isInteractive || !autoResumed || !sessionManager || !(error instanceof SessionModelRestoreError)) {
++			const fallback = await recoverAutomaticSession(
++				error,
++				isInteractive && autoResumed ? sessionManager : undefined,
++				cwd,
++				parsedArgs.hostedAutoResume ? parsedArgs.sessionDir : undefined,
++			);
++			if (!fallback) {
+ 				if (isRpcMode(mode) && error instanceof SessionModelRestoreError) {
+ 					await writeRpcModelRestoreNotice(error.message);
+ 				}
+ 				throw error;
+ 			}
+-			await sessionManager.close();
+-			sessionManager = undefined;
++			sessionManager = fallback.manager;
+ 			parsedArgs.continue = false;
+ 			// The failed SDK attempt consumed this queue; the fresh attempt clears source registrations again.
+ 			extensionsResult.runtime.pendingProviderRegistrations.unshift(...preloadProviderRegistrations);
+ 			const startupDeadline = sessionOptions.deadline;
+ 			hydrateLaunchModelCaches = modelRegistry.createStartupModelCacheHydrator();
+-			sessionOptions = await buildStartupSessionOptions(undefined);
++			sessionOptions = await buildStartupSessionOptions(sessionManager);
+ 			sessionOptions.deadline = startupDeadline;
+ 			createdSession = await createStartupSession();
+ 			notifs.push({
+ 				kind: "warn",
+-				message: `Auto resume skipped: ${sanitizeDisplayWarnings([error.message])[0]}. Started a new session without the saved history.`,
++				message: `Auto resume skipped: ${sanitizeDisplayWarnings([fallback.reason])[0]}. Started a new session without the saved history.`,
+ 			});
+ 		}
+ 		const {
+--- a/packages/coding-agent/src/cli/args.ts
++++ b/packages/coding-agent/src/cli/args.ts
+@@ -227,7 +227,10 @@
+ 
+ 		// Extension-registered flags shadow same-named built-ins: a value-taking built-in branch would
+ 		// eat the user's message. `--preset` is reserved: it applies before extensions load.
+-		const extFlag = arg.startsWith("--") && arg !== "--preset" ? extensionFlags?.get(arg.slice(2)) : undefined;
++		const extFlag =
++			arg.startsWith("--") && arg !== "--preset" && arg !== "--hosted-auto-resume"
++				? extensionFlags?.get(arg.slice(2))
++				: undefined;
+ 		if (extFlag) {
+ 			// A standalone `--` stays the end-of-options marker; `--flag=--` passes a literal "--".
+ 			if (extFlag.type === "boolean") {
+@@ -276,6 +279,25 @@
+ 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
+ 	}
+ 
++	if (
++		result.hostedAutoResume &&
++		(!result.sessionDir ||
++			result.sessionId !== undefined ||
++			result.continue ||
++			result.resume ||
++			result.restore ||
++			result.fork ||
++			result.fromClaude ||
++			result.fromCodex ||
++			result.fromAgy ||
++			result.noSession ||
++			result.goal !== undefined)
++	) {
++		throw new CliUsageError(
++			"--hosted-auto-resume requires a session directory and cannot accompany a session selector",
++		);
++	}
++
+ 	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);
+ 	const trustedFlagSwallowed = [...(result.extensions ?? []), ...(result.hooks ?? [])].some(
+ 		value => value === "--trusted-extension" || value.startsWith("--trusted-extension="),
+--- a/packages/coding-agent/src/cli/flag-tables.ts
++++ b/packages/coding-agent/src/cli/flag-tables.ts
+@@ -79,6 +79,7 @@
+ 
+ /** Value-less launch flags and the `Args` field each sets. */
+ const BOOLEAN_FIELDS = {
++	"--hosted-auto-resume": "hostedAutoResume",
+ 	"--help": "help",
+ 	"-h": "help",
+ 	"--version": "version",
+@@ -317,6 +318,7 @@
+ 
+ /** One-shot selectors a relaunch drops besides the {@link OPTIONAL_FLAGS} (all session selectors). */
+ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
++	"--hosted-auto-resume": true,
+ 	"--continue": true,
+ 	"-c": true,
+ 	"--fork": true,
+--- a/packages/coding-agent/src/commands/launch-help.ts
++++ b/packages/coding-agent/src/commands/launch-help.ts
+@@ -79,6 +79,9 @@
+ 		"from-codex": Flags.boolean({ description: "Import a Codex session into OMP" }),
+ 		"from-agy": Flags.boolean({ description: "Import an Antigravity CLI (agy) session into OMP" }),
+ 		"session-dir": Flags.string({ description: "Directory for session storage and lookup" }),
++		"hosted-auto-resume": Flags.boolean({
++			description: "Apply configured auto-resume in the specified hosted session directory",
++		}),
+ 		"session-id": Flags.string({
+ 			description: "Open the session with this ID (a lowercase UUID), or start one under it",
+ 		}),
+--- a/packages/coding-agent/src/modes/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive-mode.ts
+@@ -6662,7 +6662,12 @@
+ 		}
+ 
+ 		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
+-		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
++		const hostedReexec = process.platform === "linux" && !!process.env.OMP_HOSTED_LAUNCH_CWD;
++		const cmd = buildResumeArgv(
++			sessionFile,
++			this.sessionManager.getCwd(),
++			hostedReexec ? { baseCmd: ["omp"] } : undefined,
++		);
+ 		const resumeToken = getProgramResumeToken();
+ 		await postmortem.cleanup();
+ 		await postmortem.drainStdout();
+@@ -6687,9 +6692,13 @@
+ 				}
+ 				// Restore the captured OSC 7577 token only for the replacement omp on this PTY.
+ 				if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
+-				execReplace(cmd[0], cmd, env, []); // never returns on success
++				execReplace(hostedReexec ? "/proc/self/exe" : cmd[0], cmd, env, []); // never returns on success
+ 			} catch (err) {
+ 				process.stderr.write(`${chalk.red(`Restart exec failed: ${errorMessage(err)}`)}\n`);
++				if (hostedReexec) {
++					await postmortem.quit(1);
++					return;
++				}
+ 			}
+ 		}
+ 		try {
+--- a/packages/coding-agent/src/utils/program-resume.ts
++++ b/packages/coding-agent/src/utils/program-resume.ts
+@@ -17,6 +17,7 @@
+  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
+  *   timestamp.
+  */
++import { lstatSync, realpathSync } from "node:fs";
+ import * as path from "node:path";
+ import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+ import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
+@@ -74,15 +75,34 @@
+ 	disposed: false,
+ };
+ 
++/** Match hosted enrollment: a canonical regular file strictly inside the launch store. */
++function canonicalHostedFile(file: string, store: string): boolean {
++	const relative = path.relative(store, file);
++	if (
++		!path.isAbsolute(file) ||
++		!relative ||
++		relative === ".." ||
++		relative.startsWith(`..${path.sep}`) ||
++		path.isAbsolute(relative)
++	)
++		return false;
++	try {
++		return realpathSync(file) === file && lstatSync(file).isFile();
++	} catch (error) {
++		const code = (error as NodeJS.ErrnoException).code;
++		if (code === "ENOENT" || code === "ENOTDIR") return false;
++		throw error;
++	}
++}
++
+ /**
+- * Build the argv to relaunch/resume omp with its current flags, active profile,
+- * current working directory (when `--cwd` was supplied at launch), and optional
+- * on-disk `sessionFile` (`--restore`). Shared by `/restart` and OSC 7577 reporting.
++ * Build the argv to relaunch the current session, preserving its runtime flags and profile.
++ * Only the external projection drops the hosted bridge and private store.
+  */
+ export function buildResumeArgv(
+ 	sessionFile: string | undefined,
+ 	cwd: string,
+-	options?: { launchArgs?: string[]; baseCmd?: string[] },
++	options?: { launchArgs?: string[]; baseCmd?: string[]; externalHosted?: boolean },
+ ): string[] {
+ 	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
+ 	const activeProfile = getActiveProfile();
+@@ -96,6 +116,7 @@
+ 			launchArgs,
+ 			{
+ 				"--cwd": true,
++				...(options?.externalHosted ? { "-e": true, "--session-dir": true } : undefined),
+ 				...(activeProfile ? { "--profile": true } : undefined),
+ 			},
+ 			dropped,
+@@ -187,10 +208,15 @@
+ 	if (runtime.disposed || !token || !runtime.source) return;
+ 	if (!process.stdout.isTTY || isTerminalHeadless()) return;
+ 	const sessionFile = runtime.source.sessionFile();
+-	const cwd = path.resolve(runtime.source.cwd());
+-	const argv = buildResumeArgv(sessionFile, cwd, {
++	const sessionCwd = path.resolve(runtime.source.cwd());
++	const launchCwd = process.env.OMP_HOSTED_LAUNCH_CWD;
++	const store = process.env.OMP_HOSTED_SESSION_DIR;
++	const ownsFile = launchCwd && store && sessionFile && canonicalHostedFile(sessionFile, store);
++	const cwd = ownsFile ? launchCwd : sessionCwd;
++	const argv = buildResumeArgv(sessionFile, sessionCwd, {
+ 		launchArgs: runtime.source.launchArgs?.(),
+-		baseCmd: runtime.source.baseCmd?.(),
++		baseCmd: ownsFile ? ["omp-hosted", "run"] : (runtime.source.baseCmd?.() ?? (launchCwd ? ["omp"] : undefined)),
++		externalHosted: !!launchCwd,
+ 	});
+ 	const key = JSON.stringify({ argv, cwd });
+ 	if (key === runtime.reportedKey) return;
+--- /dev/null
++++ b/packages/coding-agent/test/hosted-source-policy.test.ts
+@@ -0,0 +1,131 @@
++import { afterEach, expect, it, vi } from "bun:test";
++import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { parseArgs } from "../src/cli/args";
++import { Settings } from "../src/config/settings";
++import { createSessionManager, recoverAutomaticSession } from "../src/main";
++import { SessionModelRestoreError } from "../src/session/model-restore-error";
++import { SessionManager } from "../src/session/session-manager";
++import { cfgAutoResume } from "../src/modes/settings";
++import {
++	buildResumeArgv,
++	initProgramResume,
++	reportProgramResume,
++	resetProgramResumeForTests,
++} from "../src/utils/program-resume";
++import { OSC_7577_TOKEN_ENV } from "../src/utils/program-resume-token";
++import { captureTerminalWrites } from "./helpers/Ucodingagen27";
++
++const launch = "/launch-project";
++const store = "/hosted/launch-project";
++const intent = ["--session-dir", store, "--hosted-auto-resume"];
++
++afterEach(() => vi.restoreAllMocks());
++
++it("selects hosted history only when stock's implicit policy selects it", async () => {
++	const fresh = { getEntries: () => [] } as unknown as SessionManager;
++	const eligible = {
++		getEntries: () => [{ type: "message", message: { role: "assistant", content: [] } }],
++	} as unknown as SessionManager;
++	const create = vi.spyOn(SessionManager, "create").mockReturnValue(fresh);
++	const recent = vi.spyOn(SessionManager, "continueRecent").mockResolvedValue(fresh);
++	const settings = Settings.isolated();
++	cfgAutoResume.override(settings, false);
++	const disabled = parseArgs(intent);
++	expect(await createSessionManager(disabled, launch, settings)).toBe(fresh);
++	expect(disabled.continue).toBeUndefined();
++	expect(create.mock.calls[0]?.[1]).toBe(store);
++	expect(recent).not.toHaveBeenCalled();
++
++	cfgAutoResume.override(settings, true);
++	const occupiedOrEmpty = parseArgs(intent);
++	expect(await createSessionManager(occupiedOrEmpty, launch, settings)).toBe(fresh);
++	expect(occupiedOrEmpty.continue).toBeUndefined();
++	expect(recent).toHaveBeenLastCalledWith(launch, store, undefined, expect.any(Object));
++
++	recent.mockResolvedValue(eligible);
++	const automatic = parseArgs(intent);
++	expect(await createSessionManager(automatic, launch, settings)).toBe(eligible);
++	expect(automatic.continue).toBeTrue();
++
++	const plain = parseArgs(["--session-dir", store]);
++	expect(await createSessionManager(plain, launch, settings)).toBe(fresh);
++	expect(plain.continue).toBeUndefined();
++	const explicit = parseArgs(["--session-dir", store, "--continue"]);
++	expect(await createSessionManager(explicit, launch, settings)).toBe(eligible);
++	expect(explicit.continue).toBeTrue();
++});
++
++it("releases only an automatic session with a typed saved-model error, keeping the hosted store", async () => {
++	const close = vi.fn(async () => {});
++	const saved = { close } as unknown as SessionManager;
++	const fresh = { getEntries: () => [] } as unknown as SessionManager;
++	const create = vi.spyOn(SessionManager, "create").mockReturnValue(fresh);
++	const modelError = new SessionModelRestoreError("fixture/missing");
++	const unrelated = new Error(modelError.message);
++	expect(await recoverAutomaticSession(unrelated, saved, launch, store)).toBeUndefined();
++	expect(await recoverAutomaticSession(modelError, undefined, launch, store)).toBeUndefined();
++	expect(close).not.toHaveBeenCalled();
++	expect(create).not.toHaveBeenCalled();
++	expect(await recoverAutomaticSession(modelError, saved, launch, store)).toEqual({
++		reason: modelError.message,
++		manager: fresh,
++	});
++	expect(close).toHaveBeenCalledTimes(1);
++	expect(create.mock.calls[0]?.[1]).toBe(store);
++});
++
++it("reserves hosted intent to storage-only selection", () => {
++	expect(parseArgs(intent, new Map([["hosted-auto-resume", { type: "boolean" }]])).hostedAutoResume).toBeTrue();
++	expect(() => parseArgs(["--hosted-auto-resume"])).toThrow();
++	for (const selector of ["--continue", "--resume", "--restore", "--from-agy", "--no-session"]) {
++		expect(() => parseArgs([...intent, selector])).toThrow();
++	}
++});
++
++it("keeps live bridge inputs but never exports them or a foreign store as hosted", () => {
++	const tmp = realpathSync(mkdtempSync(join(tmpdir(), "hosted-native-")));
++	const old = { ...process.env };
++	const { writes, restore } = captureTerminalWrites();
++	try {
++		const file = join(tmp, "journal.jsonl");
++		writeFileSync(file, "");
++		process.env[OSC_7577_TOKEN_ENV] = "fixture-program-resume";
++		process.env.OMP_HOSTED_LAUNCH_CWD = launch;
++		process.env.OMP_HOSTED_SESSION_DIR = tmp;
++		const runtimeCwd = "/recorded-project";
++		const bridge = "/runtime/bridge.ts";
++		const launchArgs = ["--model", "opus", "--session-dir", tmp, "--hosted-auto-resume", "-e", bridge];
++		const live = buildResumeArgv(file, runtimeCwd, { baseCmd: ["stock-live"], launchArgs });
++		expect(live).toEqual(["stock-live", "--restore", file, "--model", "opus", "--session-dir", tmp, "-e", bridge]);
++		let reportedFile = file;
++		initProgramResume({ sessionFile: () => reportedFile, cwd: () => runtimeCwd, launchArgs: () => launchArgs });
++		function decode(seq: string) {
++			const argv = /:argv=([^:]+)/
++				.exec(seq)?.[1]
++				?.split(",")
++				.map(item => Buffer.from(item, "base64").toString());
++			const cwd = Buffer.from(/:cwd=([^:]+)/.exec(seq)?.[1] ?? "", "base64").toString();
++			return { argv, cwd };
++		}
++		expect(decode(writes[0])).toEqual({
++			argv: ["omp-hosted", "run", "--restore", file, "--model", "opus"],
++			cwd: launch,
++		});
++		reportedFile = "/foreign/journal.jsonl";
++		reportProgramResume();
++		expect(decode(writes[1])).toEqual({
++			argv: ["omp", "--restore", reportedFile, "--model", "opus"],
++			cwd: runtimeCwd,
++		});
++	} finally {
++		resetProgramResumeForTests();
++		restore();
++		for (const key of [OSC_7577_TOKEN_ENV, "OMP_HOSTED_LAUNCH_CWD", "OMP_HOSTED_SESSION_DIR"]) {
++			if (old[key] === undefined) delete process.env[key];
++			else process.env[key] = old[key];
++		}
++		rmSync(tmp, { recursive: true, force: true });
++	}
++});

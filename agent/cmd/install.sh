@@ -5,6 +5,13 @@
 # GOFLAGS is cleared for the build alone: workspace mode refuses a user-wide -mod=mod.
 set -eu
 cd "$(dirname "$0")"
+# The ordinary publisher never builds the private paired wrapper. Refuse publication against an unqualified
+# stock authority before creating or replacing installed artifacts.
+if ! stock_help="$(omp --help)" || ! printf '%s\n' "$stock_help" | grep -q -F -- --hosted-auto-resume; then
+	echo "install.sh: stock omp lacks hosted auto-resume support; nothing installed" >&2
+	exit 1
+fi
+
 bin="$HOME/.local/bin"
 mkdir -p "$bin"
 stage="$(mktemp -d "$bin/.install.XXXXXX")"

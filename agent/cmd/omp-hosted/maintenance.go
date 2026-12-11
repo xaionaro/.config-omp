@@ -236,6 +236,9 @@ type Maintainer struct {
 	Budget time.Duration
 	// HelloTimeout bounds the first generation's first report; zero is firstHelloTimeout.
 	HelloTimeout time.Duration
+	childState   <-chan os.Signal
+	launchCwd    string
+	lifecycleCtx context.Context
 }
 
 // budget returns the sealed-handoff budget.
@@ -349,12 +352,20 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 	childState := make(chan os.Signal, 1)
 	signal.Notify(childState, syscall.SIGCHLD)
 	defer signal.Stop(childState)
+	m.childState = childState
+	m.lifecycleCtx = ctx
+	if hostedCandidate {
+		m.launchCwd, err = os.Getwd()
+		if err != nil {
+			return 1, err
+		}
+	}
 
 	first, err := m.selectStock()
 	if err != nil {
 		return 1, err
 	}
-	g, err := m.start(ctx, 1, m.initialArgs(ctx, first), first)
+	g, err := m.start(ctx, 1, m.initialArgs(), first)
 	if err != nil {
 		return 1, errors.Join(err, first.Close())
 	}
@@ -370,6 +381,21 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 	defer helloTimer.Stop()
 	helloDue := helloTimer.C
 	for {
+		if ctx.Err() != nil {
+			return 1, m.terminated(ctx, s)
+		}
+		stopped, err := s.gen.takeStop()
+		if err != nil {
+			return 1, errors.Join(err, m.terminated(ctx, s))
+		}
+		if stopped {
+			if err := m.Term.suspend(ctx, s.gen, true); err != nil && ctx.Err() == nil {
+				return 1, errors.Join(err, m.terminated(ctx, s))
+			}
+			if ctx.Err() != nil {
+				return 1, m.terminated(ctx, s)
+			}
+		}
 		if s.conn != 0 {
 			helloDue = nil
 		}
@@ -390,15 +416,7 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 			}
 			return s.gen.ExitCode(), joinClose(err, s.gen)
 		case <-childState:
-			stopped, err := s.gen.takeStop()
-			if err != nil {
-				return 1, errors.Join(err, m.terminated(ctx, s))
-			}
-			if stopped {
-				if err := m.Term.suspend(ctx, s.gen); err != nil {
-					return 1, errors.Join(err, s.gen.continueGroup(), m.terminated(ctx, s))
-				}
-			}
+			// A wake carries no child identity, and several child changes can coalesce.
 		case msg := <-m.Control.Events():
 			if err := m.onMessage(ctx, s, watcher, msg); err != nil {
 				return m.abandon(ctx, s, err)
@@ -898,7 +916,9 @@ func (m Maintainer) sealAndConfirm(
 	}
 	sealed, err := m.sample(ctx, s)
 	if err != nil || !sameCut(cut, before, sealed, s) || !m.leafAdvanced(s, before, sealed) {
-		m.Term.Open(s.gen.PTY)
+		if !errors.Is(err, errGenerationStopped) {
+			m.Term.Open(s.gen.PTY)
+		}
 		return ControlMessage{}, false
 	}
 	return sealed, true
@@ -937,14 +957,19 @@ func (m Maintainer) leafAdvanced(
 // await waits for the current generation's message matching match; a hello from that generation (a session
 // switch) ends the wait as a SessionSwitchedError and is kept for Run.
 //
-// Example: msg, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpResumed }).
+// Example: msg, err := m.await(ctx, s, true, func(msg ControlMessage) bool { return msg.Op == OpStatus }).
 func (m Maintainer) await(
 	ctx context.Context,
 	s *session,
+	reversible bool,
 	match func(ControlMessage) bool,
 ) (ControlMessage, error) {
 	for {
+		if err := m.handleWaitStop(s.gen, reversible); err != nil {
+			return ControlMessage{}, err
+		}
 		select {
+		case <-m.childState:
 		case msg := <-m.Control.Events():
 			switch {
 			case msg.Op == OpClosed && msg.Conn == s.conn:
@@ -969,6 +994,23 @@ func (m Maintainer) await(
 			return ControlMessage{}, ctx.Err()
 		}
 	}
+}
+
+// handleWaitStop unwinds reversible cuts, but suspends a successor without opening its sealed ingress.
+//
+// Example: m.handleWaitStop(g, false) while awaiting the successor's hello.
+func (m Maintainer) handleWaitStop(g *Generation, reversible bool) error {
+	if m.childState == nil {
+		return nil
+	}
+	stopped, err := g.takeStop()
+	if err != nil || !stopped {
+		return err
+	}
+	if reversible {
+		return errGenerationStopped
+	}
+	return m.Term.suspend(m.lifecycleCtx, g, false)
 }
 
 // journalHolds re-reads the journal at the moment of a cut: it must still be the canonical regular file in this
@@ -1036,6 +1078,10 @@ func (m Maintainer) cut(
 		m.Term.Notice(forcedGoalWarning)
 	}
 	final, err := m.sample(ctx, s)
+	if errors.Is(err, errGenerationStopped) {
+		m.closeBinding(ctx, sel)
+		return nil
+	}
 	holds := err == nil && sameCut(cut, before, final, s) && sameCut(cut, sealed, final, s) &&
 		m.leafAdvanced(s, sealed, final) && m.journalHolds(s, cut)
 	if holds {
@@ -1052,7 +1098,20 @@ func (m Maintainer) cut(
 		m.evaluate(ctx, s)
 		return nil
 	}
-	signaled, err := s.gen.Terminate(ctx)
+	signaled, err := s.gen.terminate(ctx, m.childState, true)
+	if errors.Is(err, errGenerationStopped) {
+		m.closeBinding(ctx, sel)
+		return nil
+	}
+	if !signaled && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		m.closeBinding(ctx, sel)
+		if errors.Is(err, context.Canceled) {
+			return nil // Run retires the still-current generation without reopening ingress.
+		}
+		m.Term.Open(s.gen.PTY)
+		m.Term.Notice(forcedCutDroppedNotice)
+		return nil
+	}
 	if err != nil || !signaled {
 		// Unsignaled, the generation exited on its own: Run takes the ordinary-exit route, with no successor.
 		m.closeBinding(ctx, sel)
@@ -1263,7 +1322,7 @@ func (m Maintainer) sample(
 	err := m.Control.Send(answerCtx, s.conn, ControlMessage{Op: OpStatus, Seq: seq})
 	var msg ControlMessage
 	if err == nil {
-		msg, err = m.await(answerCtx, s,
+		msg, err = m.await(answerCtx, s, true,
 			// The callback accepts only the answer to this sample's own request.
 			//
 			// Example: a status answer carrying seq.
@@ -1272,7 +1331,7 @@ func (m Maintainer) sample(
 	s.seq = 0
 	// The bridge's health has one owner: a lost stream, a failed send or an unanswered request is reported here too.
 	if err != nil && ctx.Err() == nil && !errors.As(err, &SessionSwitchedError{}) &&
-		!errors.As(err, &GenerationExitedError{}) {
+		!errors.As(err, &GenerationExitedError{}) && !errors.Is(err, errGenerationStopped) {
 		m.bridgeUnavailable(ctx, s, "the bridge did not answer a sample: "+err.Error())
 	}
 	return msg, err
@@ -1399,7 +1458,8 @@ func (m Maintainer) restore(
 		// The budget may be spent by now; retirement has its own bound.
 		retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*retireGrace)
 		defer cancel()
-		return ContinuationFailed, errors.Join(HandoffError{Journal: journal, Step: step, Err: cause}, g.Retire(retireCtx))
+		_, err := g.terminate(retireCtx, m.childState, false)
+		return ContinuationFailed, errors.Join(HandoffError{Journal: journal, Step: step, Err: cause}, err)
 	}
 	hello, err := m.awaitHello(ctx, g)
 	switch {
@@ -1450,7 +1510,11 @@ func (m Maintainer) awaitHello(
 	g *Generation,
 ) (ControlMessage, error) {
 	for {
+		if err := m.handleWaitStop(g, false); err != nil {
+			return ControlMessage{}, err
+		}
 		select {
+		case <-m.childState:
 		case msg := <-m.Control.Events():
 			if msg.Generation == g.Number && msg.Op == OpHello {
 				return msg, nil
@@ -1482,27 +1546,14 @@ func (m Maintainer) abandon(
 	return 1, errors.Join(err, settleErr, s.gen.Close())
 }
 
-// initialArgs restores configured bare-launch session selection: stock otherwise skips auto-resume when the
-// host supplies its private --session-dir. Explicit invocations select their own behavior.
+// initialArgs adds the storage-only intent exclusively to the paired candidate's bare startup.
 //
-// Example: m.initialArgs(ctx, first) returns --continue for a bare launch with autoResume enabled.
-func (m Maintainer) initialArgs(
-	ctx context.Context,
-	stock *stockbuild.Binding,
-) []string {
-	if len(m.Host.Args) != 0 {
-		return m.Host.Args
+// Example: m.initialArgs() leaves an explicit --continue untouched.
+func (m Maintainer) initialArgs() []string {
+	if hostedCandidate && len(m.Host.Args) == 0 {
+		return []string{"--hosted-auto-resume"}
 	}
-
-	var v settingValue
-	if err := m.stockSetting(ctx, stock, autoResumeKey, &v); err != nil || v.Key != autoResumeKey || v.Value == nil {
-		logger.Warnf(ctx, "omp-hosted: reading %s (key %q): %v", autoResumeKey, v.Key, err)
-		return nil
-	}
-	if *v.Value {
-		return []string{continueFlag}
-	}
-	return nil
+	return m.Host.Args
 }
 
 // start starts generation number with args in the hosted store, with the extension and the control socket.
@@ -1518,11 +1569,15 @@ func (m Maintainer) start(
 	if err != nil {
 		return nil, err
 	}
+	env := append(os.Environ(), controlEnv+"="+m.Control.Path)
+	if hostedCandidate {
+		env = append(env, "OMP_HOSTED_LAUNCH_CWD="+m.launchCwd, "OMP_HOSTED_SESSION_DIR="+m.Host.SessionDir)
+	}
 	g, err := StartGeneration(ctx, GenerationSpec{
 		Number: number,
 		Stock:  stock,
 		Args:   m.Host.generationArgs(m.Extension, args),
-		Env:    append(os.Environ(), controlEnv+"="+m.Control.Path),
+		Env:    env,
 		Size:   m.Term.Size(),
 		Leaf:   leaf,
 	}, m.Term.Output())
@@ -1780,7 +1835,8 @@ func (m Maintainer) terminated(
 	m.sealOrLog(ctx)
 	retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), retireGrace+2*settleGrace)
 	defer cancel()
-	return errors.Join(ctx.Err(), s.gen.Retire(retireCtx), s.gen.Close())
+	_, err := s.gen.terminate(retireCtx, m.childState, false)
+	return errors.Join(ctx.Err(), err, s.gen.Close())
 }
 
 // recoveryKind is what a placement that starts no successor proved about the journal: the one classification the

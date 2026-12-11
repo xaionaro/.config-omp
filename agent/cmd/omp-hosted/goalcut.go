@@ -130,7 +130,7 @@ func (m Maintainer) continueGoal(
 	if err := m.Control.Send(ctx, s.conn, ControlMessage{Op: OpArm, Intent: &intent}); err != nil {
 		return ContinuationFailed
 	}
-	resumed, err := m.await(ctx, s, func(msg ControlMessage) bool { return msg.Op == OpResumed && msg.Token == intent.Token })
+	resumed, err := m.await(ctx, s, false, func(msg ControlMessage) bool { return msg.Op == OpResumed && msg.Token == intent.Token })
 	if err != nil || !resumed.OK {
 		return ContinuationFailed
 	}

@@ -52,6 +52,7 @@ type Generation struct {
 	// statusMu excludes stop observation and group signals once Wait can release the group leader's PID.
 	statusMu sync.Mutex
 	reaping  bool
+	stopped  bool
 	// exited closes when the main process was reaped; err holds its wait result.
 	exited chan struct{}
 	err    error
@@ -149,7 +150,7 @@ func (g *Generation) markReaping() {
 	g.reaping = true
 }
 
-// takeStop consumes a kernel stop for this generation without changing its state or reaping it.
+// takeStop observes and consumes a kernel stop without reaping; it stays pending until this owner continues it.
 //
 // Example: stopped, err := g.takeStop() after SIGCHLD.
 func (g *Generation) takeStop() (bool, error) {
@@ -158,11 +159,25 @@ func (g *Generation) takeStop() (bool, error) {
 	if g.reaping {
 		return false, nil
 	}
+	if g.stopped {
+		return true, nil
+	}
 	var event unix.Siginfo
 	if err := unix.Waitid(unix.P_PID, g.Pid(), &event, unix.WSTOPPED|unix.WNOHANG, nil); err != nil {
+		if errors.Is(err, unix.ECHILD) {
+			// WSTOPPED excludes an already-exited leader even before Cmd.Wait can reap it.
+			// Confirm that exact exit without consuming the reaper's status.
+			var exit unix.Siginfo
+			exitErr := unix.Waitid(unix.P_PID, g.Pid(), &exit, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
+			if exitErr == nil && exit.Signo != 0 {
+				return false, nil
+			}
+			err = errors.Join(err, exitErr)
+		}
 		return false, jobControlError{Op: "observing the stock stop", Err: err}
 	}
-	return event.Signo != 0, nil
+	g.stopped = event.Signo != 0
+	return g.stopped, nil
 }
 
 // continueGroup resumes stock and the processes it stopped in its group, if the leader is still owned.
@@ -177,6 +192,7 @@ func (g *Generation) continueGroup() error {
 	if err := unix.Kill(-g.Pid(), unix.SIGCONT); err != nil && !errors.Is(err, unix.ESRCH) {
 		return jobControlError{Op: "continuing the stock group", Err: err}
 	}
+	g.stopped = false
 	return nil
 }
 
@@ -246,6 +262,31 @@ func (g *Generation) Retire(ctx context.Context) error {
 //
 // Example: signaled, err := g.Terminate(ctx).
 func (g *Generation) Terminate(ctx context.Context) (bool, error) {
+	return g.terminate(ctx, nil, false)
+}
+
+var errGenerationStopped = errors.New("generation suspended before termination")
+
+// terminate checks for a stop at a reversible cut's commitment boundary, then owns retirement.
+//
+// Example: g.terminate(ctx, childState, true) before a maintenance handoff.
+func (g *Generation) terminate(
+	ctx context.Context,
+	childState <-chan os.Signal,
+	reversible bool,
+) (bool, error) {
+	if reversible {
+		stopped, err := g.takeStop()
+		if err != nil {
+			return false, err
+		}
+		if stopped {
+			return false, errGenerationStopped
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
 	signaled := false
 	select {
 	case <-g.exited:
@@ -258,13 +299,44 @@ func (g *Generation) Terminate(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
-	if g.settled(ctx, g.retireGrace) == nil {
+	grace, cancel := context.WithTimeout(ctx, g.retireGrace)
+	defer cancel()
+	err := g.awaitRetirementExit(grace, childState)
+	if err == nil && g.settled(grace, g.retireGrace) == nil {
 		return signaled, nil
 	}
-	if err := g.leaf.Kill(); err != nil {
-		return signaled, err
+	if killErr := g.leaf.Kill(); killErr != nil {
+		return signaled, errors.Join(err, killErr)
 	}
-	return signaled, g.settled(ctx, settleGrace)
+	return signaled, errors.Join(err, g.settled(ctx, settleGrace))
+}
+
+// awaitRetirementExit continues a stopped inner group only after TERM, so cleanup can run within the same grace.
+//
+// Example: g.awaitRetirementExit(grace, childState) after signalling the leader.
+func (g *Generation) awaitRetirementExit(
+	ctx context.Context,
+	childState <-chan os.Signal,
+) error {
+	for {
+		stopped, err := g.takeStop()
+		if err != nil {
+			return err
+		}
+		if stopped {
+			if err := g.continueGroup(); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-g.exited:
+			return nil
+		case <-ctx.Done():
+			// The grace ran out; the caller checks settlement and uses the existing kill fallback.
+			return nil
+		case <-childState:
+		}
+	}
 }
 
 // Settle waits up to grace for a generation that is closing natively: its main process must exit and its leaf
