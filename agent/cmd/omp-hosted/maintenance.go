@@ -349,7 +349,7 @@ func (m Maintainer) Run(ctx context.Context) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	g, err := m.start(ctx, 1, m.Host.Args, first)
+	g, err := m.start(ctx, 1, m.initialArgs(ctx, first), first)
 	if err != nil {
 		return 1, errors.Join(err, first.Close())
 	}
@@ -1465,6 +1465,29 @@ func (m Maintainer) abandon(
 	}
 	settleErr := s.gen.Settle(ctx, retireGrace)
 	return 1, errors.Join(err, settleErr, s.gen.Close())
+}
+
+// initialArgs restores configured bare-launch session selection: stock otherwise skips auto-resume when the
+// host supplies its private --session-dir. Explicit invocations select their own behavior.
+//
+// Example: m.initialArgs(ctx, first) returns --continue for a bare launch with autoResume enabled.
+func (m Maintainer) initialArgs(
+	ctx context.Context,
+	stock *stockbuild.Binding,
+) []string {
+	if len(m.Host.Args) != 0 {
+		return m.Host.Args
+	}
+
+	var v settingValue
+	if err := m.stockSetting(ctx, stock, autoResumeKey, &v); err != nil || v.Key != autoResumeKey || v.Value == nil {
+		logger.Warnf(ctx, "omp-hosted: reading %s (key %q): %v", autoResumeKey, v.Key, err)
+		return nil
+	}
+	if *v.Value {
+		return []string{continueFlag}
+	}
+	return nil
 }
 
 // start starts generation number with args in the hosted store, with the extension and the control socket.

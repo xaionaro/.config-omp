@@ -17,6 +17,16 @@ const (
 	// Example: --session-dir ~/.omp/agent/hosted-sessions/--home-u-proj--.
 	sessionDirFlag = "--session-dir"
 
+	// autoResumeKey is stock's effective setting for continuing the previous session on a plain launch.
+	//
+	// Example: `omp config get autoResume --json`.
+	autoResumeKey = "autoResume"
+
+	// continueFlag asks stock to select and continue the last session in the store.
+	//
+	// Example: `omp --continue --session-dir /path/to/hosted/store`.
+	continueFlag = "--continue"
+
 	// extensionFlag is stock omp's flag loading an extension file.
 	//
 	// Example: -e /run/user/1000/omp-hosted-1234/omp-hosted.ts.
