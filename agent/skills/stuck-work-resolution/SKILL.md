@@ -11,10 +11,9 @@ No stuck claim without an attempt log. No user escalation or stop-hook bypass wh
 
 | Use | Skip |
 | --- | --- |
-| Agent reports "stuck" or "cannot proceed" | Missing attempt log; bounce back first |
-| Review pair or ECI loop hits its rejection/retry cap | Ordinary reviewer rejection still inside loop budget |
+| Direct work cannot proceed and its attempt log supports the claim | Missing or thin attempt log |
+| ECI meets its [proven-stall trigger](../explore-critique-implement/references/coordinator.md#stuck-work-bugs-and-limits) | ECI all-REJECT outcome or gate/cycle limit alone |
 | ATE stuck work, review/iteration protocol-limit record, or task-progress pre-user escalation | QA verdict or user followup that already belongs to user |
-| ECI may hard-escalate while staying active | Clean pass or user-closed teardown |
 | Stop hook suggests a bypass because work cannot stop cleanly | Intentional dirty handoff with no claim of stuck work |
 | Stuck work exposed by lifecycle/process-control recovery | Lifecycle/process-control recovery with no separate concrete stuck work |
 
@@ -43,7 +42,7 @@ Obvious resolutions include re-reading relevant source, retrying once when nonde
 
 ATE and ECI own role names, task states, loop limits, and lifecycle. This skill owns the shared stuck record, resolution workflow, and escalation report.
 
-ATE/ECI subagent stuck claims are not SWR triggers. Route through the active protocol first; enter SWR only after normal issue handling fails, protocol limits hit, or the work awaits an answer only the user can give.
+Route ATE/ECI subagent stuck claims through the active protocol first. Apply that protocol's entry rule: [ATE](../agent-teams-execution/references/orchestration.md#debug-swr-and-cap-coordination) or [ECI](../explore-critique-implement/references/coordinator.md#stuck-work-bugs-and-limits).
 
 ATE: feasibility validator is a second explorer launched after the brainstormer and primary explorer complete.
 

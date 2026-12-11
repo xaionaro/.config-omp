@@ -1,6 +1,6 @@
 # ECI Supervisor
 
-Supervisor-only ECI lifecycle. Load the shared coordinator runtime before this module. Load stuck-work-resolution only after ordinary ECI issue handling fails.
+Supervisor-only ECI lifecycle. Load the shared coordinator runtime before this module. Load stuck-work-resolution under [Stuck work, bugs, and limits](#stuck-work-bugs-and-limits).
 
 ## Engage and route
 
@@ -71,9 +71,9 @@ Before final acceptance, compare the actual cumulative result and proof with the
 
 Concrete bug/failure/flake/performance/incorrect behavior uses debugging-discipline's direct-fix or uncertain-case RCA path. A verified local defect with a clear cause and repair follows the ordinary Producer and required ECI review path; delegate repro/RCA/regression work when local behavior, cause, or repair is uncertain. Unknown relation to the original incident alone does not require RCA. Preserve required Steps 1–4, independent reviews, and the central E2E policy on either path.
 
-When no option survives both critics' first ballots, the current Job owner applies the [selection vote](critique.md#selection-vote)'s Explorer revision and two fresh ballots. A second empty survivor set enters the ordinary stuck-work route.
+Enter stuck-work-resolution (SWR) only when ordinary handling leaves a stall proven under the Stuck work rule in `~/.omp/agent/RULES.md`. A stuck subagent, empty survivor set, or protocol limit alone is not that proof. Reuse a prior SWR result instead only if it still addresses the same unresolved stall.
 
-Use stuck-work-resolution only after normal handling cannot resolve a stall, after Step 2’s bounded all-REJECT path, or after a gate/cycle limit. A stuck subagent is not a stuck mission. SWR uses a primary explorer and separate feasibility validator; a fresh idea-only brainstormer runs for genuine stalls. The Supervisor carries out SWR's route step: it sends the feasible options to the current Job owner for a fresh Step 2 [selection vote](critique.md#selection-vote). When that selection leaves a technical choice open after a loop-breaker's `STUCK`, the Supervisor hands the choice and its options to the decider named in [Stall decisions](#stall-decisions), through the same route when that decider is the Job's Orchestrator. Hard escalation remains for user-owned decisions and for stuck work no stall decision resolves. Hard escalation reports the original problem, attempts, final issue, and the next-best option from the SWR or loop-breaker output while ECI stays active. The current Job owner, not the Supervisor, dispatches the primary explorer, feasibility validator, brainstormer, and loop-breaker with the Supervisor's packet and fills their Routing lines; for a child Job, that packet goes through the parent owner.
+SWR uses a primary Explorer, fresh idea-only brainstormer, and separate feasibility validator. The Supervisor sends feasible SWR options to the current Job owner for a fresh Step 2 [selection vote](critique.md#selection-vote). If that vote leaves a technical choice open and the loop-breaker returns `STUCK` on the same stall, the Supervisor routes the choice and options to the decider in [Stall decisions](#stall-decisions), through the same route when that decider is the Job's Orchestrator. Hard escalation remains for user-owned decisions and for stuck work no stall decision resolves. Hard escalation reports the original problem, attempts, final issue, and the next-best option from the SWR or loop-breaker output while ECI stays active. The current Job owner, not the Supervisor, dispatches the primary explorer, feasibility validator, brainstormer, and loop-breaker with the Supervisor's packet and fills their Routing lines; for a child Job, that packet goes through the parent owner.
 
 ## Clean pass and teardown
 
@@ -110,13 +110,15 @@ Use stable Explorer and implementer identities across iterations, plus the Fast 
 
 For a concrete bug, capture its statement, repro, available evidence, and missing evidence in a readable current coordination note or report. Do not make a fixed file path, artifact, or report schema a prerequisite for investigation.
 
-An isolated disposable repro/PoC may run before coding-policy review. For a genuine stall proven under the Stuck work rule in `~/.omp/agent/RULES.md`, record the useful attempts and choose an Explorer, brainstormer, or feasibility validator as needed (dispatched by the current Job owner); do not make a fixed stuck-work artifact or role sequence a prerequisite for continued ordinary work.
+An isolated disposable repro/PoC may run before coding-policy review. Record useful attempts in the ordinary report; require no fixed stuck-work artifact or role sequence for ordinary work.
 
 ## Brainstormer, loop-breaker, and caps
 
-Brainstormer is fresh, blind, and idea-only: original problem, attempts, paths, and “generate as many distinct ideas as possible; no filtering, feasibility judgment, negatives, or winner.” It never directly decides or edits. It fires after zero viable documented options, Step 2 bounce cap, or genuine implementer stall, together with SWR fact gathering/validation.
+The SWR brainstormer is fresh, blind, and idea-only. Give it the original problem, attempts, paths, and “generate as many distinct ideas as possible; no filtering, feasibility judgment, negatives, or winner.” It never directly decides or edits.
 
-Have the current Job owner dispatch one fresh loop-breaker per change when three gate retries in a cycle, three failed full cycles, or the post-brainstorm Step 2 all-REJECT condition reaches its limit. Its self-contained packet includes original problem, all attempts/failures/issues, current paths, pre-routing, gate/E2E/proof evidence, and clean-pass assessment. It returns exactly `ACCEPT`, `RETRY`, or `STUCK`: ACCEPT only when clean pass already holds and waives nothing; RETRY grants exactly one matching retry with guidance; STUCK creates a protocol-limit record and enters SWR.
+Have the current Job owner dispatch one fresh loop-breaker per change after three gate retries in a cycle, three failed full cycles, or an all-REJECT vote on SWR options with no viable ordinary next step. Its self-contained packet includes original problem, all attempts/failures/issues, current paths, pre-routing, gate/E2E/proof evidence, and clean-pass assessment. It returns exactly `ACCEPT`, `RETRY`, or `STUCK`: ACCEPT only when clean pass already holds and waives nothing; RETRY grants exactly one matching retry with guidance; STUCK creates a protocol-limit record.
+
+Apply the [SWR entry rule](#stuck-work-bugs-and-limits) to that record. Without stall proof, return it to the Job owner for a materially different ordinary step with the required proof and review. Keep the cap: do not repeat the exhausted route under unchanged conditions, reset the retry count, or dispatch another loop-breaker for the same change.
 
 ### Stall decisions
 
